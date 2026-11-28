@@ -48,12 +48,22 @@ func isTerminal(f *os.File) bool {
 	info, err := f.Stat()
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
-func run() error {
+func run() (err error) {
 	if len(os.Args) < 2 {
-		return errors.New("commands: doctor, discover, compile, replay, drift, trace replay, verify, catalog, codegen, serve, gusset-check, ops, call")
+		return errors.New("commands: doctor, discover, compile, replay, drift, trace replay, verify, catalog, codegen, serve, gusset-check, ops, call, logs")
 	}
 	command := os.Args[1]
 	args := os.Args[2:]
+	// logs only reads the durable log directory; it needs no product host.
+	if command == "logs" {
+		return logsCommand(args, os.Stdout, os.Stderr)
+	}
+	// serve is the one background mode: log it from before flag parsing and
+	// app.New, so a bad root or broker is recorded too.
+	if command == "serve" {
+		finish := startServeLog(args)
+		defer func() { err = finish(err) }()
+	}
 	// The agent commands parse their own flags: call takes the op as a
 	// positional argument, which the shared flag set refuses.
 	if command == "ops" || command == "call" {
@@ -231,10 +241,10 @@ func run() error {
 		err = errors.Join(err, gussetcheck.Shutdown(2*time.Second))
 		// Worker respawns and caught panics, which the bounded ring would
 		// otherwise evict unseen.
-		_, _ = gussetcheck.DrainLogs(os.Stderr)
+		_, _ = drainGussetLogs(os.Stderr)
 		return err
 	case "doctor":
-		return output(a.Doctor(ctx))
+		return output(doctorReport{Diagnostic: a.Doctor(ctx), Log: currentLogStatus()})
 	case "compile":
 		p, err := a.Compile(*capability)
 		if err != nil {
