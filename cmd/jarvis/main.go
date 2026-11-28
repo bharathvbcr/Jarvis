@@ -62,7 +62,15 @@ func run() (err error) {
 	// app.New, so a bad root or broker is recorded too.
 	if command == "serve" {
 		finish := startServeLog(args)
-		defer func() { err = finish(err) }()
+		defer func() {
+			// A panic must not end the session as "ok": record it, close the
+			// log, and let the panic carry on.
+			r := recover()
+			err = finish(err, r)
+			if r != nil {
+				panic(r)
+			}
+		}()
 	}
 	// The agent commands parse their own flags: call takes the op as a
 	// positional argument, which the shared flag set refuses.

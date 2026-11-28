@@ -42,6 +42,9 @@ var drainGussetLogs = gussetcheck.DrainLogs
 // durableLogOptions is Jarvis's configuration of the shared package. Only the
 // long-lived serve mode prunes.
 func durableLogOptions(mode string) durablelog.Options {
+	// Captured now: serve swaps os.Stderr for the mirror pipe, and a failure
+	// of the log must not be reported into the log.
+	realStderr := os.Stderr
 	o := durablelog.Options{
 		AppDir:     logAppDir,
 		Stem:       logStem,
@@ -49,7 +52,7 @@ func durableLogOptions(mode string) durablelog.Options {
 		DirEnv:     logDirEnv, DisableEnv: logDisableEnv, LevelEnv: logLevelEnv,
 		Product: "jarvis", Mode: mode, Version: buildVersion(),
 		// The first write failure goes to the real stderr, not the log.
-		OnError: func(err error) { fmt.Fprintf(os.Stderr, "jarvis %s: durable log: %v\n", mode, err) },
+		OnError: func(err error) { fmt.Fprintf(realStderr, "jarvis %s: durable log: %v\n", mode, err) },
 	}
 	o.Prune = mode == "serve"
 	return o
@@ -73,16 +76,19 @@ func openDurableLog(mode string) *durablelog.Logger {
 }
 
 // startServeLog opens the serve log and mirrors os.Stderr into it. The
-// returned func ends the session: it records err as the outcome, restores
-// stderr and flushes, and returns err unchanged. It is called before flag
+// returned func ends the session: it records err (or a recovered panic) as the
+// outcome, restores stderr and flushes, and returns err unchanged. It is called before flag
 // parsing and app.New so a bad root or broker is logged too.
-func startServeLog(args []string) func(error) error {
+func startServeLog(args []string) func(error, any) error {
 	lg := openDurableLog("serve")
 	restore := mirrorStderr(lg.StderrWriter("stderr"))
 	lg.Slog().Info("starting", "args", strings.Join(args, " "))
-	return func(err error) error {
+	return func(err error, panicked any) error {
 		restore()
-		if err != nil {
+		if panicked != nil {
+			lg.Slog().Error("serve panicked", "panic", fmt.Sprint(panicked), "stack", string(debug.Stack()))
+			lg.SetOutcome("panic")
+		} else if err != nil {
 			code := exitFailed
 			var exit *exitError
 			if errors.As(err, &exit) {

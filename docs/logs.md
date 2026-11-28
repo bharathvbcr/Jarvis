@@ -29,7 +29,10 @@ found before the host started. Secrets and credentials are redacted before a
 line is written. What serve writes to stderr is kept in the log as `WARN
 [stderr]` lines and still goes to stderr, including the engine log that
 `gussetcheck.DrainLogs` writes on exit. Go runtime crashes and native code that
-write straight to file descriptor 2 are not captured.
+write straight to file descriptor 2 are not captured. A start marker with no
+end marker means the process was killed or crashed: only a normal return, an
+error and a Go panic write the end marker. A bad flag copies the whole usage
+text into the log as `WARN [stderr]` lines.
 
 ## Retention
 
@@ -57,7 +60,7 @@ jarvis logs --tail 50        # last 50 lines, newest archive plus live file
 jarvis logs --json --tail 50 # one JSON object: dir, enabled, retention, files, tail
 ```
 
-`jarvis doctor` also reports a `log` object (`dir`, `enabled`, `retention_days`,
+The `jarvis doctor` command (not the `jarvis.doctor` operation, whose result is unchanged) also reports a `log` object (`dir`, `enabled`, `retention_days`,
 `max_dir_bytes`). `jarvis logs` only reads; it never prunes.
 
 ## Handing logs to an issue or an agent

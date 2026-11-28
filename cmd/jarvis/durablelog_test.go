@@ -330,3 +330,44 @@ func closeCtx(lg interface{ Close(context.Context) }) {
 	defer cancel()
 	lg.Close(ctx)
 }
+
+func TestServePanicIsLoggedAsPanicAndStillPanics(t *testing.T) {
+	dir := logEnv(t)
+	withStdin(t, "")
+	swapStderr(t)
+	old := drainGussetLogs
+	drainGussetLogs = func(io.Writer) (int, error) { panic("engine drain exploded") }
+	t.Cleanup(func() { drainGussetLogs = old })
+	setArgs(t, "serve", "--root", t.TempDir())
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the panic was swallowed")
+			}
+		}()
+		_, _ = captureStdout(t, run)
+	}()
+	got := readLog(t, dir)
+	if !strings.Contains(got, "ERROR [serve] serve panicked panic=\"engine drain exploded\"") || !strings.Contains(got, "(outcome panic)") {
+		t.Errorf("log:\n%s", got)
+	}
+}
+
+func TestLogWriteFailureIsReportedOnTheRealStderrOnce(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "afile")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("JARVIS_LOG_DIR", file) // a regular file where the directory should be
+	t.Setenv("JARVIS_FILE_LOG", "")
+	withStdin(t, "")
+	stderr := swapStderr(t)
+	setArgs(t, "serve", "--root", t.TempDir())
+	out, err := captureStdout(t, run)
+	if err != nil || len(out) != 0 {
+		t.Fatalf("serve = %q, %v", out, err)
+	}
+	if n := strings.Count(stderr(), "durable log:"); n != 1 {
+		t.Errorf("log failure reported %d times on stderr: %q", n, stderr())
+	}
+}
