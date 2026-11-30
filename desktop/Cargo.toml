@@ -6,7 +6,7 @@ members = ["crates/bank-demo", "crates/desktop-ui", "crates/workbench"]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 eframe = { version = "=0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11"] }
