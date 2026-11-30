@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Durable `jarvis serve` log (`docs/logs.md`): redacted, 7 days and 64 MiB, mirrors serve's stderr, never touches stdout. `jarvis logs [--path] [--tail N] [--json]` reads it and `jarvis doctor` reports its directory. Env: `JARVIS_LOG_DIR`, `JARVIS_FILE_LOG`, `JARVIS_LOG_LEVEL`.
 - Agent CLI (`docs/agent-cli.md`):
   - `jarvis ops` lists the served host-plane operations with their agent class.
   - `jarvis call OP [--params JSON|@FILE|-]` runs one operation per process through the same `serve` server and handlers, and writes one envelope line; `jarvis.doctor` is polled to its result.
