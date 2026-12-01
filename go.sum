@@ -34,6 +34,8 @@ github.com/bharathvbcr/Manvi/manvi v0.0.0-20261130035848-c11ad445a204 h1:SAEQ8G9
 github.com/bharathvbcr/Manvi/manvi v0.0.0-20261130035848-c11ad445a204/go.mod h1:utMUCa0O/te7MrA2jTqZ7/zdaojdCsfFtqmylbLae4g=
 github.com/bharathvbcr/Manvi/manvi v0.0.0-20261130042228-5449bb244610 h1:OGCr4E2fMaV1YdNsngku+t3UxsReQiJDorpiHAtB7aY=
 github.com/bharathvbcr/Manvi/manvi v0.0.0-20261130042228-5449bb244610/go.mod h1:utMUCa0O/te7MrA2jTqZ7/zdaojdCsfFtqmylbLae4g=
+github.com/bharathvbcr/Manvi/manvi v0.0.0-20261201051327-22b4247340b8 h1:+p8HuYVz8NwJEoNDanMmYcfBWjncndrJMvmDZDl8pbM=
+github.com/bharathvbcr/Manvi/manvi v0.0.0-20261201051327-22b4247340b8/go.mod h1:utMUCa0O/te7MrA2jTqZ7/zdaojdCsfFtqmylbLae4g=
 github.com/samber/mo v1.17.0 h1:EbeLc7nxIdpalstxQQakLOcXxULuMRqo7PJPtY18bQg=
 github.com/samber/mo v1.17.0/go.mod h1:DlgzJ4SYhOh41nP1L9kh9rDNERuf8IqWSAs+gj2Vxag=
 golang.org/x/crypto v0.56.0 h1:GUh5Ii4J5jtcseSMiRqr1jXCNHoxjeV9Fmekc2oLy6Y=
