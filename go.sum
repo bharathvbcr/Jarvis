@@ -6,6 +6,7 @@ github.com/bharathvbcr/Manvi v0.0.6-0.20261019190646-9bea4d98d35f h1:Ryg3JE2rCTp
 github.com/bharathvbcr/Manvi v0.0.6-0.20261026165110-e60b6e01eea7 h1:uTDMLA7/67lZK7i1S3HVUuOxgHFFCMqftlyAjQGPUYQ=
 github.com/bharathvbcr/Manvi v0.0.6-0.20261029005942-ddec7b0c907a h1:WUHBsdvHlzXlT5XeDz2qgey9H3eztPgXUGJtPdkLSJQ=
 github.com/bharathvbcr/Manvi v0.0.6-0.20261125003843-a86369b6b554 h1:r4yIfCbqKQVPrVOE/8Vgvqg03+fUsq0ETBw1QPtUsM8=
+github.com/bharathvbcr/Manvi v0.0.6-0.20261202033433-403a9082c8e9 h1:6YNudnloulnKN6keJ70I/mZUSXE7QcUe526E2TpKrPQ=
 github.com/bharathvbcr/Manvi/manvi v0.0.0-20260910143105-adeb253a76f2 h1:mGD9ERoKRGFg/z65GZzvc5oi+0jujKLqyYnk9gzsdus=
 github.com/bharathvbcr/Manvi/manvi v0.0.0-20260910143105-adeb253a76f2/go.mod h1:VenFbSZKHPpIizjIEf93j+em99LekNuI+T4WjXbR/nc=
 github.com/bharathvbcr/Manvi/manvi v0.0.0-20261017134948-5dbf47c78cc5 h1:egIpoUrO1yMp96FhUVAzxmkOG4KY0+IhuRAxUMsZXx8=
@@ -36,6 +37,8 @@ github.com/bharathvbcr/Manvi/manvi v0.0.0-20261130042228-5449bb244610 h1:OGCr4E2
 github.com/bharathvbcr/Manvi/manvi v0.0.0-20261130042228-5449bb244610/go.mod h1:utMUCa0O/te7MrA2jTqZ7/zdaojdCsfFtqmylbLae4g=
 github.com/bharathvbcr/Manvi/manvi v0.0.0-20261201051327-22b4247340b8 h1:+p8HuYVz8NwJEoNDanMmYcfBWjncndrJMvmDZDl8pbM=
 github.com/bharathvbcr/Manvi/manvi v0.0.0-20261201051327-22b4247340b8/go.mod h1:utMUCa0O/te7MrA2jTqZ7/zdaojdCsfFtqmylbLae4g=
+github.com/bharathvbcr/Manvi/manvi v0.0.0-20261202033433-403a9082c8e9 h1:jBBQmsM5zkZpu0OikHel8YdrF9rubyG/yzqfwSOxt0k=
+github.com/bharathvbcr/Manvi/manvi v0.0.0-20261202033433-403a9082c8e9/go.mod h1:utMUCa0O/te7MrA2jTqZ7/zdaojdCsfFtqmylbLae4g=
 github.com/samber/mo v1.17.0 h1:EbeLc7nxIdpalstxQQakLOcXxULuMRqo7PJPtY18bQg=
 github.com/samber/mo v1.17.0/go.mod h1:DlgzJ4SYhOh41nP1L9kh9rDNERuf8IqWSAs+gj2Vxag=
 golang.org/x/crypto v0.56.0 h1:GUh5Ii4J5jtcseSMiRqr1jXCNHoxjeV9Fmekc2oLy6Y=
