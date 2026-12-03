@@ -2,7 +2,7 @@ module github.com/bharathvbcr/Jarvis
 
 go 1.27.4
 
-require github.com/bharathvbcr/Manvi/manvi v0.0.0-20261203103108-bf0fd31ef6ae
+require github.com/bharathvbcr/Manvi/manvi v0.0.0-20261203222245-1b32e25ad3fd
 
 require (
 	github.com/awnumar/memcall v0.4.0 // indirect
