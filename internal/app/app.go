@@ -263,62 +263,30 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if contractDoc.SchemaVersion != 1 || len(contractDoc.Criteria) == 0 {
 		return "", errors.New("independent acceptance contract required")
 	}
-	id, err := identifier()
-	if err != nil {
-		return "", err
-	}
-	ctx, cancel := context.WithCancel(a.ctx)
-	entry := &runEntry{startedAt: time.Now().UTC(), program: p, cancel: cancel, done: make(chan struct{}), view: RunView{RunID: id, State: workflow.State{Phase: "admitted"}, Capability: p.Capability(), EvidenceDir: filepath.Join(a.cfg.Root, "evidence", "private", id), Records: []computer.Record{}}}
-	entry.assisted = req.Assisted
-	entry.view.ProgramGeneration = 1
-	entry.view.Operator = a.cfg.Operator
-	inputs := make(map[string]workflow.Value, len(req.Inputs))
-	for k, v := range req.Inputs {
-		inputs[k] = v
-	}
-	req.Inputs = inputs
-	if admitGate != nil {
-		admitGate()
-	}
-	a.mu.Lock()
-	if err := a.ctx.Err(); err != nil {
-		a.mu.Unlock()
-		cancel()
-		return "", err
-	}
-	if a.active != "" {
-		a.mu.Unlock()
-		cancel()
-		return "", errors.New("interactive desktop already owned by run " + a.active)
-	}
-	if len(a.runs) >= 512 {
-		a.mu.Unlock()
-		cancel()
-		return "", errors.New("512-run session limit reached; restart host after exporting evidence")
-	}
-	a.active = id
-	a.runs[id] = entry
-	a.mu.Unlock()
-	go a.execute(ctx, entry, p, binding, contract, req)
-	return id, nil
+	return a.launchRun(
+		runSpec{
+			phase:             "admitted",
+			program:           p,
+			programGeneration: 1,
+			assisted:          req.Assisted,
+			inputs:            req.Inputs,
+		},
+		finishReplayEntry,
+		func(h *runHandle) error {
+			return a.execute(h, p, binding, contract, req)
+		},
+	)
 }
-func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest) {
-	var failure error
-	defer func() {
-		e.cancel()
-		a.mu.Lock()
-		if a.active == e.view.RunID {
-			a.active = ""
-		}
-		a.mu.Unlock()
-		e.mu.Lock()
-		if failure != nil {
-			e.view.Error = failure.Error()
-		}
-		e.view.Finished = true
-		e.mu.Unlock()
-		close(e.done)
-	}()
+func finishReplayEntry(e *runEntry, failure error) {
+	if failure != nil {
+		e.view.Error = failure.Error()
+	}
+	e.view.Finished = true
+}
+func (a *App) execute(h *runHandle, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest) (failure error) {
+	ctx := h.ctx
+	e := h.entry
+	req.Inputs = h.inputs
 	client, err := a.broker()
 	if err != nil {
 		failure = err
@@ -439,22 +407,11 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	if result.State.Phase == workflow.Unknown {
 		fenced := session
 		fenced.Epoch = result.State.Epoch
-		reconciliation, observation := observeUnknown(ctx, client, fenced, privacy, result.State, recorder.lastActionID())
-		if observation != nil {
-			if err = onRecord(computer.Record{Kind: "observation", Stage: "outcome_reconciliation", ActionID: reconciliation.ActionID, Actor: "coordinator", Epoch: fenced.Epoch, Observation: observation}); err != nil {
-				failure = err
-				recorder.file.Close()
-				return
-			}
-		}
-		if err = recorder.RecordReconciliation(reconciliation); err != nil {
+		if err = h.reconcileUnknown(ctx, client, fenced, privacy, result.State, replayReconciliationSink{recorder: recorder, emit: onRecord}, reconcileFailFast); err != nil {
 			failure = err
 			recorder.file.Close()
 			return
 		}
-		e.mu.Lock()
-		e.view.Reconciliation = &reconciliation
-		e.mu.Unlock()
 	}
 	if err = recorder.Finish(result, run.Interventions()); err != nil {
 		failure = err
@@ -479,6 +436,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	if runErr != nil && failure == nil {
 		failure = runErr
 	}
+	return failure
 }
 
 // An interrupted admission may have created a session whose identity never

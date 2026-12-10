@@ -78,57 +78,26 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if _, err = sensitiveInputs(binding.Profile, req.Inputs); err != nil {
 		return "", err
 	}
-	id, err := identifier()
-	if err != nil {
-		return "", err
-	}
-	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Minute)
-	e := &runEntry{startedAt: time.Now().UTC(), cancel: cancel, done: make(chan struct{}), view: RunView{RunID: id, State: workflow.State{Phase: "discovering"}, EvidenceDir: filepath.Join(a.cfg.Root, "evidence", "private", id), Records: []computer.Record{}, Operator: a.cfg.Operator}}
-	if admitGate != nil {
-		admitGate()
-	}
-	a.mu.Lock()
-	if err := a.ctx.Err(); err != nil {
-		a.mu.Unlock()
-		cancel()
-		return "", err
-	}
-	if a.active != "" {
-		a.mu.Unlock()
-		cancel()
-		return "", errors.New("interactive desktop is already owned")
-	}
-	if len(a.runs) >= 512 {
-		a.mu.Unlock()
-		cancel()
-		return "", errors.New("session run limit exceeded")
-	}
-	a.active = id
-	a.runs[id] = e
-	a.mu.Unlock()
-	copyInputs := map[string]workflow.Value{}
-	for k, v := range req.Inputs {
-		copyInputs[k] = v
-	}
-	req.Inputs = copyInputs
-	go a.discover(ctx, e, req)
-	return id, nil
+	return a.launchRun(
+		runSpec{
+			phase:   "discovering",
+			timeout: 15 * time.Minute,
+			inputs:  req.Inputs,
+		},
+		finishDiscoveryEntry,
+		func(h *runHandle) error {
+			return a.discover(h, req)
+		},
+	)
 }
-func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
-	var failure error
-	defer func() {
-		e.cancel()
-		a.mu.Lock()
-		if a.active == e.view.RunID {
-			a.active = ""
-		}
-		a.mu.Unlock()
-		e.mu.Lock()
-		e.run = nil
-		finishDiscoveryView(&e.view, failure)
-		e.mu.Unlock()
-		close(e.done)
-	}()
+func finishDiscoveryEntry(e *runEntry, failure error) {
+	e.run = nil
+	finishDiscoveryView(&e.view, failure)
+}
+func (a *App) discover(h *runHandle, req DiscoveryRequest) (failure error) {
+	ctx := h.ctx
+	e := h.entry
+	req.Inputs = h.inputs
 	if err := os.MkdirAll(e.view.EvidenceDir, 0700); err != nil {
 		failure = err
 		return
@@ -364,18 +333,9 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		e.mu.Unlock()
 		s.Epoch = result.State.Epoch
 		if result.State.Phase == workflow.Unknown {
-			reconciliation, observation := observeUnknown(ctx, client, s, privacy, result.State, writer.lastActionID())
-			if observation != nil {
-				if recordErr := record(computer.Record{Kind: "observation", Stage: "outcome_reconciliation", ActionID: reconciliation.ActionID, Actor: "coordinator", Epoch: s.Epoch, Observation: observation}); recordErr != nil {
-					err = errors.Join(err, recordErr)
-				}
+			if recErr := h.reconcileUnknown(ctx, client, s, privacy, result.State, discoveryReconciliationSink{writer: writer, emit: record}, reconcileJoinErrors); recErr != nil {
+				err = errors.Join(err, recErr)
 			}
-			if reportErr := writer.reconciliation(reconciliation); reportErr != nil {
-				err = errors.Join(err, reportErr)
-			}
-			e.mu.Lock()
-			e.view.Reconciliation = &reconciliation
-			e.mu.Unlock()
 		}
 		if stopErr := stopDiscoveryAfterStep(e.cancel, result, err); stopErr != nil {
 			return tools.Result{Text: clean(stopErr.Error()), IsError: true}
@@ -491,6 +451,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	if _, err := session.RestoreLog(log.Events()); err != nil && failure == nil {
 		failure = err
 	}
+	return failure
 }
 
 func finishDiscoveryView(view *RunView, failure error) {
