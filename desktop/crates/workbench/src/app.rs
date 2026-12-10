@@ -1,6 +1,6 @@
 use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor, rect_ui};
 use crate::model::{
-    Action, Capability, Control, Entry, Input, Observation, Record, RunList, RunSnapshot,
+    Action, Capability, Control, Entry, Input, Node, Observation, Record, RunList, RunSnapshot,
     revision_diff,
 };
 use crate::transport::{Backend, Frame, MAX_PENDING, Message, Request, Response};
@@ -49,6 +49,45 @@ struct JobReply {
     error: Option<String>,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+struct TimelineFilter {
+    query: String,
+    kind: String,
+    stage: String,
+    actor: String,
+    epoch: Option<u64>,
+    refusals_only: bool,
+}
+
+impl TimelineFilter {
+    fn is_active(&self) -> bool {
+        !self.query.trim().is_empty()
+            || !self.kind.is_empty()
+            || !self.stage.is_empty()
+            || !self.actor.is_empty()
+            || self.epoch.is_some()
+            || self.refusals_only
+    }
+}
+
+#[derive(Default)]
+struct TimelineCache {
+    records_len: usize,
+    filter: TimelineFilter,
+    filtered: Vec<usize>,
+    facets_len: usize,
+    kinds: Vec<String>,
+    stages: Vec<String>,
+    actors: Vec<String>,
+    epochs: Vec<u64>,
+}
+
+struct AxTree {
+    roots: Vec<usize>,
+    parent: Vec<Option<usize>>,
+    children: Vec<Vec<usize>>,
+}
+
 pub struct Workbench {
     backend: Backend,
     backend_path: PathBuf,
@@ -89,6 +128,9 @@ pub struct Workbench {
     records: Vec<Record>,
     total_records: usize,
     selected_record: Option<usize>,
+    timeline_filter: TimelineFilter,
+    timeline_cache: TimelineCache,
+    ax_search: String,
     next_poll: Instant,
     control_pending: Option<(u64, u64, String)>,
     selected_node: String,
@@ -159,6 +201,9 @@ impl Workbench {
             records: Vec::new(),
             total_records: 0,
             selected_record: None,
+            timeline_filter: TimelineFilter::default(),
+            timeline_cache: TimelineCache::default(),
+            ax_search: String::new(),
             next_poll: Instant::now(),
             control_pending: None,
             selected_node: String::new(),
@@ -1565,8 +1610,80 @@ impl Workbench {
         }
         ui.separator();
         ui.heading("Before · action · after timeline");
+        self.sync_timeline_cache();
+        editable_text(
+            ui,
+            "Timeline search",
+            "timeline-search",
+            &mut self.timeline_filter.query,
+            256,
+            false,
+        );
+        ui.horizontal_wrapped(|ui| {
+            let kind_selected = if self.timeline_filter.kind.is_empty() {
+                "All"
+            } else {
+                self.timeline_filter.kind.as_str()
+            };
+            egui::ComboBox::from_label("Kind")
+                .selected_text(kind_selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.timeline_filter.kind, String::new(), "All");
+                    for kind in &self.timeline_cache.kinds {
+                        ui.selectable_value(&mut self.timeline_filter.kind, kind.clone(), kind);
+                    }
+                });
+            let stage_selected = if self.timeline_filter.stage.is_empty() {
+                "All"
+            } else {
+                self.timeline_filter.stage.as_str()
+            };
+            egui::ComboBox::from_label("Stage")
+                .selected_text(stage_selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.timeline_filter.stage, String::new(), "All");
+                    for stage in &self.timeline_cache.stages {
+                        ui.selectable_value(&mut self.timeline_filter.stage, stage.clone(), stage);
+                    }
+                });
+            let actor_selected = if self.timeline_filter.actor.is_empty() {
+                "All"
+            } else {
+                self.timeline_filter.actor.as_str()
+            };
+            egui::ComboBox::from_label("Actor")
+                .selected_text(actor_selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.timeline_filter.actor, String::new(), "All");
+                    for actor in &self.timeline_cache.actors {
+                        ui.selectable_value(&mut self.timeline_filter.actor, actor.clone(), actor);
+                    }
+                });
+            let epoch_selected = self
+                .timeline_filter
+                .epoch
+                .map_or_else(|| "All".into(), |e| e.to_string());
+            egui::ComboBox::from_label("Epoch")
+                .selected_text(epoch_selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.timeline_filter.epoch, None, "All");
+                    for &epoch in &self.timeline_cache.epochs {
+                        ui.selectable_value(
+                            &mut self.timeline_filter.epoch,
+                            Some(epoch),
+                            epoch.to_string(),
+                        );
+                    }
+                });
+            ui.checkbox(&mut self.timeline_filter.refusals_only, "Refusals only");
+            if self.timeline_filter.is_active() && ui.button("Clear filters").clicked() {
+                self.timeline_filter = TimelineFilter::default();
+            }
+        });
+        self.sync_timeline_cache();
         ui.label(format!(
-            "{} of {} records loaded",
+            "{} matching · {} of {} records loaded",
+            self.timeline_cache.filtered.len(),
             self.records.len(),
             self.total_records
         ));
@@ -1582,15 +1699,17 @@ impl Workbench {
                 &id,
             );
         }
+        let filtered_len = self.timeline_cache.filtered.len();
         egui::ScrollArea::vertical()
             .id_salt("timeline")
             .max_height(260.0)
             .show_rows(
                 ui,
                 ui.text_style_height(&egui::TextStyle::Body),
-                self.records.len(),
+                filtered_len,
                 |ui, range| {
-                    for index in range {
+                    for row in range {
+                        let index = self.timeline_cache.filtered[row];
                         let record = &self.records[index];
                         let label = format!(
                             "{} · {} {} · {} · {} · epoch {}",
@@ -1665,16 +1784,101 @@ impl Workbench {
         }
         self.frame_ui(ui);
         self.anchor_ui(ui);
+        let mut refusal_frame_id = None;
         egui::CollapsingHeader::new("Refusals and unresolved outcomes").show(ui, |ui| {
-            for record in &self.records {
-                if !record.reason.is_empty() || record.kind.contains("refus") {
-                    ui.label(format!(
-                        "{} · {} · {}",
-                        record.kind, record.action_id, record.reason
-                    ));
+            for (index, record) in self.records.iter().enumerate() {
+                if is_refusal(record) {
+                    let label = format!(
+                        "{} · {} · {} · {}",
+                        index + 1,
+                        record.kind,
+                        record.action_id,
+                        record.reason
+                    );
+                    if ui
+                        .selectable_label(self.selected_record == Some(index), label)
+                        .clicked()
+                    {
+                        self.selected_record = Some(index);
+                        self.displayed_observation = None;
+                        self.texture = None;
+                        if let Some(o) = &record.observation {
+                            refusal_frame_id = Some(o.observation_id.clone());
+                        }
+                    }
                 }
             }
         });
+        if let Some(id) = refusal_frame_id {
+            self.request(
+                "jarvis.frame.get",
+                json!({"run_id":self.run_id,"observation_id":id}),
+                &id,
+            );
+        }
+    }
+
+    fn sync_timeline_cache(&mut self) {
+        let len = self.records.len();
+        if len != self.timeline_cache.facets_len {
+            let mut kinds = BTreeSet::new();
+            let mut stages = BTreeSet::new();
+            let mut actors = BTreeSet::new();
+            let mut epochs = BTreeSet::new();
+            for record in &self.records {
+                if !record.kind.is_empty() {
+                    kinds.insert(record.kind.clone());
+                }
+                if !record.stage.is_empty() {
+                    stages.insert(record.stage.clone());
+                }
+                if !record.actor.is_empty() {
+                    actors.insert(record.actor.clone());
+                }
+                epochs.insert(record.epoch);
+            }
+            self.timeline_cache.kinds = kinds.into_iter().collect();
+            self.timeline_cache.stages = stages.into_iter().collect();
+            self.timeline_cache.actors = actors.into_iter().collect();
+            self.timeline_cache.epochs = epochs.into_iter().collect();
+            self.timeline_cache.facets_len = len;
+        }
+        if len != self.timeline_cache.records_len
+            || self.timeline_filter != self.timeline_cache.filter
+        {
+            let query = self.timeline_filter.query.trim().to_ascii_lowercase();
+            self.timeline_cache.filtered.clear();
+            for (index, record) in self.records.iter().enumerate() {
+                if !self.timeline_filter.kind.is_empty() && record.kind != self.timeline_filter.kind
+                {
+                    continue;
+                }
+                if !self.timeline_filter.stage.is_empty()
+                    && record.stage != self.timeline_filter.stage
+                {
+                    continue;
+                }
+                if !self.timeline_filter.actor.is_empty()
+                    && record.actor != self.timeline_filter.actor
+                {
+                    continue;
+                }
+                if let Some(epoch) = self.timeline_filter.epoch
+                    && record.epoch != epoch
+                {
+                    continue;
+                }
+                if self.timeline_filter.refusals_only && !is_refusal(record) {
+                    continue;
+                }
+                if !query.is_empty() && !record_matches_query(record, &query) {
+                    continue;
+                }
+                self.timeline_cache.filtered.push(index);
+            }
+            self.timeline_cache.records_len = len;
+            self.timeline_cache.filter = self.timeline_filter.clone();
+        }
     }
 
     fn select_run(&mut self, id: String) {
@@ -1684,6 +1888,9 @@ impl Workbench {
         self.records.clear();
         self.total_records = 0;
         self.selected_record = None;
+        self.timeline_filter = TimelineFilter::default();
+        self.timeline_cache = TimelineCache::default();
+        self.ax_search.clear();
         self.texture = None;
         self.displayed_observation = None;
         self.evidence = Value::Null;
@@ -1810,6 +2017,8 @@ impl Workbench {
     }
 
     fn frame_ui(&mut self, ui: &mut egui::Ui) {
+        let mut picked: Option<(String, String, String, String)> = None;
+        let can_pick = self.editor.is_some();
         let observation = self.displayed_observation.as_ref().or_else(|| {
             if self.selected_record.is_none() {
                 self.run.as_ref().and_then(|r| r.observation.as_ref())
@@ -1842,17 +2051,75 @@ impl Workbench {
                 ui.label(&self.image_error);
             }
             egui::CollapsingHeader::new("Accessibility tree").show(ui, |ui| {
-                for node in &observation.nodes {
-                    ui.label(format!(
-                        "{} · {} · {} · {}",
-                        node.id,
-                        node.role,
-                        node.name,
-                        node.value.as_deref().unwrap_or("")
-                    ));
+                editable_text(
+                    ui,
+                    "Search accessibility tree",
+                    "ax-search",
+                    &mut self.ax_search,
+                    256,
+                    false,
+                );
+                let tree = build_ax_tree(&observation.nodes);
+                let query = self.ax_search.trim().to_ascii_lowercase();
+                let visible = ax_visible_mask(&observation.nodes, &tree, &query);
+                let force_open = !query.is_empty();
+                for &root in &tree.roots {
+                    if visible[root] {
+                        render_ax_node(
+                            ui,
+                            &observation.nodes,
+                            &tree,
+                            &visible,
+                            root,
+                            can_pick,
+                            force_open,
+                            &mut picked,
+                        );
+                    }
                 }
             });
         }
+        if let Some((role, name, identifier, ancestor)) = picked {
+            self.pick_semantic_target(&role, &name, &identifier, &ancestor);
+        }
+    }
+
+    fn pick_semantic_target(&mut self, role: &str, name: &str, identifier: &str, ancestor: &str) {
+        let Some(document) = self.editor.as_ref() else {
+            self.error = "Load or compile a capability before picking a semantic target.".into();
+            return;
+        };
+        let suggested = if !name.is_empty() {
+            name
+        } else if !identifier.is_empty() {
+            identifier
+        } else if !role.is_empty() {
+            role
+        } else {
+            "target"
+        };
+        let key = document.unique_target_key(suggested);
+        let mut next = document.clone();
+        if let Err(error) = next.insert_semantic_target(&key, role, name, identifier, ancestor) {
+            self.error = error;
+            return;
+        }
+        let source = match next.source() {
+            Ok(source) => source,
+            Err(error) => {
+                self.error = error;
+                return;
+            }
+        };
+        self.editor = Some(next);
+        self.source = source;
+        self.compiler_error.clear();
+        self.editor_error.clear();
+        self.error.clear();
+        self.notice = format!(
+            "Semantic target '{key}' added from the captured accessibility tree. Compile the edited capability before execution."
+        );
+        self.tab = Tab::Editor;
     }
 
     fn anchor_ui(&mut self, ui: &mut egui::Ui) {
@@ -2101,6 +2368,170 @@ impl Workbench {
         }
         json_view(ui, &self.trace);
     }
+}
+
+fn is_refusal(record: &Record) -> bool {
+    !record.reason.is_empty() || record.kind.contains("refus")
+}
+
+fn record_matches_query(record: &Record, query_lower: &str) -> bool {
+    record.kind.to_ascii_lowercase().contains(query_lower)
+        || record.stage.to_ascii_lowercase().contains(query_lower)
+        || record.action_id.to_ascii_lowercase().contains(query_lower)
+        || record.actor.to_ascii_lowercase().contains(query_lower)
+        || record.reason.to_ascii_lowercase().contains(query_lower)
+}
+
+fn build_ax_tree(nodes: &[Node]) -> AxTree {
+    let mut path_to_index: BTreeMap<&[u32], usize> = BTreeMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if !node.native_path.is_empty() {
+            path_to_index.entry(node.native_path.as_slice()).or_insert(index);
+        }
+    }
+    let mut roots = Vec::new();
+    let mut parent = vec![None; nodes.len()];
+    let mut children = vec![Vec::new(); nodes.len()];
+    for (index, node) in nodes.iter().enumerate() {
+        let mut found_parent = None;
+        if !node.native_path.is_empty() {
+            for prefix_len in (1..node.native_path.len()).rev() {
+                if let Some(&candidate) = path_to_index.get(&node.native_path[..prefix_len])
+                    && candidate != index
+                {
+                    found_parent = Some(candidate);
+                    break;
+                }
+            }
+        }
+        if let Some(p) = found_parent {
+            parent[index] = Some(p);
+            children[p].push(index);
+        } else {
+            roots.push(index);
+        }
+    }
+    AxTree {
+        roots,
+        parent,
+        children,
+    }
+}
+
+fn node_matches_query(node: &Node, query_lower: &str) -> bool {
+    node.id.to_ascii_lowercase().contains(query_lower)
+        || node.role.to_ascii_lowercase().contains(query_lower)
+        || node.name.to_ascii_lowercase().contains(query_lower)
+        || node
+            .value
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains(query_lower)
+        || node
+            .identifier
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains(query_lower)
+}
+
+fn ax_visible_mask(nodes: &[Node], tree: &AxTree, query_lower: &str) -> Vec<bool> {
+    if query_lower.is_empty() {
+        return vec![true; nodes.len()];
+    }
+    let mut visible = vec![false; nodes.len()];
+    for (index, node) in nodes.iter().enumerate() {
+        if node_matches_query(node, query_lower) {
+            let mut cursor = Some(index);
+            while let Some(current) = cursor {
+                if visible[current] {
+                    break;
+                }
+                visible[current] = true;
+                cursor = tree.parent[current];
+            }
+        }
+    }
+    visible
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_ax_node(
+    ui: &mut egui::Ui,
+    nodes: &[Node],
+    tree: &AxTree,
+    visible: &[bool],
+    index: usize,
+    can_pick: bool,
+    force_open: bool,
+    picked: &mut Option<(String, String, String, String)>,
+) {
+    let node = &nodes[index];
+    let mut summary = format!("{} · {} · {}", node.id, node.role, node.name);
+    if let Some(identifier) = node.identifier.as_deref()
+        && !identifier.is_empty()
+    {
+        summary.push_str(&format!(" · #{identifier}"));
+    }
+    if let Some(value) = node.value.as_deref()
+        && !value.is_empty()
+    {
+        summary.push_str(&format!(" · {value}"));
+    }
+    let ancestor_name = tree.parent[index]
+        .map(|parent_index| nodes[parent_index].name.as_str())
+        .unwrap_or("");
+    let visible_children: Vec<usize> = tree.children[index]
+        .iter()
+        .copied()
+        .filter(|&child| visible[child])
+        .collect();
+
+    ui.push_id(index, |ui| {
+        if visible_children.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(&summary);
+                if can_pick && ui.button("Pick as target").clicked() {
+                    *picked = Some((
+                        node.role.clone(),
+                        node.name.clone(),
+                        node.identifier.clone().unwrap_or_default(),
+                        ancestor_name.to_owned(),
+                    ));
+                }
+            });
+        } else {
+            let id = ui.make_persistent_id(("ax-node", &node.id, index));
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                true,
+            );
+            if force_open {
+                state.set_open(true);
+            }
+            state
+                .show_header(ui, |ui| {
+                    ui.label(&summary);
+                    if can_pick && ui.button("Pick as target").clicked() {
+                        *picked = Some((
+                            node.role.clone(),
+                            node.name.clone(),
+                            node.identifier.clone().unwrap_or_default(),
+                            ancestor_name.to_owned(),
+                        ));
+                    }
+                })
+                .body(|ui| {
+                    for child in visible_children {
+                        render_ax_node(
+                            ui, nodes, tree, visible, child, can_pick, force_open, picked,
+                        );
+                    }
+                });
+        }
+    });
 }
 
 fn run_status(run: &RunSnapshot) -> String {
@@ -2942,6 +3373,404 @@ mod tests {
         assert!(!app.ready);
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
+        assert!(input.try_recv().is_err());
+    }
+
+    fn make_record(
+        kind: &str,
+        stage: &str,
+        action_id: &str,
+        actor: &str,
+        epoch: u64,
+        reason: &str,
+        obs_id: Option<&str>,
+    ) -> crate::model::Record {
+        let observation = obs_id.map(|id| {
+            serde_json::from_value(json!({
+                "observation_id": id,
+                "epoch": epoch,
+                "complete": true,
+                "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                "nodes": [],
+                "screenshot": {"mime_type": "image/png", "base64": "", "width": 1, "height": 1}
+            }))
+            .unwrap()
+        });
+        crate::model::Record {
+            kind: kind.into(),
+            stage: stage.into(),
+            action_id: action_id.into(),
+            actor: actor.into(),
+            epoch,
+            observation,
+            receipt: None,
+            event: None,
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn timeline_filters_4096_records_with_cache_and_resets_on_select_run() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.run = Some(snapshot());
+        app.records = (0..4096)
+            .map(|i| {
+                let kind = if i == 2500 {
+                    "control_refused"
+                } else if i % 2 == 0 {
+                    "action"
+                } else {
+                    "observation"
+                };
+                let stage = if i % 3 == 0 { "before" } else { "after" };
+                let actor = if i % 4 == 0 { "human" } else { "broker" };
+                let epoch = (i % 5) as u64 + 1;
+                let reason = if i == 2500 {
+                    "Stale epoch token"
+                } else {
+                    ""
+                };
+                make_record(kind, stage, &format!("act-{i}"), actor, epoch, reason, None)
+            })
+            .collect();
+        app.total_records = app.records.len();
+
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert_eq!(harness.state().timeline_cache.filtered.len(), 4096);
+        assert!(
+            harness
+                .query_by_label("4096 matching · 4096 of 4096 records loaded")
+                .is_some()
+        );
+
+        // Filter by case-insensitive text matching `reason`.
+        let (target_node, target_tree) = harness
+            .get_by_role_and_label(Role::TextInput, "Timeline search")
+            .accesskit_node()
+            .locate();
+        harness.event(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_node,
+                target_tree,
+                data: Some(egui::accesskit::ActionData::Value("STALE EPOCH".into())),
+            },
+        ));
+        harness.run_steps(3);
+        assert_eq!(harness.state().timeline_cache.filtered, vec![2500]);
+        assert!(
+            harness
+                .query_by_label("1 matching · 4096 of 4096 records loaded")
+                .is_some()
+        );
+
+        // Clear text and test refusals_only checkbox + facet filters.
+        harness
+            .get_by_role_and_label(Role::Button, "Clear filters")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().timeline_cache.filtered.len(), 4096);
+
+        harness
+            .get_by_role_and_label(Role::CheckBox, "Refusals only")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().timeline_cache.filtered, vec![2500]);
+
+        // Test kind, stage, actor, epoch facet filters.
+        {
+            let state = harness.state_mut();
+            state.timeline_filter.refusals_only = false;
+            state.timeline_filter.kind = "action".into();
+            state.timeline_filter.stage = "before".into();
+            state.timeline_filter.actor = "human".into();
+            state.timeline_filter.epoch = Some(1);
+        }
+        harness.run_steps(3);
+        let expected: Vec<usize> = (0..4096)
+            .filter(|&i| i != 2500 && i % 2 == 0 && i % 3 == 0 && i % 4 == 0 && (i % 5) + 1 == 1)
+            .collect();
+        assert_eq!(harness.state().timeline_cache.filtered, expected);
+
+        // Switching runs resets timeline filters, cache, and ax_search.
+        harness.state_mut().ax_search = "submit".into();
+        harness.state_mut().select_run("run-2".into());
+        assert!(!harness.state().timeline_filter.is_active());
+        assert!(harness.state().timeline_cache.filtered.is_empty());
+        assert!(harness.state().ax_search.is_empty());
+    }
+
+    #[test]
+    fn clicking_refusal_row_selects_record_and_requests_frame_when_observed() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.frame.get".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.run = Some(snapshot());
+        app.records = vec![
+            make_record("action", "before", "act-0", "broker", 1, "", None),
+            make_record(
+                "control_refused",
+                "after",
+                "act-1",
+                "broker",
+                1,
+                "Target ambiguous",
+                Some("obs-refusal-1"),
+            ),
+            make_record(
+                "control_refused",
+                "after",
+                "act-2",
+                "broker",
+                1,
+                "No capture attached",
+                None,
+            ),
+        ];
+        app.total_records = 3;
+        app.displayed_observation = app.records[1].observation.clone();
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 2400.0))
+            .build_ui_state(|ui, app| app.draw(ui), app);
+        harness.run_steps(3);
+
+        // Expand "Refusals and unresolved outcomes" and click the observed refusal row.
+        harness
+            .get_by_label("Refusals and unresolved outcomes")
+            .click();
+        harness.run_steps(3);
+        harness
+            .get_by_label("2 · control_refused · act-1 · Target ambiguous")
+            .click();
+        harness.run_steps(3);
+
+        assert_eq!(harness.state().selected_record, Some(1));
+        assert!(harness.state().displayed_observation.is_none());
+        assert!(harness.state().texture.is_none());
+        let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(request["op"], "jarvis.frame.get");
+        assert_eq!(request["params"]["run_id"], "run-1");
+        assert_eq!(request["params"]["observation_id"], "obs-refusal-1");
+
+        // Clicking a refusal without an observation selects it without dispatching jarvis.frame.get.
+        harness
+            .get_by_label("3 · control_refused · act-2 · No capture attached")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().selected_record, Some(2));
+        assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn ax_tree_hierarchy_search_and_pick_as_target_updates_editor() {
+        let (mut app, input, _output) = app();
+        let source = include_str!("../../../../examples/balance.json");
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.source = source.into();
+        app.compiled_source = source.into();
+        app.capability_path = "balance.json".into();
+        app.compiled_path = app.capability_path.clone();
+        app.digest = "compiled-digest".into();
+        app.compiler_error = "stale error".into();
+        app.capability = Some(serde_json::from_str(source).unwrap());
+        app.editor = Some(crate::editor::Document::from_compiled_source(source).unwrap());
+
+        let mut run = snapshot();
+        run.observation = Some(
+            serde_json::from_value(json!({
+                "observation_id": "obs-ax",
+                "epoch": 3,
+                "complete": true,
+                "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                "nodes": [
+                    {"id": "n-win", "role": "window", "name": "Bank Window", "value": null, "enabled": true, "editable": false, "actions": [], "native_path": [0], "identifier": "win-main"},
+                    {"id": "n-form", "role": "group", "name": "Transfer Form", "value": null, "enabled": true, "editable": false, "actions": [], "native_path": [0, 1], "identifier": "form-transfer"},
+                    {"id": "n-btn", "role": "button", "name": "Submit Transfer", "value": "Ready", "enabled": true, "editable": false, "actions": ["press"], "native_path": [0, 1, 0], "identifier": "btn-submit"},
+                    {"id": "n-side", "role": "group", "name": "Sidebar", "value": null, "enabled": true, "editable": false, "actions": [], "native_path": [0, 2]},
+                    {"id": "n-help", "role": "button", "name": "Help", "value": null, "enabled": true, "editable": false, "actions": ["press"], "native_path": [0, 2, 0]},
+                    {"id": "n-float", "role": "label", "name": "Floating Banner", "value": "Notice", "enabled": true, "editable": false, "actions": [], "native_path": []}
+                ],
+                "screenshot": {"mime_type": "image/png", "base64": "", "width": 1, "height": 1}
+            }))
+            .unwrap(),
+        );
+        // Verify tree structure directly (empty native_path at root, parent/child hierarchy).
+        let nodes = &run.observation.as_ref().unwrap().nodes;
+        let tree = super::build_ax_tree(nodes);
+        assert_eq!(tree.roots, vec![0, 5]);
+        assert_eq!(tree.parent[1], Some(0));
+        assert_eq!(tree.parent[2], Some(1));
+        assert_eq!(tree.parent[5], None);
+
+        app.run = Some(run);
+        let mut harness = harness(app);
+        harness.run_steps(3);
+
+        // Expand "Accessibility tree".
+        harness.get_by_label("Accessibility tree").click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("n-float · label · Floating Banner · Notice")
+                .is_some()
+        );
+        assert!(harness.query_by_label("n-help · button · Help").is_some());
+
+        // Filter by identifier "btn-submit" — ancestors stay visible, unrelated branches hidden.
+        let (search_node, search_tree) = harness
+            .get_by_role_and_label(Role::TextInput, "Search accessibility tree")
+            .accesskit_node()
+            .locate();
+        harness.event(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_node: search_node,
+                target_tree: search_tree,
+                data: Some(egui::accesskit::ActionData::Value("btn-submit".into())),
+            },
+        ));
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("n-win · window · Bank Window · #win-main")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label("n-form · group · Transfer Form · #form-transfer")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label("n-btn · button · Submit Transfer · #btn-submit · Ready")
+                .is_some()
+        );
+        assert!(harness.query_by_label("n-help · button · Help").is_none());
+        assert!(
+            harness
+                .query_by_label("n-float · label · Floating Banner · Notice")
+                .is_none()
+        );
+
+        // Click "Pick as target" on the leaf node ("Submit Transfer", the 3rd visible Pick button).
+        let pick_buttons: Vec<_> = harness
+            .query_all_by_role_and_label(Role::Button, "Pick as target")
+            .collect();
+        assert_eq!(pick_buttons.len(), 3);
+        pick_buttons[2].click();
+        harness.run_steps(3);
+
+        assert!(harness.state().tab == Tab::Editor);
+        assert!(harness.state().compiler_error.is_empty());
+        assert!(!harness.state().current_compilation());
+        assert!(harness.state().notice.contains("Compile"));
+        assert!(
+            input.try_recv().is_err(),
+            "picking a target must not compile or dispatch implicitly"
+        );
+        let edited: Value = serde_json::from_str(&harness.state().source).unwrap();
+        let strategy = &edited["targets"]["submit_transfer"]["strategies"][0];
+        assert_eq!(strategy["role"], "button");
+        assert_eq!(strategy["name"], "Submit Transfer");
+        assert_eq!(strategy["identifier"], "btn-submit");
+        assert_eq!(strategy["ancestor"], "Transfer Form");
+    }
+
+    #[test]
+    fn editor_ui_target_rename_updates_steps_and_recoveries() {
+        let (mut app, input, _output) = app();
+        let source = include_str!("../../../../examples/balance.json");
+        app.tab = Tab::Editor;
+        app.source = source.into();
+        app.compiled_source = source.into();
+        app.capability_path = "balance.json".into();
+        app.compiled_path = app.capability_path.clone();
+        app.digest = "compiled-digest".into();
+        app.capability = Some(serde_json::from_str(source).unwrap());
+        app.editor = Some(crate::editor::Document::from_compiled_source(source).unwrap());
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 2400.0))
+            .build_ui_state(|ui, app| app.draw(ui), app);
+        harness.run_steps(3);
+
+        // Open "Targets" section.
+        harness.get_by_label("Targets").click();
+        harness.run_steps(3);
+
+        // Targets in balance.json are sorted alphabetically in BTreeMap:
+        // 0: balance, 1: dismiss, 2: member, 3: search, 4: status.
+        let (dismiss_node, dismiss_tree) = {
+            let inputs: Vec<_> = harness
+                .query_all_by_role_and_label(Role::TextInput, "Target key")
+                .collect();
+            assert_eq!(inputs.len(), 5);
+            inputs[1].accesskit_node().locate()
+        };
+        harness.event(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_node: dismiss_node,
+                target_tree: dismiss_tree,
+                data: Some(egui::accesskit::ActionData::Value("dismiss_banner".into())),
+            },
+        ));
+        harness.run_steps(3);
+
+        harness
+            .get_by_role_and_label(
+                Role::Button,
+                "Apply target rename and update step and recovery references",
+            )
+            .click();
+        harness.run_steps(3);
+
+        let edited: Value = serde_json::from_str(&harness.state().source).unwrap();
+        assert!(edited["targets"].get("dismiss").is_none());
+        assert!(edited["targets"].get("dismiss_banner").is_some());
+        assert_eq!(
+            edited["recoveries"][0]["action"]["target"],
+            "dismiss_banner"
+        );
+        assert!(!harness.state().current_compilation());
+        assert!(input.try_recv().is_err());
+
+        // Also rename "search" (index 3) which is referenced by both steps and recoveries[].when.target.
+        let (search_node, search_tree) = {
+            let inputs: Vec<_> = harness
+                .query_all_by_role_and_label(Role::TextInput, "Target key")
+                .collect();
+            assert_eq!(inputs.len(), 5);
+            inputs[3].accesskit_node().locate()
+        };
+        harness.event(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_node: search_node,
+                target_tree: search_tree,
+                data: Some(egui::accesskit::ActionData::Value("lookup_btn".into())),
+            },
+        ));
+        harness.run_steps(3);
+        harness
+            .get_by_role_and_label(
+                Role::Button,
+                "Apply target rename and update step and recovery references",
+            )
+            .click();
+        harness.run_steps(3);
+
+        let edited: Value = serde_json::from_str(&harness.state().source).unwrap();
+        assert!(edited["targets"].get("search").is_none());
+        assert!(edited["targets"].get("lookup_btn").is_some());
+        assert_eq!(edited["recoveries"][0]["when"]["target"], "lookup_btn");
+        assert_eq!(edited["steps"][1]["target"], "lookup_btn");
         assert!(input.try_recv().is_err());
     }
 }

@@ -247,6 +247,103 @@ impl Document {
         );
         Ok(())
     }
+
+    pub fn insert_semantic_target(
+        &mut self,
+        key: &str,
+        role: &str,
+        name: &str,
+        identifier: &str,
+        ancestor: &str,
+    ) -> Result<(), String> {
+        if key.is_empty()
+            || key.len() > 96
+            || self.targets.contains_key(key)
+            || self.targets.len() >= 128
+        {
+            return Err(
+                "Choose a new target key of at most 96 characters; the target limit is 128.".into(),
+            );
+        }
+        let stability = if identifier.is_empty() {
+            "semantic"
+        } else {
+            "identifier"
+        };
+        self.targets.insert(
+            key.into(),
+            Target {
+                strategies: vec![Strategy {
+                    role: role.into(),
+                    name: name.into(),
+                    identifier: identifier.into(),
+                    ancestor: ancestor.into(),
+                    ..Default::default()
+                }],
+                rationale: "Picked from captured accessibility tree".into(),
+                stability: stability.into(),
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+
+    pub fn unique_target_key(&self, suggested: &str) -> String {
+        let mut base = String::new();
+        let mut last_underscore = false;
+        for ch in suggested.chars() {
+            if ch.is_ascii_alphanumeric() {
+                base.push(ch.to_ascii_lowercase());
+                last_underscore = false;
+            } else if !base.is_empty() && !last_underscore {
+                base.push('_');
+                last_underscore = true;
+            }
+            if base.len() >= 90 {
+                break;
+            }
+        }
+        while base.ends_with('_') {
+            base.pop();
+        }
+        if base.is_empty() {
+            base = "target".into();
+        }
+        if !self.targets.contains_key(&base) {
+            return base;
+        }
+        for suffix in 2..=129 {
+            let candidate = format!("{base}_{suffix}");
+            if !self.targets.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+        format!("{base}_130")
+    }
+
+    pub fn rename_target(&mut self, old: &str, new: &str) -> Result<(), String> {
+        if new.is_empty() || new.len() > 96 || self.targets.contains_key(new) {
+            return Err("Target keys must be unique, nonempty, and at most 96 characters.".into());
+        }
+        let Some(target) = self.targets.remove(old) else {
+            return Err(format!("Target '{old}' does not exist."));
+        };
+        self.targets.insert(new.into(), target);
+        for step in &mut self.steps {
+            if step.target == old {
+                step.target = new.into();
+            }
+        }
+        for recovery in &mut self.recoveries {
+            if recovery.when.target == old {
+                recovery.when.target = new.into();
+            }
+            if recovery.action.target == old {
+                recovery.action.target = new.into();
+            }
+        }
+        Ok(())
+    }
     /// Only call for source that the canonical compiler has accepted. This
     /// parser is a lossless form adapter, not another compiler.
     pub fn from_compiled_source(source: &str) -> Result<Self, String> {
@@ -360,7 +457,7 @@ impl Document {
                         let mut name = ui.data(|data| data.get_temp::<String>(draft_id)).unwrap_or_else(|| key.clone());
                         field(ui, "Target key", &mut name, 96);
                         ui.data_mut(|data| data.insert_temp(draft_id, name.clone()));
-                        if name != key && ui.button("Apply target rename and update step references").clicked() { rename = Some((key.clone(), name)); }
+                        if name != key && ui.button("Apply target rename and update step and recovery references").clicked() { rename = Some((key.clone(), name)); }
                         if let Some(visual) = &mut target.visual {
                             ui.label("Visual anchor · exact pixels · human approval required");
                             ui.small(format!("Template {} · {}×{} pixels; frame {}×{}; scale {}", visual.sha256, visual.width, visual.height, visual.frame_width, visual.frame_height, visual.scale));
@@ -423,13 +520,10 @@ impl Document {
                 });
             }
             if let Some(key) = remove { self.targets.remove(&key); }
-            if let Some((old, new)) = rename {
-                if new.is_empty() || self.targets.contains_key(&new) {
-                    ui.colored_label(egui::Color32::RED, "Target keys must be unique and nonempty.");
-                } else if let Some(target) = self.targets.remove(&old) {
-                    self.targets.insert(new.clone(), target);
-                    for step in &mut self.steps { if step.target == old { step.target = new.clone(); } }
-                }
+            if let Some((old, new)) = rename
+                && let Err(error) = self.rename_target(&old, &new)
+            {
+                ui.colored_label(egui::Color32::RED, error);
             }
             if ui.add_enabled(self.targets.len() < 128, egui::Button::new("Add semantic target")).clicked() {
                 self.targets.insert(
@@ -909,6 +1003,78 @@ mod tests {
                 .err()
                 .unwrap()
                 .contains("unknown field")
+        );
+    }
+
+    #[test]
+    fn rename_target_updates_targets_steps_and_recoveries_and_rejects_invalid_keys() {
+        let source = include_str!("../../../../examples/balance.json");
+        let mut doc = Document::from_compiled_source(source).unwrap();
+
+        // Reject empty, duplicate, oversized, and unknown keys without mutating state.
+        assert!(doc.rename_target("search", "").is_err());
+        assert!(doc.rename_target("search", "dismiss").is_err());
+        assert!(doc.rename_target("search", &"a".repeat(97)).is_err());
+        assert!(doc.rename_target("nonexistent", "fresh").is_err());
+        assert!(doc.targets.contains_key("search"));
+        assert!(doc.targets.contains_key("dismiss"));
+
+        // Rename "search" (used in steps and recoveries[].when.target).
+        doc.rename_target("search", "lookup_button").unwrap();
+        assert!(!doc.targets.contains_key("search"));
+        assert!(doc.targets.contains_key("lookup_button"));
+        assert!(doc.steps.iter().all(|s| s.target != "search"));
+        assert!(doc.steps.iter().any(|s| s.target == "lookup_button"));
+        assert_eq!(doc.recoveries[0].when.target, "lookup_button");
+
+        // Rename "dismiss" (used in recoveries[].action.target).
+        doc.rename_target("dismiss", "close_banner").unwrap();
+        assert!(!doc.targets.contains_key("dismiss"));
+        assert!(doc.targets.contains_key("close_banner"));
+        assert_eq!(doc.recoveries[0].action.target, "close_banner");
+    }
+
+    #[test]
+    fn insert_semantic_target_adds_strategy_and_enforces_limits() {
+        let source = include_str!("../../../../examples/balance.json");
+        let mut doc = Document::from_compiled_source(source).unwrap();
+
+        doc.insert_semantic_target(
+            "submit_btn",
+            "button",
+            "Submit",
+            "btn-submit",
+            "Transfer Form",
+        )
+        .unwrap();
+        let target = doc.targets.get("submit_btn").unwrap();
+        assert_eq!(target.stability, "identifier");
+        assert_eq!(target.strategies.len(), 1);
+        assert_eq!(target.strategies[0].role, "button");
+        assert_eq!(target.strategies[0].name, "Submit");
+        assert_eq!(target.strategies[0].identifier, "btn-submit");
+        assert_eq!(target.strategies[0].ancestor, "Transfer Form");
+
+        // Reject empty, duplicate, and >96-char keys.
+        assert!(doc.insert_semantic_target("", "button", "X", "", "").is_err());
+        assert!(
+            doc.insert_semantic_target("submit_btn", "button", "X", "", "")
+                .is_err()
+        );
+        assert!(
+            doc.insert_semantic_target(&"k".repeat(97), "button", "X", "", "")
+                .is_err()
+        );
+
+        // Enforce 128-target limit.
+        while doc.targets.len() < 128 {
+            let key = doc.unique_target_key("extra");
+            doc.insert_semantic_target(&key, "button", "Extra", "", "")
+                .unwrap();
+        }
+        assert!(
+            doc.insert_semantic_target("one_too_many", "button", "Overflow", "", "")
+                .is_err()
         );
     }
 }
