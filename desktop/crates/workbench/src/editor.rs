@@ -492,11 +492,18 @@ impl Document {
                 ui.push_id(index, |ui| {
                     ui.group(|ui| {
                         field(ui, "Outcome ID", &mut outcome.id, 96);
-                        choice(ui, "Outcome kind", &mut outcome.kind, &["success", "business"]);
+                        choice(
+                            ui,
+                            "Outcome kind",
+                            &mut outcome.kind,
+                            &["success", "business"],
+                        );
                         field(ui, "Description", &mut outcome.description, 512);
                         let joined = outcome.outputs.join(",");
                         let mut draft = joined.clone();
-                        if field(ui, "Output names (comma-separated)", &mut draft, 512) && draft != joined {
+                        if field(ui, "Output names (comma-separated)", &mut draft, 512)
+                            && draft != joined
+                        {
                             outcome.outputs = draft
                                 .split(',')
                                 .map(str::trim)
@@ -566,7 +573,10 @@ impl Document {
                 self.recoveries.remove(index);
             }
             if ui
-                .add_enabled(self.recoveries.len() < 64, egui::Button::new("Add recovery"))
+                .add_enabled(
+                    self.recoveries.len() < 64,
+                    egui::Button::new("Add recovery"),
+                )
                 .clicked()
             {
                 let default_target = self.targets.keys().next().cloned().unwrap_or_default();
@@ -678,7 +688,12 @@ impl Document {
                                 }
                             } else {
                                 choice(ui, "Target", &mut step.target, &targets);
-                                choice(ui, "Business effect", &mut step.effect, &["read", "change"]);
+                                choice(
+                                    ui,
+                                    "Business effect",
+                                    &mut step.effect,
+                                    &["read", "change"],
+                                );
                             }
                             if matches!(step.kind.as_str(), "set_value" | "type_text" | "scroll") {
                                 reference_ui(

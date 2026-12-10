@@ -1,16 +1,19 @@
 use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor, rect_ui};
+use crate::launch::{extract_raw_paths, resolve_explicit_paths, resolve_paths};
 use crate::model::{
     Action, Capability, Control, Entry, Input, Observation, Record, RunList, RunSnapshot,
     revision_diff,
 };
-use crate::transport::{Backend, Frame, MAX_PENDING, Message, Request, Response};
+use crate::transport::{
+    ApiError, Backend, Frame, LogsReport, MAX_PENDING, Message, Request, Response, load_recent_logs,
+};
 use eframe::egui;
 use jarvis_desktop_ui::editable_text;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-use std::sync::mpsc::TryRecvError;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 const MAX_RECORDS: usize = 4096;
@@ -50,9 +53,13 @@ struct JobReply {
 }
 
 pub struct Workbench {
-    backend: Backend,
+    backend: Option<Backend>,
     backend_path: PathBuf,
     root: PathBuf,
+    launch_error: String,
+    launch_backend_input: String,
+    launch_root_input: String,
+    reconnected: bool,
     ready: bool,
     ops: BTreeSet<String>,
     next: u64,
@@ -86,6 +93,7 @@ pub struct Workbench {
     run_list_updated: Option<Instant>,
     next_list_poll: Instant,
     snapshot_valid: bool,
+    run_poll_stopped: bool,
     records: Vec<Record>,
     total_records: usize,
     selected_record: Option<usize>,
@@ -102,6 +110,9 @@ pub struct Workbench {
     anchor_search: PixelRect,
     anchor_click: PixelPoint,
     doctor: Value,
+    logs_rx: Option<Receiver<Result<LogsReport, String>>>,
+    logs_report: Option<LogsReport>,
+    logs_error: String,
     evidence: Value,
     export_path: String,
     trace_path: String,
@@ -119,10 +130,54 @@ pub struct Workbench {
 
 impl Workbench {
     pub fn new(backend: Backend, backend_path: PathBuf, root: PathBuf) -> Self {
-        let mut app = Self {
+        let mut app = Self::base(Some(backend), backend_path, root);
+        app.request("hello", json!({"protocol":1,"host":"jarvis-workbench"}), "");
+        app
+    }
+
+    pub fn from_launch_args(args: &[String], executable: Option<&Path>) -> Self {
+        let (raw_backend, raw_root) = extract_raw_paths(args);
+        let Some(executable) = executable else {
+            return Self::launch_recovery(
+                raw_backend,
+                raw_root,
+                "Cannot determine executable path; enter the backend binary path and workspace root."
+                    .into(),
+            );
+        };
+        match resolve_paths(args, executable) {
+            Ok((backend_path, root)) => match Backend::spawn(&backend_path, &root) {
+                Ok(backend) => Self::new(backend, backend_path, root),
+                Err(error) => Self::launch_recovery(
+                    backend_path.display().to_string(),
+                    root.display().to_string(),
+                    error,
+                ),
+            },
+            Err(error) => Self::launch_recovery(raw_backend, raw_root, error),
+        }
+    }
+
+    pub fn launch_recovery(backend_input: String, root_input: String, reason: String) -> Self {
+        let mut app = Self::base(None, PathBuf::new(), PathBuf::new());
+        app.launch_backend_input = backend_input;
+        app.launch_root_input = root_input;
+        app.launch_error = reason;
+        app.notice = "Startup path inference or backend launch failed. Confirm paths below to launch the local backend.".into();
+        app
+    }
+
+    fn base(backend: Option<Backend>, backend_path: PathBuf, root: PathBuf) -> Self {
+        let launch_backend_input = backend_path.display().to_string();
+        let launch_root_input = root.display().to_string();
+        Self {
             backend,
             backend_path,
             root,
+            launch_error: String::new(),
+            launch_backend_input,
+            launch_root_input,
+            reconnected: false,
             ready: false,
             ops: BTreeSet::new(),
             next: 0,
@@ -156,6 +211,7 @@ impl Workbench {
             run_list_updated: None,
             next_list_poll: Instant::now(),
             snapshot_valid: false,
+            run_poll_stopped: false,
             records: Vec::new(),
             total_records: 0,
             selected_record: None,
@@ -182,6 +238,9 @@ impl Workbench {
             },
             anchor_click: PixelPoint { x: 16, y: 16 },
             doctor: Value::Null,
+            logs_rx: None,
+            logs_report: None,
+            logs_error: String::new(),
             evidence: Value::Null,
             export_path: String::new(),
             trace_path: String::new(),
@@ -195,9 +254,65 @@ impl Workbench {
             discovery_id: String::new(),
             discovery: Value::Null,
             discovery_finished: true,
-        };
-        app.request("hello", json!({"protocol":1,"host":"jarvis-workbench"}), "");
-        app
+        }
+    }
+
+    fn reset_backend_session(&mut self) {
+        self.ready = false;
+        self.ops.clear();
+        self.pending.clear();
+        self.jobs.clear();
+        self.run_id.clear();
+        self.run = None;
+        self.snapshot_valid = false;
+        self.run_poll_stopped = false;
+        self.records.clear();
+        self.total_records = 0;
+        self.selected_record = None;
+        self.texture = None;
+        self.displayed_observation = None;
+        self.image_error.clear();
+        self.evidence = Value::Null;
+        self.control_pending = None;
+        self.selected_node.clear();
+        self.human_text.clear();
+        self.run_assisted = false;
+        self.discovery_id.clear();
+        self.discovery = Value::Null;
+        self.discovery_finished = true;
+        self.run_list = RunList::default();
+        self.run_list_updated = None;
+    }
+
+    fn reconnect_with(&mut self, backend: Backend) {
+        self.reset_backend_session();
+        self.backend = Some(backend);
+        self.reconnected = true;
+        self.notice =
+            "Reconnecting to a fresh backend. Previous in-memory run sessions were cleared.".into();
+        self.request("hello", json!({"protocol":1,"host":"jarvis-workbench"}), "");
+    }
+
+    fn attach_launched_backend(&mut self, backend: Backend, backend_path: PathBuf, root: PathBuf) {
+        self.reset_backend_session();
+        self.backend = Some(backend);
+        self.backend_path = backend_path;
+        self.root = root;
+        self.launch_error.clear();
+        self.error.clear();
+        self.reconnected = false;
+        self.notice = "Connecting to the local backend…".into();
+        self.request("hello", json!({"protocol":1,"host":"jarvis-workbench"}), "");
+    }
+
+    fn launch_from_recovery(&mut self) {
+        match resolve_explicit_paths(&self.launch_backend_input, &self.launch_root_input) {
+            Ok((backend_path, root)) => match Backend::spawn(&backend_path, &root) {
+                Ok(backend) => self.attach_launched_backend(backend, backend_path, root),
+                Err(error) => self.launch_error = error,
+            },
+            Err(error) => self.launch_error = error,
+        }
     }
 
     fn busy(&self, op: &str) -> bool {
@@ -206,6 +321,10 @@ impl Workbench {
     }
 
     fn request(&mut self, op: &str, params: Value, subject: &str) -> bool {
+        let Some(backend) = &self.backend else {
+            self.error = "Backend is not launched.".into();
+            return false;
+        };
         if op != "hello" && (!self.ready || !self.ops.contains(op)) {
             self.error = format!("The connected backend does not advertise {op}.");
             return false;
@@ -222,7 +341,7 @@ impl Workbench {
             .get("run_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        match self.backend.send(Request {
+        match backend.send(Request {
             id: id.clone(),
             op: op.into(),
             params,
@@ -241,7 +360,8 @@ impl Workbench {
                 );
                 if !matches!(
                     op,
-                    "jarvis.run.get"
+                    "hello"
+                        | "jarvis.run.get"
                         | "jarvis.run.list"
                         | "jarvis.discovery.get"
                         | "jarvis.job.get"
@@ -258,8 +378,32 @@ impl Workbench {
     }
 
     fn poll(&mut self, context: &egui::Context) {
+        if let Some(rx) = &self.logs_rx {
+            match rx.try_recv() {
+                Ok(Ok(report)) => {
+                    self.logs_report = Some(report);
+                    self.logs_error.clear();
+                    self.logs_rx = None;
+                }
+                Ok(Err(error)) => {
+                    self.logs_error = error;
+                    self.logs_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.logs_error = "Log reader stopped unexpectedly.".into();
+                    self.logs_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if self.backend.is_none() {
+            return;
+        }
         for _ in 0..MAX_PENDING {
-            match self.backend.poll() {
+            let Some(backend) = &self.backend else {
+                break;
+            };
+            match backend.poll() {
                 Ok(Message::Reply {
                     response,
                     frame,
@@ -274,7 +418,7 @@ impl Workbench {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if self.ready {
-                        self.error = "Backend connection ended. Pending actions have uncertain outcomes; reconnect explicitly.".into();
+                        self.error = "Backend connection ended. Pending actions have uncertain outcomes; reconnect explicitly. Inspect jarvis logs --tail 50 for details.".into();
                     }
                     self.ready = false;
                     self.pending.clear();
@@ -292,7 +436,9 @@ impl Workbench {
                 .values()
                 .any(|job| job.original.sent.elapsed() > Duration::from_secs(45))
         {
-            self.backend.stop();
+            if let Some(backend) = &self.backend {
+                backend.stop();
+            }
             self.ready = false;
             self.pending.clear();
             self.jobs.clear();
@@ -315,6 +461,7 @@ impl Workbench {
         if self.ready && Instant::now() >= self.next_poll {
             self.next_poll = Instant::now() + Duration::from_millis(600);
             if !self.run_id.is_empty()
+                && !self.run_poll_stopped
                 && self
                     .run
                     .as_ref()
@@ -355,7 +502,9 @@ impl Workbench {
     ) {
         let Some(pending) = self.pending.remove(&response.id) else {
             self.error = "Received an uncorrelated backend response; connection stopped.".into();
-            self.backend.stop();
+            if let Some(backend) = &self.backend {
+                backend.stop();
+            }
             self.ready = false;
             return;
         };
@@ -375,6 +524,12 @@ impl Workbench {
             }
             if pending.op == "jarvis.run.get" {
                 self.snapshot_valid = false;
+                if is_not_found_error(response.error.as_ref()) {
+                    self.run_poll_stopped = true;
+                }
+            }
+            if pending.op == "jarvis.discovery.get" && is_not_found_error(response.error.as_ref()) {
+                self.discovery_finished = true;
             }
             if matches!(
                 pending.op.as_str(),
@@ -556,9 +711,20 @@ impl Workbench {
                 }
                 self.ops = hello.ops.into_iter().collect();
                 self.ready = true;
-                self.notice =
-                    "Connected · native runs require explicit invocation and approval".into();
-                self.request("jarvis.catalog.list", json!({}), "");
+                self.notice = if self.reconnected {
+                    self.reconnected = false;
+                    "Reconnected to a fresh backend. Previous in-memory run sessions were cleared."
+                        .into()
+                } else {
+                    "Connected · native runs require explicit invocation and approval".into()
+                };
+                let prior_error = self.error.clone();
+                if self.ops.contains("jarvis.catalog.list") {
+                    self.request("jarvis.catalog.list", json!({}), "");
+                }
+                if !prior_error.is_empty() && self.error.is_empty() {
+                    self.error = prior_error;
+                }
             }
             "jarvis.catalog.list" => {
                 #[derive(Deserialize)]
@@ -918,41 +1084,68 @@ impl Workbench {
                 ui.heading("Jarvis");
                 ui.label("Native automation workbench");
                 ui.separator();
-                ui.label(if self.ready {
+                ui.label(if self.backend.is_none() {
+                    "Not launched"
+                } else if self.ready {
                     "Connected"
                 } else {
                     "Disconnected"
                 });
-                ui.label(format!(
-                    "{} request(s) · {} job(s)",
-                    self.pending.len(),
-                    self.jobs.len()
-                ));
-                if !self.ready && ui.button("Reconnect backend").clicked() {
+                if self.backend.is_some() {
+                    ui.label(format!(
+                        "{} request(s) · {} job(s)",
+                        self.pending.len(),
+                        self.jobs.len()
+                    ));
+                }
+                if self.backend.is_some() && !self.ready && ui.button("Reconnect backend").clicked()
+                {
                     match Backend::spawn(&self.backend_path, &self.root) {
-                        Ok(backend) => {
-                            self.backend = backend;
-                            self.pending.clear();
-                            self.jobs.clear();
-                            self.request(
-                                "hello",
-                                json!({"protocol":1,"host":"jarvis-workbench"}),
-                                "",
-                            );
-                        }
+                        Ok(backend) => self.reconnect_with(backend),
                         Err(error) => self.error = error,
                     }
                 }
             });
-            if !self.error.is_empty() {
-                ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &self.error);
-            } else {
+            if !self.notice.is_empty() {
                 ui.label(&self.notice);
+            }
+            if !self.error.is_empty() {
+                let mut dismiss = false;
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(255, 218, 214))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(186, 26, 26)))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(egui::Color32::from_rgb(147, 0, 10), &self.error);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Dismiss").clicked() {
+                                        dismiss = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                if dismiss {
+                    self.error.clear();
+                }
             }
             for job in self.jobs.values() {
                 ui.small(format!("{} · {}", job.original.op, job.status));
             }
         });
+        if self.backend.is_none() {
+            egui::CentralPanel::default().show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("launch-recovery-scroll")
+                    .show(ui, |ui| self.launch_recovery_ui(ui));
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            return;
+        }
         egui::Panel::left("navigation")
             .resizable(false)
             .default_size(170.0)
@@ -990,6 +1183,44 @@ impl Workbench {
                 });
         });
         ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn launch_recovery_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Launch recovery");
+        ui.label("Jarvis Workbench could not start its local backend automatically.");
+        if !self.launch_error.is_empty() {
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgb(255, 218, 214))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(186, 26, 26)))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.colored_label(egui::Color32::from_rgb(147, 0, 10), &self.launch_error);
+                });
+        }
+        ui.add_space(8.0);
+        editable_text(
+            ui,
+            "Backend binary path",
+            "launch-backend-path",
+            &mut self.launch_backend_input,
+            4096,
+            false,
+        );
+        editable_text(
+            ui,
+            "Workspace root",
+            "launch-root-path",
+            &mut self.launch_root_input,
+            4096,
+            false,
+        );
+        ui.add_space(8.0);
+        if ui.button("Launch backend").clicked() {
+            self.launch_from_recovery();
+        }
+        ui.add_space(8.0);
+        ui.small("For durable backend diagnostics, run: jarvis logs --tail 50");
     }
 
     fn catalog_ui(&mut self, ui: &mut egui::Ui) {
@@ -1681,6 +1912,7 @@ impl Workbench {
         self.run_id = id;
         self.run = None;
         self.snapshot_valid = false;
+        self.run_poll_stopped = false;
         self.records.clear();
         self.total_records = 0;
         self.selected_record = None;
@@ -2003,6 +2235,71 @@ impl Workbench {
         }
         json_view(ui, &self.doctor);
         ui.separator();
+        ui.heading("Local backend logs");
+        ui.label("Read-only tail from the backend's redacted durable log (jarvis logs --tail 50).");
+        ui.horizontal(|ui| {
+            let loading = self.logs_rx.is_some();
+            if ui
+                .add_enabled(
+                    !loading && !self.backend_path.as_os_str().is_empty(),
+                    egui::Button::new("Load recent logs"),
+                )
+                .clicked()
+            {
+                self.logs_error.clear();
+                self.logs_rx = Some(load_recent_logs(
+                    self.backend_path.clone(),
+                    self.root.clone(),
+                ));
+            }
+            if loading {
+                ui.small("Loading recent logs…");
+            }
+            if let Some(report) = &self.logs_report
+                && !report.dir.is_empty()
+            {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.monospace(&report.dir);
+                });
+            }
+        });
+        if !self.logs_error.is_empty() {
+            ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &self.logs_error);
+        }
+        if let Some(report) = &self.logs_report {
+            if !report.enabled {
+                ui.small("File logging is disabled (JARVIS_FILE_LOG=0).");
+            }
+            let lines = report
+                .tail
+                .as_ref()
+                .map_or(&[][..], |tail| tail.lines.as_slice());
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgb(243, 244, 246))
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgb(198, 198, 205),
+                ))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    egui::ScrollArea::both()
+                        .id_salt("local-backend-logs")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            if lines.is_empty() {
+                                ui.monospace("No log lines recorded yet.");
+                            } else {
+                                for line in lines {
+                                    ui.monospace(line);
+                                }
+                            }
+                        });
+                });
+        } else if self.logs_rx.is_none() && self.logs_error.is_empty() {
+            ui.label("No logs loaded.");
+        }
+        ui.separator();
         ui.heading("Gemini credential");
         ui.label("The backend keeps this credential in memory. Sending it clears this field; request payloads and backend stderr are never logged by this workbench.");
         editable_text(
@@ -2101,6 +2398,17 @@ impl Workbench {
         }
         json_view(ui, &self.trace);
     }
+}
+
+fn is_not_found_error(error: Option<&ApiError>) -> bool {
+    error.is_some_and(|e| {
+        let code = e.code.to_ascii_lowercase();
+        let message = e.message.to_ascii_lowercase();
+        code == "not_found"
+            || code.contains("not_found")
+            || message.contains("not found")
+            || message.contains("unknown run")
+    })
 }
 
 fn run_status(run: &RunSnapshot) -> String {
@@ -2943,5 +3251,333 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn error_banner_keeps_notice_visible_and_dismiss_clears_error_without_requests() {
+        let (mut app, input, _output) = app();
+        app.notice =
+            "Reconnected to a fresh backend. Previous in-memory run sessions were cleared.".into();
+        app.error = "Backend exited with code 1. Inspect jarvis logs --tail 50 for details.".into();
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label(
+                    "Reconnected to a fresh backend. Previous in-memory run sessions were cleared."
+                )
+                .is_some(),
+            "notice row must remain visible when an error is active"
+        );
+        assert!(
+            harness
+                .query_by_label(
+                    "Backend exited with code 1. Inspect jarvis logs --tail 50 for details."
+                )
+                .is_some(),
+            "error banner must render error text"
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Dismiss")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.state().error.is_empty());
+        assert!(
+            harness
+                .query_by_label(
+                    "Reconnected to a fresh backend. Previous in-memory run sessions were cleared."
+                )
+                .is_some(),
+            "dismissing error must preserve notice"
+        );
+        assert!(
+            input.try_recv().is_err(),
+            "dismissing error must not send any backend request"
+        );
+    }
+
+    #[test]
+    fn reconnect_resets_stale_session_state_and_stops_old_polling() {
+        let (mut app, _old_input, old_output) = app();
+        app.run_id = "stale-run-1".into();
+        app.run = Some(snapshot());
+        app.snapshot_valid = true;
+        app.total_records = 3;
+        app.selected_record = Some(0);
+        app.displayed_observation = visual_snapshot().observation;
+        app.evidence = json!({"verdict":"passed"});
+        app.control_pending = Some((3, 14, "obs-14".into()));
+        app.discovery_id = "stale-discovery-1".into();
+        app.discovery = json!({"phase":"running"});
+        app.discovery_finished = false;
+        app.run_list.desktop_owner = "stale-run-1".into();
+        app.run_list_updated = Some(Instant::now());
+
+        old_output
+            .send(Message::Disconnected(
+                "Backend exited with code 1. Inspect jarvis logs --tail 50 for details.".into(),
+            ))
+            .unwrap();
+        app.poll(&egui::Context::default());
+        assert!(!app.ready);
+        assert!(app.error.contains("Backend exited with code 1."));
+
+        let (fresh_backend, fresh_input, fresh_output) = Backend::test_pair();
+        app.reconnect_with(fresh_backend);
+
+        assert!(app.run_id.is_empty());
+        assert!(app.run.is_none());
+        assert!(!app.snapshot_valid);
+        assert!(app.records.is_empty());
+        assert_eq!(app.total_records, 0);
+        assert!(app.selected_record.is_none());
+        assert!(app.texture.is_none());
+        assert!(app.displayed_observation.is_none());
+        assert!(app.evidence.is_null());
+        assert!(app.control_pending.is_none());
+        assert!(app.discovery_id.is_empty());
+        assert!(app.discovery.is_null());
+        assert!(app.discovery_finished);
+        assert!(app.run_list.runs.is_empty());
+        assert!(app.run_list_updated.is_none());
+
+        let hello: Value = serde_json::from_slice(&fresh_input.try_recv().unwrap()).unwrap();
+        assert_eq!(hello["op"], "hello");
+        fresh_output
+            .send(Message::Reply {
+                response: Response {
+                    id: hello["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({
+                        "protocol": 1,
+                        "ops": ["jarvis.catalog.list", "jarvis.run.get", "jarvis.discovery.get"]
+                    })),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        app.next_poll = Instant::now();
+        app.poll(&egui::Context::default());
+        assert!(app.ready);
+        assert_eq!(
+            app.notice,
+            "Reconnected to a fresh backend. Previous in-memory run sessions were cleared."
+        );
+        assert!(
+            app.error.contains("Backend exited with code 1."),
+            "prior disconnect error remains dismissable after reconnect"
+        );
+        let mut ops = Vec::new();
+        while let Ok(bytes) = fresh_input.try_recv() {
+            let req: Value = serde_json::from_slice(&bytes).unwrap();
+            ops.push(req["op"].as_str().unwrap().to_owned());
+        }
+        assert!(
+            !ops.iter()
+                .any(|op| op == "jarvis.run.get" || op == "jarvis.discovery.get"),
+            "reconnect must send zero stale run or discovery polls, got: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn run_get_not_found_stops_active_polling_loop() {
+        for (code, message) in [("not_found", "run not found"), ("E_JARVIS", "unknown run")] {
+            let (mut app, input, output) = app();
+            app.run_id = "stale-run".into();
+            app.next_poll = Instant::now();
+            app.poll(&egui::Context::default());
+            let req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+            assert_eq!(req["op"], "jarvis.run.get");
+
+            output
+                .send(Message::Reply {
+                    response: Response {
+                        id: req["id"].as_str().unwrap().into(),
+                        ok: false,
+                        result: None,
+                        error: Some(ApiError {
+                            code: code.into(),
+                            message: message.into(),
+                        }),
+                    },
+                    frame: None,
+                    image_error: None,
+                })
+                .unwrap();
+            app.poll(&egui::Context::default());
+            assert!(app.run_poll_stopped);
+            assert!(!app.snapshot_valid);
+
+            app.next_poll = Instant::now();
+            app.poll(&egui::Context::default());
+            assert!(
+                input.try_recv().is_err(),
+                "not_found error ({code}: {message}) must stop jarvis.run.get polling"
+            );
+        }
+    }
+
+    #[test]
+    fn launch_recovery_opens_on_unrecognized_path_and_renders_controls() {
+        let app = Workbench::from_launch_args(
+            &[],
+            Some(std::path::Path::new(
+                "/Applications/JarvisWorkbench.app/Contents/MacOS/jarvis-workbench",
+            )),
+        );
+        assert!(app.backend.is_none());
+        assert!(app.launch_error.contains("Cannot infer product root"));
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Launch recovery").is_some());
+        assert!(
+            harness
+                .query_by_label("For durable backend diagnostics, run: jarvis logs --tail 50")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::TextInput, "Backend binary path")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::TextInput, "Workspace root")
+                .is_some()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Launch backend")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.state().backend.is_none());
+        assert!(
+            harness
+                .state()
+                .launch_error
+                .contains("Enter a backend binary path")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_recovery_launches_valid_backend_and_diagnostics_loads_recent_logs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("jarvis-workbench-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock-jarvis.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$1" = "logs" ]; then
+  printf '{"dir":"/tmp/jarvis-test-logs","enabled":true,"tail":{"stem":"serve","lines":["2026-12-09T09:14:02Z [INFO] session start","2026-12-09T09:14:03Z [WARN] stderr: redacted"]}}\n'
+  exit 0
+fi
+if [ "$1" = "serve" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"op":"hello"'*)
+        printf '{"id":"workbench-1","ok":true,"result":{"protocol":1,"ops":["jarvis.catalog.list","jarvis.doctor"]}}\n'
+        ;;
+      *'"op":"jarvis.catalog.list"'*)
+        printf '{"id":"workbench-2","ok":true,"result":{"entries":[]}}\n'
+        ;;
+    esac
+  done
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let app = Workbench::from_launch_args(
+            &[],
+            Some(std::path::Path::new("/tmp/relocated/jarvis-workbench")),
+        );
+        assert!(app.backend.is_none());
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        let (backend_node, backend_tree) = harness
+            .get_by_role_and_label(Role::TextInput, "Backend binary path")
+            .accesskit_node()
+            .locate();
+        harness.event(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_node: backend_node,
+                target_tree: backend_tree,
+                data: Some(egui::accesskit::ActionData::Value(
+                    script.to_string_lossy().into_owned().into_boxed_str(),
+                )),
+            },
+        ));
+        let (root_node, root_tree) = harness
+            .get_by_role_and_label(Role::TextInput, "Workspace root")
+            .accesskit_node()
+            .locate();
+        harness.event(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_node: root_node,
+                target_tree: root_tree,
+                data: Some(egui::accesskit::ActionData::Value(
+                    dir.to_string_lossy().into_owned().into_boxed_str(),
+                )),
+            },
+        ));
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Launch backend")
+            .click();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !harness.state().ready {
+            harness.run_steps(2);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            harness.state().backend.is_some() && harness.state().ready,
+            "Launch backend must connect and transition to normal tabs; launch_error={}, error={}",
+            harness.state().launch_error,
+            harness.state().error
+        );
+        assert!(harness.query_by_label("Diagnostics").is_some());
+
+        // Switch to Diagnostics and click Load recent logs.
+        harness.state_mut().tab = Tab::Diagnostics;
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Load recent logs")
+            .click();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && harness.state().logs_report.is_none() {
+            harness.run_steps(2);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        harness.run_steps(2);
+        assert!(
+            harness.query_by_label("/tmp/jarvis-test-logs").is_some(),
+            "Diagnostics must display resolved log directory"
+        );
+        assert!(
+            harness
+                .query_by_label("2026-12-09T09:14:02Z [INFO] session start")
+                .is_some(),
+            "Diagnostics must display redacted tail lines"
+        );
+
+        drop(harness);
+        crate::transport::finish_shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

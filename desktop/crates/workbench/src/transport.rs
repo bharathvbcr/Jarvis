@@ -4,17 +4,74 @@ use eframe::egui::ColorImage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAX_PENDING: usize = 8;
 pub const MAX_RESPONSE: usize = 20 * 1024 * 1024;
 pub const MAX_REQUEST: usize = 4 * 1024 * 1024;
+const MAX_LOGS_OUTPUT: usize = 2 * 1024 * 1024;
+const LOGS_HINT: &str = "Inspect jarvis logs --tail 50 for details.";
 static SUPERVISORS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+type ExitState = Arc<(Mutex<Option<ExitStatus>>, Condvar)>;
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct LogsTail {
+    #[serde(default)]
+    pub stem: String,
+    #[serde(default)]
+    pub lines: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct LogsReport {
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub enabled: bool,
+    pub tail: Option<LogsTail>,
+}
+
+/// Runs `jarvis logs --json --tail 50` read-only on a background thread so UI
+/// frames never block on subprocess execution. Raw stderr is discarded.
+pub fn load_recent_logs(binary: PathBuf, root: PathBuf) -> Receiver<Result<LogsReport, String>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = Command::new(&binary)
+            .args(["logs", "--json", "--tail", "50"])
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| format!("Cannot run jarvis logs: {e}"))
+            .and_then(|output| {
+                if !output.status.success() {
+                    let detail = output
+                        .status
+                        .code()
+                        .map_or_else(|| "unknown status".into(), |code| format!("code {code}"));
+                    return Err(format!("jarvis logs exited with {detail}."));
+                }
+                parse_logs_report(&output.stdout)
+            });
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+pub fn parse_logs_report(stdout: &[u8]) -> Result<LogsReport, String> {
+    if stdout.len() > MAX_LOGS_OUTPUT {
+        return Err("jarvis logs output exceeded 2 MiB.".into());
+    }
+    serde_json::from_slice(stdout)
+        .map_err(|_| "jarvis logs emitted invalid JSON; raw output withheld.".into())
+}
 
 /// Called after the native event loop returns, so process reaping never blocks
 /// a live UI frame and child processes are not orphaned when main exits.
@@ -96,6 +153,7 @@ impl Backend {
         let (requests, incoming) = mpsc::sync_channel::<Vec<u8>>(MAX_PENDING);
         let (outgoing, messages) = mpsc::sync_channel(MAX_PENDING);
         let stop = Arc::new(AtomicBool::new(false));
+        let exit_state: ExitState = Arc::new((Mutex::new(None), Condvar::new()));
         let writer_stop = stop.clone();
         std::thread::spawn(move || {
             while !writer_stop.load(Ordering::Acquire) {
@@ -117,30 +175,45 @@ impl Backend {
             }
         });
         let reader_stop = stop.clone();
+        let reader_exit = exit_state.clone();
         std::thread::spawn(move || {
-            read_responses(output, &outgoing, &reader_stop);
+            read_responses(output, &outgoing, &reader_stop, Some(&reader_exit));
             reader_stop.store(true, Ordering::Release);
         });
         let supervisor_stop = stop.clone();
+        let supervisor_exit = exit_state;
         let supervisor = std::thread::spawn(move || {
+            let record_exit = |status: ExitStatus| {
+                let (lock, cvar) = &*supervisor_exit;
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = Some(status);
+                    cvar.notify_all();
+                }
+            };
             loop {
                 match child.try_wait() {
-                    Ok(Some(_)) => break,
+                    Ok(Some(status)) => {
+                        record_exit(status);
+                        break;
+                    }
                     Ok(None) if !supervisor_stop.load(Ordering::Acquire) => {
-                        std::thread::sleep(Duration::from_millis(50))
+                        std::thread::sleep(Duration::from_millis(25))
                     }
                     _ => {
                         // The writer closes stdin first; allow bounded graceful
                         // backend cancellation before forcing process teardown.
                         let deadline = Instant::now() + Duration::from_millis(750);
                         while Instant::now() < deadline {
-                            if matches!(child.try_wait(), Ok(Some(_))) {
+                            if let Ok(Some(status)) = child.try_wait() {
+                                record_exit(status);
                                 return;
                             }
                             std::thread::sleep(Duration::from_millis(25));
                         }
                         let _ = child.kill();
-                        let _ = child.wait();
+                        if let Ok(status) = child.wait() {
+                            record_exit(status);
+                        }
                         break;
                     }
                 }
@@ -234,12 +307,46 @@ fn bounded_line(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-fn read_responses(output: impl Read, outgoing: &SyncSender<Message>, stop: &AtomicBool) {
+fn wait_for_exit_status(exit_state: Option<&ExitState>) -> Option<ExitStatus> {
+    let (lock, cvar) = &**exit_state?;
+    let guard = lock.lock().ok()?;
+    if let Some(status) = *guard {
+        return Some(status);
+    }
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, Duration::from_millis(250), |status| status.is_none())
+        .ok()?;
+    *guard
+}
+
+pub fn format_disconnect_message(base: &str, exit_code: Option<i32>) -> String {
+    match exit_code {
+        Some(code) => format!("Backend exited with code {code}. {LOGS_HINT}"),
+        None => format!("{base} {LOGS_HINT}"),
+    }
+}
+
+fn read_responses(
+    output: impl Read,
+    outgoing: &SyncSender<Message>,
+    stop: &AtomicBool,
+    exit_state: Option<&ExitState>,
+) {
     let mut reader = BufReader::new(output);
     let result = (|| -> Result<(), String> {
         while !stop.load(Ordering::Acquire) {
             let Some(bytes) = bounded_line(&mut reader)? else {
-                return Err("Backend closed its response stream.".into());
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let status = wait_for_exit_status(exit_state);
+                let message = match status {
+                    Some(status) => {
+                        format_disconnect_message("Backend exited unexpectedly.", status.code())
+                    }
+                    None => format_disconnect_message("Backend closed its response stream.", None),
+                };
+                return Err(message);
             };
             let response: Response = serde_json::from_slice(&bytes)
                 .map_err(|_| "Backend emitted invalid JSON; raw response withheld.")?;
@@ -283,7 +390,12 @@ fn read_responses(output: impl Read, outgoing: &SyncSender<Message>, stop: &Atom
         Ok(())
     })();
     if let Err(error) = result {
-        let _ = outgoing.try_send(Message::Disconnected(error));
+        let message = if error.contains("jarvis logs --tail 50") {
+            error
+        } else {
+            format_disconnect_message(&error, None)
+        };
+        let _ = outgoing.try_send(Message::Disconnected(message));
     }
 }
 
@@ -429,12 +541,82 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         for raw in [b"secret text\n".as_slice(), b"{\"id\":\"x\",\"ok\":true}\n"] {
             let (out, input) = std::sync::mpsc::sync_channel(8);
-            super::read_responses(Cursor::new(raw), &out, &AtomicBool::new(false));
+            super::read_responses(Cursor::new(raw), &out, &AtomicBool::new(false), None);
             match input.try_recv().unwrap() {
-                super::Message::Disconnected(message) => assert!(!message.contains("secret text")),
+                super::Message::Disconnected(message) => {
+                    assert!(!message.contains("secret text"));
+                    assert!(message.contains("jarvis logs --tail 50"));
+                }
                 _ => panic!("invalid stream accepted"),
             }
         }
+    }
+
+    #[test]
+    fn disconnect_message_includes_exit_code_and_logs_hint() {
+        assert_eq!(
+            super::format_disconnect_message("Backend exited unexpectedly.", Some(1)),
+            "Backend exited with code 1. Inspect jarvis logs --tail 50 for details."
+        );
+        assert_eq!(
+            super::format_disconnect_message("Backend closed its response stream.", None),
+            "Backend closed its response stream. Inspect jarvis logs --tail 50 for details."
+        );
+    }
+
+    #[test]
+    fn parse_logs_report_reads_directory_and_redacted_tail_lines() {
+        let raw = br#"{
+            "dir": "/tmp/jarvis-logs",
+            "enabled": true,
+            "tail": {
+                "stem": "serve",
+                "lines": [
+                    "2026-12-09T09:14:02Z [INFO] session start",
+                    "2026-12-09T09:14:03Z [WARN] stderr: redacted"
+                ]
+            }
+        }"#;
+        let report = super::parse_logs_report(raw).unwrap();
+        assert_eq!(report.dir, "/tmp/jarvis-logs");
+        assert!(report.enabled);
+        let tail = report.tail.unwrap();
+        assert_eq!(tail.stem, "serve");
+        assert_eq!(tail.lines.len(), 2);
+        assert!(super::parse_logs_report(b"secret raw text").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_records_nonzero_child_exit_code_on_disconnect() {
+        use std::time::{Duration, Instant};
+        let backend = Backend::spawn(
+            std::path::Path::new("/bin/false"),
+            std::path::Path::new("/tmp"),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let message = loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for disconnect"
+            );
+            match backend.poll() {
+                Ok(super::Message::Disconnected(msg)) => break msg,
+                Ok(super::Message::Reply { .. }) => panic!("unexpected reply from /bin/false"),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("unexpected channel error: {err}"),
+            }
+        };
+        assert!(
+            message.contains("Backend exited with code 1."),
+            "unexpected disconnect message: {message}"
+        );
+        assert!(message.contains("jarvis logs --tail 50"));
+        drop(backend);
+        super::finish_shutdown().unwrap();
     }
 
     #[test]
