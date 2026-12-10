@@ -228,6 +228,26 @@ struct Limits {
 }
 
 impl Document {
+    pub fn visual_anchor(&self, key: &str) -> Option<&VisualAnchor> {
+        self.targets.get(key)?.visual.as_ref()
+    }
+
+    pub fn update_visual_anchor(
+        &mut self,
+        key: &str,
+        search: PixelRect,
+        click: PixelPoint,
+    ) -> Result<(), String> {
+        let visual = self
+            .targets
+            .get_mut(key)
+            .and_then(|target| target.visual.as_mut())
+            .ok_or_else(|| format!("Visual target `{key}` no longer exists."))?;
+        visual.search = search;
+        visual.click = click;
+        Ok(())
+    }
+
     pub fn insert_visual(&mut self, key: &str, visual: VisualAnchor) -> Result<(), String> {
         if key.is_empty()
             || key.len() > 96
@@ -274,7 +294,7 @@ impl Document {
         Ok(source)
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+    pub fn ui(&mut self, ui: &mut egui::Ui, open_anchor_studio: &mut Option<String>) -> bool {
         let before = self.source();
         ui.heading("Structured capability editor");
         ui.label("Edit the artifact using forms. Compile to validate types, targets, edges and policy before registration or execution.");
@@ -364,6 +384,9 @@ impl Document {
                         if let Some(visual) = &mut target.visual {
                             ui.label("Visual anchor · exact pixels · human approval required");
                             ui.small(format!("Template {} · {}×{} pixels; frame {}×{}; scale {}", visual.sha256, visual.width, visual.height, visual.frame_width, visual.frame_height, visual.scale));
+                            if ui.button("Open in Anchor Studio").clicked() {
+                                *open_anchor_studio = Some(key.clone());
+                            }
                             rect_ui(ui, "Search region", &mut visual.search, visual.frame_width, visual.frame_height);
                             number(ui, "Click X inside template", &mut visual.click.x, 0..=visual.width.saturating_sub(1));
                             number(ui, "Click Y inside template", &mut visual.click.y, 0..=visual.height.saturating_sub(1));
@@ -492,11 +515,18 @@ impl Document {
                 ui.push_id(index, |ui| {
                     ui.group(|ui| {
                         field(ui, "Outcome ID", &mut outcome.id, 96);
-                        choice(ui, "Outcome kind", &mut outcome.kind, &["success", "business"]);
+                        choice(
+                            ui,
+                            "Outcome kind",
+                            &mut outcome.kind,
+                            &["success", "business"],
+                        );
                         field(ui, "Description", &mut outcome.description, 512);
                         let joined = outcome.outputs.join(",");
                         let mut draft = joined.clone();
-                        if field(ui, "Output names (comma-separated)", &mut draft, 512) && draft != joined {
+                        if field(ui, "Output names (comma-separated)", &mut draft, 512)
+                            && draft != joined
+                        {
                             outcome.outputs = draft
                                 .split(',')
                                 .map(str::trim)
@@ -566,7 +596,10 @@ impl Document {
                 self.recoveries.remove(index);
             }
             if ui
-                .add_enabled(self.recoveries.len() < 64, egui::Button::new("Add recovery"))
+                .add_enabled(
+                    self.recoveries.len() < 64,
+                    egui::Button::new("Add recovery"),
+                )
                 .clicked()
             {
                 let default_target = self.targets.keys().next().cloned().unwrap_or_default();
@@ -678,7 +711,12 @@ impl Document {
                                 }
                             } else {
                                 choice(ui, "Target", &mut step.target, &targets);
-                                choice(ui, "Business effect", &mut step.effect, &["read", "change"]);
+                                choice(
+                                    ui,
+                                    "Business effect",
+                                    &mut step.effect,
+                                    &["read", "change"],
+                                );
                             }
                             if matches!(step.kind.as_str(), "set_value" | "type_text" | "scroll") {
                                 reference_ui(
