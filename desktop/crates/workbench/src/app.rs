@@ -25,6 +25,20 @@ enum Tab {
     Evidence,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapabilityTab {
+    Author,
+    Diff,
+    Invoke,
+    Codegen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthorView {
+    Structured,
+    RawJson,
+}
+
 struct Pending {
     op: String,
     subject: String,
@@ -59,11 +73,14 @@ pub struct Workbench {
     pending: BTreeMap<String, Pending>,
     jobs: BTreeMap<String, Job>,
     tab: Tab,
+    capability_tab: CapabilityTab,
+    author_view: AuthorView,
     notice: String,
     error: String,
     entries: Vec<Entry>,
     history: Value,
     selected_id: String,
+    selected_catalog_path: String,
     source: String,
     editor: Option<Document>,
     editor_error: String,
@@ -129,11 +146,14 @@ impl Workbench {
             pending: BTreeMap::new(),
             jobs: BTreeMap::new(),
             tab: Tab::Catalog,
+            capability_tab: CapabilityTab::Author,
+            author_view: AuthorView::Structured,
             notice: "Connecting to the local backend…".into(),
             error: String::new(),
             entries: Vec::new(),
             history: Value::Null,
             selected_id: String::new(),
+            selected_catalog_path: String::new(),
             source: String::new(),
             editor: None,
             editor_error: String::new(),
@@ -689,6 +709,8 @@ impl Workbench {
                 self.compiler_error.clear();
                 self.notice = "Anchor added from the coordinator's sanitized capture. Choose a click step with effect change and compile the edited revision.".into();
                 self.tab = Tab::Editor;
+                self.capability_tab = CapabilityTab::Author;
+                self.author_view = AuthorView::Structured;
             }
             "jarvis.catalog.promote" => {
                 self.notice = "Promotion recorded by the catalog.".into();
@@ -960,7 +982,7 @@ impl Workbench {
                 ui.add_space(16.0);
                 for (tab, label) in [
                     (Tab::Catalog, "Catalog"),
-                    (Tab::Editor, "Editor & invocation"),
+                    (Tab::Editor, "Capability"),
                     (Tab::Run, "Run & takeover"),
                     (Tab::Discovery, "Discovery"),
                     (Tab::Diagnostics, "Diagnostics"),
@@ -994,13 +1016,10 @@ impl Workbench {
 
     fn catalog_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Capability catalog");
-        if ui.button("Refresh catalog").clicked() {
-            self.request("jarvis.catalog.list", json!({}), "");
-        }
-        if self.entries.is_empty() {
-            ui.label("No registered capabilities yet. Load a capability path in the editor or register a compiled revision.");
-        }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Refresh catalog").clicked() {
+                self.request("jarvis.catalog.list", json!({}), "");
+            }
             if ui.button("Load balance example").clicked() {
                 self.load_example(false);
             }
@@ -1008,133 +1027,238 @@ impl Workbench {
                 self.load_example(true);
             }
         });
-        let mut selected = None;
-        for entry in &self.entries {
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(format!("Open {} / {}", entry.id, entry.revision))
-                        .clicked()
-                    {
-                        selected = Some(entry.clone());
+        ui.separator();
+        let mut selected_entry: Option<Entry> = None;
+        let mut open_request: Option<(Entry, CapabilityTab)> = None;
+        let current_selection = self
+            .entries
+            .iter()
+            .find(|entry| entry.path == self.selected_catalog_path)
+            .cloned();
+        ui.columns(2, |columns| {
+            columns[0].heading("Registered capabilities");
+            if self.entries.is_empty() {
+                columns[0].label("No registered capabilities yet. Load a capability path in the editor or register a compiled revision.");
+            }
+            for entry in &self.entries {
+                let is_selected = self.selected_catalog_path == entry.path;
+                columns[0].group(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(
+                                is_selected,
+                                format!("{} / {}", entry.id, entry.revision),
+                            )
+                            .clicked()
+                        {
+                            selected_entry = Some(entry.clone());
+                        }
+                        if entry.promoted {
+                            ui.label("Promoted");
+                        }
+                    });
+                    if !entry.description.is_empty() {
+                        ui.label(&entry.description);
                     }
-                    if entry.promoted {
-                        ui.label("Promoted");
-                    }
+                    ui.small(&entry.sha256);
                 });
-                ui.label(&entry.description);
-                ui.small(&entry.sha256);
-            });
-        }
-        if let Some(entry) = selected {
+            }
+
+            columns[1].heading("Promotion history");
+            if let Some(entry) = &current_selection {
+                columns[1].group(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format!("{} / {}", entry.id, entry.revision));
+                        if entry.promoted {
+                            ui.label("Promoted");
+                        }
+                    });
+                    if !entry.description.is_empty() {
+                        ui.label(&entry.description);
+                    }
+                    ui.small(&entry.path);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Open in Author").clicked() {
+                            open_request = Some((entry.clone(), CapabilityTab::Author));
+                        }
+                        if ui.button("Open in Invoke").clicked() {
+                            open_request = Some((entry.clone(), CapabilityTab::Invoke));
+                        }
+                    });
+                });
+                columns[1].add_space(4.0);
+            } else {
+                columns[1].label("Select a capability to inspect its promotion history and open it in Author or Invoke.");
+            }
+            egui::ScrollArea::horizontal()
+                .id_salt("catalog-history-scroll")
+                .show(&mut columns[1], |ui| {
+                    json_view(ui, &self.history);
+                });
+        });
+        if let Some(entry) = selected_entry {
+            if self.selected_id != entry.id {
+                self.history = Value::Null;
+            }
             self.selected_id = entry.id.clone();
+            self.selected_catalog_path = entry.path.clone();
+            self.request("jarvis.catalog.history", json!({"id":entry.id}), &entry.id);
+        }
+        if let Some((entry, subtab)) = open_request {
+            self.selected_id = entry.id.clone();
+            self.selected_catalog_path = entry.path.clone();
             self.capability_path = entry.path.clone();
             self.request(
                 "jarvis.capability.read",
                 json!({"path":entry.path}),
                 &entry.path,
             );
-            self.request("jarvis.catalog.history", json!({"id":entry.id}), &entry.id);
+            self.capability_tab = subtab;
             self.tab = Tab::Editor;
         }
-        ui.separator();
-        ui.heading("Promotion history");
-        json_view(ui, &self.history);
     }
 
     fn editor_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Capability editor");
-        editable_text(
-            ui,
-            "Capability path",
-            "capability-path",
-            &mut self.capability_path,
-            4096,
-            false,
-        );
-        if ui.button("Load capability").clicked() {
-            let path = self.capability_path.clone();
-            self.request("jarvis.capability.read", json!({"path":path}), &path);
-        }
-        if let Some(document) = &mut self.editor {
-            if document.ui(ui) {
-                self.notice =
-                    "Capability source changed. Compile before invoking or promoting.".into();
-                match document.source() {
-                    Ok(source) => {
-                        self.source = source;
-                        self.compiler_error.clear();
-                        self.editor_error.clear();
-                    }
-                    Err(error) => {
-                        self.editor_error = error;
-                    }
+        ui.heading("Capability");
+        ui.group(|ui| {
+            editable_text(
+                ui,
+                "Capability path",
+                "capability-path",
+                &mut self.capability_path,
+                4096,
+                false,
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Load capability").clicked() {
+                    let path = self.capability_path.clone();
+                    self.request("jarvis.capability.read", json!({"path":path}), &path);
                 }
+                if ui.button("Compile").clicked() {
+                    self.request(
+                        "jarvis.capability.compile",
+                        json!({"source":self.source,"register":false}),
+                        "",
+                    );
+                }
+                if ui.button("Compile & register revision").clicked() {
+                    self.request(
+                        "jarvis.capability.compile",
+                        json!({"source":self.source,"register":true}),
+                        "",
+                    );
+                }
+                if ui
+                    .add_enabled(
+                        self.current_compilation() && !self.capability_path.is_empty(),
+                        egui::Button::new("Promote revision"),
+                    )
+                    .clicked()
+                    && let Some(capability) = &self.capability
+                {
+                    let params = json!({"id":capability.id,"revision":capability.revision});
+                    self.request("jarvis.catalog.promote", params, "");
+                }
+            });
+            if !self.compiler_error.is_empty() {
+                ui.colored_label(egui::Color32::RED, &self.compiler_error);
             }
-        } else {
-            ui.label("Load or compile a capability to open its structured forms. Raw edits require canonical compilation before forms can preserve them.");
-        }
-        if !self.editor_error.is_empty() {
-            ui.colored_label(egui::Color32::RED, &self.editor_error);
-        }
-        let label = ui.label("Capability JSON");
-        let changed = ui
-            .add(
-                egui::TextEdit::multiline(&mut self.source)
-                    .code_editor()
-                    .desired_rows(16)
-                    .desired_width(f32::INFINITY)
-                    .char_limit(1024 * 1024),
-            )
-            .labelled_by(label.id)
-            .changed();
-        if changed {
-            self.compiler_error.clear();
-            self.editor = None;
-            self.notice = "Capability source changed. Compile before invoking or promoting.".into();
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Compile").clicked() {
-                self.request(
-                    "jarvis.capability.compile",
-                    json!({"source":self.source,"register":false}),
-                    "",
-                );
-            }
-            if ui.button("Compile & register revision").clicked() {
-                self.request(
-                    "jarvis.capability.compile",
-                    json!({"source":self.source,"register":true}),
-                    "",
-                );
-            }
-            if ui
-                .add_enabled(
-                    self.current_compilation() && !self.capability_path.is_empty(),
-                    egui::Button::new("Promote revision"),
-                )
-                .clicked()
-                && let Some(capability) = &self.capability
-            {
-                let params = json!({"id":capability.id,"revision":capability.revision});
-                self.request("jarvis.catalog.promote", params, "");
+            if self.current_compilation() {
+                ui.small(format!("Compiled SHA-256: {}", self.digest));
+            } else {
+                ui.label("Compile the current source before invoking or promoting it.");
             }
         });
-        if !self.compiler_error.is_empty() {
-            ui.colored_label(egui::Color32::RED, &self.compiler_error);
-        }
-        if self.current_compilation() {
-            ui.small(format!("Compiled SHA-256: {}", self.digest));
-        } else {
-            ui.label("Compile the current source before invoking or promoting it.");
-        }
-        egui::CollapsingHeader::new("Revision comparison").show(ui, |ui| {
-            ui.label("Equal-position line comparison against the last loaded immutable revision.");
-            for line in revision_diff(&self.baseline, &self.source) {
-                ui.monospace(line);
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (subtab, label) in [
+                (CapabilityTab::Author, "Author"),
+                (CapabilityTab::Diff, "Diff"),
+                (CapabilityTab::Invoke, "Invoke"),
+                (CapabilityTab::Codegen, "Codegen"),
+            ] {
+                ui.selectable_value(&mut self.capability_tab, subtab, label);
             }
         });
         ui.separator();
+        match self.capability_tab {
+            CapabilityTab::Author => self.author_ui(ui),
+            CapabilityTab::Diff => self.diff_ui(ui),
+            CapabilityTab::Invoke => self.invoke_ui(ui),
+            CapabilityTab::Codegen => self.codegen_ui(ui),
+        }
+    }
+
+    fn author_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("View");
+            ui.selectable_value(&mut self.author_view, AuthorView::Structured, "Structured");
+            ui.selectable_value(&mut self.author_view, AuthorView::RawJson, "Raw JSON");
+        });
+        if !self.editor_error.is_empty() {
+            ui.colored_label(egui::Color32::RED, &self.editor_error);
+        }
+        match self.author_view {
+            AuthorView::Structured => {
+                if let Some(document) = &mut self.editor {
+                    if document.ui(ui) {
+                        self.notice =
+                            "Capability source changed. Compile before invoking or promoting."
+                                .into();
+                        match document.source() {
+                            Ok(source) => {
+                                self.source = source;
+                                self.compiler_error.clear();
+                                self.editor_error.clear();
+                            }
+                            Err(error) => {
+                                self.editor_error = error;
+                            }
+                        }
+                    }
+                } else {
+                    ui.label("Load or compile a capability to open its structured forms. Raw edits require canonical compilation before forms can preserve them.");
+                    if ui.button("Switch to Raw JSON").clicked() {
+                        self.author_view = AuthorView::RawJson;
+                    }
+                }
+            }
+            AuthorView::RawJson => {
+                let label = ui.label("Capability JSON");
+                let changed = ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.source)
+                            .code_editor()
+                            .desired_rows(20)
+                            .desired_width(f32::INFINITY)
+                            .char_limit(1024 * 1024),
+                    )
+                    .labelled_by(label.id)
+                    .changed();
+                if changed {
+                    self.compiler_error.clear();
+                    self.editor = None;
+                    self.notice =
+                        "Capability source changed. Compile before invoking or promoting.".into();
+                }
+            }
+        }
+    }
+
+    fn diff_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Revision comparison");
+        ui.label("Equal-position line comparison against the last loaded immutable revision.");
+        let lines = revision_diff(&self.baseline, &self.source);
+        if lines.is_empty() {
+            ui.label("No differences from the loaded revision.");
+        } else {
+            for line in lines {
+                ui.monospace(line);
+            }
+        }
+    }
+
+    fn invoke_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Typed invocation");
         self.target_inputs_ui(ui);
         editable_text(
@@ -1166,7 +1290,9 @@ impl Workbench {
         {
             self.start_run();
         }
-        ui.separator();
+    }
+
+    fn codegen_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Generated Go binding");
         editable_text(
             ui,
@@ -1193,9 +1319,15 @@ impl Workbench {
             if ui.button("Copy generated source").clicked() {
                 ui.ctx().copy_text(self.generated.clone());
             }
-            egui::CollapsingHeader::new("Generated source").show(ui, |ui| {
-                ui.monospace(&self.generated);
-            });
+            ui.separator();
+            ui.label("Generated source");
+            let mut preview = self.generated.as_str();
+            ui.add(
+                egui::TextEdit::multiline(&mut preview)
+                    .code_editor()
+                    .desired_rows(20)
+                    .desired_width(f32::INFINITY),
+            );
         }
     }
 
@@ -1236,6 +1368,7 @@ impl Workbench {
         }
         self.request("jarvis.capability.read", json!({"path":path}), path);
         self.tab = Tab::Editor;
+        self.capability_tab = CapabilityTab::Author;
     }
 
     fn current_compilation(&self) -> bool {
@@ -2156,8 +2289,8 @@ impl eframe::App for Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pending, Tab, Workbench};
-    use crate::model::{Capability, Input, Parameter, RunSnapshot};
+    use super::{AuthorView, CapabilityTab, Pending, Tab, Workbench};
+    use crate::model::{Capability, Entry, Input, Parameter, RunSnapshot};
     use crate::transport::{ApiError, Backend, Message, Response};
     use eframe::egui::{self, accesskit::Role};
     use egui_kittest::{
@@ -2943,5 +3076,358 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn catalog_selection_displays_promotion_history_in_place_and_opens_explicit_subtabs() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.catalog.history".into());
+        app.ops.insert("jarvis.capability.read".into());
+        app.tab = Tab::Catalog;
+        app.entries = vec![
+            Entry {
+                id: "balance".into(),
+                revision: "1".into(),
+                sha256: "a".repeat(64),
+                path: "examples/balance.json".into(),
+                promoted: true,
+                description: "Read account balance".into(),
+            },
+            Entry {
+                id: "subaccount".into(),
+                revision: "2".into(),
+                sha256: "b".repeat(64),
+                path: "examples/create-subaccount.json".into(),
+                promoted: false,
+                description: "Create a subaccount".into(),
+            },
+        ];
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        harness.get_by_label("balance / 1").click();
+        harness.run_steps(3);
+        assert!(harness.state().tab == Tab::Catalog);
+        let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(request["op"], "jarvis.catalog.history");
+        assert_eq!(request["params"], json!({"id":"balance"}));
+        assert!(
+            input.try_recv().is_err(),
+            "selecting a catalog entry must not read or leave the catalog"
+        );
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: request["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({"events":[{"revision":"1","action":"promote"}]})),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Promotion history").is_some());
+        assert!(
+            harness
+                .state()
+                .history
+                .get("events")
+                .and_then(Value::as_array)
+                .is_some_and(|events| events.len() == 1)
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Open in Invoke")
+            .click();
+        harness.run_steps(3);
+        let read_request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(read_request["op"], "jarvis.capability.read");
+        assert_eq!(
+            read_request["params"],
+            json!({"path":"examples/balance.json"})
+        );
+        assert!(harness.state().tab == Tab::Editor);
+        assert_eq!(harness.state().capability_tab, CapabilityTab::Invoke);
+
+        harness.state_mut().pending.clear();
+        harness.state_mut().tab = Tab::Catalog;
+        harness.run_steps(3);
+        harness
+            .get_by_role_and_label(Role::Button, "Open in Author")
+            .click();
+        harness.run_steps(3);
+        let author_request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(author_request["op"], "jarvis.capability.read");
+        assert!(harness.state().tab == Tab::Editor);
+        assert_eq!(harness.state().capability_tab, CapabilityTab::Author);
+    }
+
+    #[test]
+    fn capability_subtabs_isolate_workflows_and_preserve_unsaved_state() {
+        let (mut app, _input, _output) = app();
+        let source = include_str!("../../../../examples/balance.json");
+        app.tab = Tab::Editor;
+        app.baseline = source.into();
+        app.source = source.into();
+        app.compiled_source = source.into();
+        app.capability_path = "examples/balance.json".into();
+        app.compiled_path = app.capability_path.clone();
+        app.contract_path = "scenarios/balance-m1001.contract.json".into();
+        app.digest = "compiled-digest-123".into();
+        app.capability = Some(serde_json::from_str(source).unwrap());
+        app.editor = Some(crate::editor::Document::from_compiled_source(source).unwrap());
+        app.inputs = vec![Input {
+            parameter: Parameter {
+                name: "member_id".into(),
+                kind: "string".into(),
+                sensitive: false,
+            },
+            text: "M-9999".into(),
+            currency: "USD".into(),
+            boolean: false,
+        }];
+        app.generated = "package capability\nfunc Balance() {}".into();
+
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Capability")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Editor & invocation").is_none());
+
+        // Author (Structured)
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Compile")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::TextInput, "Revision")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Capability JSON").is_none());
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Start native run")
+                .is_none()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Generate Go binding")
+                .is_none()
+        );
+        assert!(harness.query_by_label("Revision comparison").is_none());
+
+        // Switch Author view to Raw JSON
+        harness.get_by_label("Raw JSON").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().author_view, AuthorView::RawJson);
+        assert!(harness.query_by_label("Capability JSON").is_some());
+        assert!(
+            harness
+                .query_by_role_and_label(Role::TextInput, "Revision")
+                .is_none()
+        );
+
+        // Simulate unsaved source edit and inspect Diff sub-tab
+        let edited_source = source.replace("\"revision\": \"1\"", "\"revision\": \"2\"");
+        harness.state_mut().source = edited_source.clone();
+        harness.get_by_label("Diff").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().capability_tab, CapabilityTab::Diff);
+        assert!(harness.query_by_label("Revision comparison").is_some());
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Compile")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Capability JSON").is_none());
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Start native run")
+                .is_none()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Generate Go binding")
+                .is_none()
+        );
+
+        // Switch to Invoke sub-tab
+        harness.get_by_label("Invoke").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().capability_tab, CapabilityTab::Invoke);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Start native run")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Compile")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Revision comparison").is_none());
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Generate Go binding")
+                .is_none()
+        );
+        assert_eq!(harness.state().inputs[0].text, "M-9999");
+
+        // Switch to Codegen sub-tab
+        harness.get_by_label("Codegen").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().capability_tab, CapabilityTab::Codegen);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Generate Go binding")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Copy generated source")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Start native run")
+                .is_none()
+        );
+        assert_eq!(
+            harness.state().generated,
+            "package capability\nfunc Balance() {}"
+        );
+
+        // Return to Author and confirm unsaved source is preserved
+        harness.get_by_label("Author").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().source, edited_source);
+        assert_eq!(harness.state().inputs[0].text, "M-9999");
+        assert_eq!(
+            harness.state().generated,
+            "package capability\nfunc Balance() {}"
+        );
+    }
+
+    #[test]
+    fn uncompiled_capability_disables_promote_invoke_and_codegen_actions() {
+        let (mut app, _input, _output) = app();
+        let source = include_str!("../../../../examples/balance.json");
+        app.tab = Tab::Editor;
+        app.source = source.replace("\"revision\": \"1\"", "\"revision\": \"2\"");
+        app.compiled_source = source.into();
+        app.capability_path = "examples/balance.json".into();
+        app.compiled_path = app.capability_path.clone();
+        app.contract_path = "scenarios/balance-m1001.contract.json".into();
+        app.digest = "old-digest".into();
+        app.capability = Some(serde_json::from_str(source).unwrap());
+        assert!(!app.current_compilation());
+
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Promote revision")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness.get_by_label("Invoke").click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Start native run")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness.get_by_label("Codegen").click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Generate Go binding")
+                .accesskit_node()
+                .is_disabled()
+        );
+    }
+
+    #[test]
+    fn example_and_anchor_routing_land_on_author_and_fit_minimum_viewport() {
+        let (mut app, _input, _output) = app();
+        app.ops.insert("jarvis.capability.read".into());
+        app.tab = Tab::Catalog;
+        app.capability_tab = CapabilityTab::Codegen;
+        app.load_example(false);
+        assert!(app.tab == Tab::Editor);
+        assert_eq!(app.capability_tab, CapabilityTab::Author);
+
+        let source = include_str!("../../../../examples/balance.json");
+        app.tab = Tab::Run;
+        app.capability_tab = CapabilityTab::Invoke;
+        app.author_view = AuthorView::RawJson;
+        app.run_id = "run-1".into();
+        app.source = source.into();
+        app.editor = Some(crate::editor::Document::from_compiled_source(source).unwrap());
+        let mut request = pending("jarvis.anchor.create", "visual_target");
+        request.source = Some(app.source.clone());
+        request.run_binding = Some("run-1".into());
+        let visual = json!({
+            "png_base64":"test-only",
+            "sha256":"a".repeat(64),
+            "width":16,
+            "height":16,
+            "frame_width":100,
+            "frame_height":100,
+            "window_width":100.0,
+            "window_height":100.0,
+            "scale":1.0,
+            "search":{"x":0,"y":0,"width":32,"height":32},
+            "click":{"x":8,"y":8}
+        });
+        app.apply_result(&request, json!({"visual": visual}))
+            .unwrap();
+        assert!(app.tab == Tab::Editor);
+        assert_eq!(app.capability_tab, CapabilityTab::Author);
+        assert_eq!(app.author_view, AuthorView::Structured);
+
+        // Verify minimum viewport size (960x720) renders Catalog and all Capability sub-tabs cleanly
+        app.entries = vec![Entry {
+            id: "balance".into(),
+            revision: "1".into(),
+            sha256: "a".repeat(64),
+            path: "examples/balance.json".into(),
+            promoted: true,
+            description: "Read account balance".into(),
+        }];
+        app.selected_catalog_path = "examples/balance.json".into();
+        app.history = json!({"events":[{"revision":"1","action":"promote"}]});
+        app.tab = Tab::Catalog;
+        let mut min_harness = Harness::builder()
+            .with_size(egui::vec2(960.0, 720.0))
+            .build_ui_state(|ui, app| app.draw(ui), app);
+        min_harness.run_steps(3);
+        assert!(
+            min_harness
+                .query_by_role_and_label(Role::Button, "Open in Author")
+                .is_some()
+        );
+        assert!(
+            min_harness
+                .query_by_role_and_label(Role::Button, "Open in Invoke")
+                .is_some()
+        );
+        min_harness.state_mut().tab = Tab::Editor;
+        for (subtab, label) in [
+            (CapabilityTab::Author, "Author"),
+            (CapabilityTab::Diff, "Diff"),
+            (CapabilityTab::Invoke, "Invoke"),
+            (CapabilityTab::Codegen, "Codegen"),
+        ] {
+            min_harness.state_mut().capability_tab = subtab;
+            min_harness.run_steps(2);
+            assert!(min_harness.query_by_label(label).is_some());
+        }
     }
 }
