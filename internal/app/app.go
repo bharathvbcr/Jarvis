@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -64,6 +65,8 @@ type RunView struct {
 	Observation       *computer.Observation          `json:"observation,omitempty"`
 	Records           []computer.Record              `json:"records"`
 	TotalRecords      int                            `json:"total_records"`
+	MatchedRecords    int                            `json:"matched_records,omitempty"`
+	Offset            int                            `json:"offset,omitempty"`
 	Assistance        string                         `json:"assistance,omitempty"`
 	Assisted          bool                           `json:"assisted"`
 	Controller        string                         `json:"controller,omitempty"`
@@ -572,6 +575,150 @@ func (a *App) GetSince(id string, cursor int) (RunView, error) {
 	// The copy is the last step, after every live value is in v, so nothing the
 	// caller can reach is owned by the run, whether or not the run copied it.
 	return ownedCopy(v), nil
+}
+
+// RunQuery carries optional filter and pagination parameters for jarvis.run.get.
+// When all filter and paging fields are empty/zero, QueryRun delegates to
+// GetSince to preserve incremental cursor polling semantics.
+type RunQuery struct {
+	RunID         string  `json:"run_id"`
+	CursorRecords int     `json:"cursor_records,omitempty"`
+	Query         string  `json:"query,omitempty"`
+	Kind          string  `json:"kind,omitempty"`
+	Stage         string  `json:"stage,omitempty"`
+	Actor         string  `json:"actor,omitempty"`
+	Epoch         *uint64 `json:"epoch,omitempty"`
+	RefusalsOnly  bool    `json:"refusals_only,omitempty"`
+	Offset        int     `json:"offset,omitempty"`
+	Limit         int     `json:"limit,omitempty"`
+}
+
+const (
+	defaultTimelinePageLimit = 200
+	maxTimelinePageLimit     = 4096
+)
+
+func (q RunQuery) isPagedOrFiltered() bool {
+	return strings.TrimSpace(q.Query) != "" ||
+		strings.TrimSpace(q.Kind) != "" ||
+		strings.TrimSpace(q.Stage) != "" ||
+		strings.TrimSpace(q.Actor) != "" ||
+		q.Epoch != nil ||
+		q.RefusalsOnly ||
+		q.Offset != 0 ||
+		q.Limit != 0
+}
+
+// QueryRun returns a RunView filtered and/or paginated according to q. When no
+// filter or pagination fields are set, it delegates to GetSince.
+func (a *App) QueryRun(q RunQuery) (RunView, error) {
+	if !q.isPagedOrFiltered() {
+		return a.GetSince(q.RunID, q.CursorRecords)
+	}
+	if q.Offset < 0 {
+		return RunView{}, errors.New("record offset must be non-negative")
+	}
+	if q.Limit < 0 {
+		return RunView{}, errors.New("record limit must be non-negative")
+	}
+	limit := q.Limit
+	if limit == 0 {
+		limit = defaultTimelinePageLimit
+	}
+	if limit > maxTimelinePageLimit {
+		limit = maxTimelinePageLimit
+	}
+	e, err := a.entry(q.RunID)
+	if err != nil {
+		return RunView{}, err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	total := len(e.view.Records)
+	if q.CursorRecords < 0 || q.CursorRecords > total {
+		return RunView{}, errRecordCursor
+	}
+	source := e.view.Records[q.CursorRecords:]
+	matched := 0
+	page := make([]computer.Record, 0, min(limit, len(source)))
+	for _, rec := range source {
+		if !recordMatches(rec, q) {
+			continue
+		}
+		if matched >= q.Offset && len(page) < limit {
+			page = append(page, rec)
+		}
+		matched++
+	}
+	v := e.view
+	v.Records = page
+	v.Assisted = e.assisted
+	v.TotalRecords = total
+	v.MatchedRecords = matched
+	v.Offset = q.Offset
+	live := e.liveSource
+	if live == nil && e.run != nil {
+		live = e.run
+	}
+	if live != nil {
+		v.State = live.Snapshot()
+		v.Observation = live.Observation()
+		v.Controller = live.Controller()
+		v.Interventions = live.Interventions()
+	}
+	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
+		if e.program != nil {
+			v.PendingActionID = v.State.ActionID(e.program)
+		}
+		if v.Observation != nil {
+			diagnostic := computer.Diagnose(v.Capability.Targets[v.Capability.Steps[v.State.StepIndex].Target], *v.Observation)
+			v.Matching = &diagnostic
+		}
+	}
+	return ownedCopy(v), nil
+}
+
+func recordMatches(r computer.Record, q RunQuery) bool {
+	if kind := strings.TrimSpace(q.Kind); kind != "" {
+		if !strings.Contains(strings.ToLower(r.Kind), strings.ToLower(kind)) {
+			return false
+		}
+	}
+	if stage := strings.TrimSpace(q.Stage); stage != "" {
+		if !strings.Contains(strings.ToLower(r.Stage), strings.ToLower(stage)) {
+			return false
+		}
+	}
+	if actor := strings.TrimSpace(q.Actor); actor != "" {
+		if !strings.Contains(strings.ToLower(r.Actor), strings.ToLower(actor)) {
+			return false
+		}
+	}
+	if q.Epoch != nil && r.Epoch != *q.Epoch {
+		return false
+	}
+	if q.RefusalsOnly {
+		if r.Reason == "" && !strings.Contains(strings.ToLower(r.Kind), "refus") {
+			return false
+		}
+	}
+	if query := strings.ToLower(strings.TrimSpace(q.Query)); query != "" {
+		matched := strings.Contains(strings.ToLower(r.Kind), query) ||
+			strings.Contains(strings.ToLower(r.Stage), query) ||
+			strings.Contains(strings.ToLower(r.ActionID), query) ||
+			strings.Contains(strings.ToLower(r.Actor), query) ||
+			strings.Contains(strings.ToLower(r.Reason), query) ||
+			strings.Contains(strings.ToLower(r.StepKind), query) ||
+			strings.Contains(strings.ToLower(r.RecoveryID), query)
+		if !matched && r.Observation != nil {
+			matched = strings.Contains(strings.ToLower(r.Observation.ID), query) ||
+				strings.Contains(strings.ToLower(r.Observation.Window.Title), query)
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 // liveSource is what the view reads from a running run. *computer.Run is the

@@ -177,6 +177,8 @@ pub struct Node {
     pub native_path: Vec<u32>,
     #[serde(default)]
     pub identifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     #[serde(default)]
     pub bounds: Option<Bounds>,
 }
@@ -219,6 +221,10 @@ pub struct Window {
     pub window_id: u64,
     pub title: String,
     pub foreground: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Bounds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -263,6 +269,10 @@ pub struct RunSnapshot {
     pub observation: Option<Observation>,
     #[serde(default)]
     pub records: Vec<Record>,
+    #[serde(default)]
+    pub matched_records: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
     #[serde(default)]
     pub pending_action_id: String,
     pub capability: Option<Capability>,
