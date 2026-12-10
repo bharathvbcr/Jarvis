@@ -535,3 +535,438 @@ pub fn revision_diff(before: &str, after: &str) -> Vec<String> {
     }
     out
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagnosticCheck {
+    pub id: String,
+    pub label: String,
+    pub status: CheckStatus,
+    pub required: bool,
+    pub detail: String,
+    pub remediation: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagnosticSummary {
+    pub platform: String,
+    pub architecture: String,
+    pub qualification: String,
+    pub gemini_configured: bool,
+    pub checks: Vec<DiagnosticCheck>,
+}
+
+const REQUIRED_BINARIES: [&str; 3] = ["broker", "bank", "verifier"];
+
+impl DiagnosticSummary {
+    /// Parses a `jarvis.doctor` JSON payload into structured host checks and
+    /// OS-specific remediation steps.
+    ///
+    /// Keep core readiness rules aligned with `doctorReady` in
+    /// `cmd/jarvis/doctor.go`.
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let platform = obj
+            .get("platform")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let architecture = obj
+            .get("architecture")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let qualification = obj
+            .get("qualification")
+            .and_then(Value::as_str)
+            .unwrap_or("not_tested")
+            .to_string();
+        let gemini_configured = obj
+            .get("gemini_configured")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let error = obj
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let gusset = obj.get("gusset").and_then(Value::as_str).unwrap_or("");
+        let broker = obj.get("broker").and_then(Value::as_object);
+
+        let mut checks = Vec::new();
+
+        // 1. Native binaries
+        let binaries_map = obj.get("binaries").and_then(Value::as_object);
+        let mut missing_binaries: Vec<String> = Vec::new();
+        if let Some(map) = binaries_map {
+            for &name in &REQUIRED_BINARIES {
+                if map.get(name).and_then(Value::as_bool) != Some(true) {
+                    missing_binaries.push(name.to_string());
+                }
+            }
+            for (name, present) in map {
+                if present.as_bool() != Some(true)
+                    && !missing_binaries.iter().any(|existing| existing == name)
+                {
+                    missing_binaries.push(name.clone());
+                }
+            }
+        } else {
+            missing_binaries.extend(REQUIRED_BINARIES.iter().map(|s| (*s).to_string()));
+        }
+        if missing_binaries.is_empty() {
+            checks.push(DiagnosticCheck {
+                id: "binaries".into(),
+                label: "Local binaries".into(),
+                status: CheckStatus::Pass,
+                required: true,
+                detail: "broker, bank, and verifier binaries are present.".into(),
+                remediation: None,
+            });
+        } else {
+            checks.push(DiagnosticCheck {
+                id: "binaries".into(),
+                label: "Local binaries".into(),
+                status: CheckStatus::Fail,
+                required: true,
+                detail: format!("Missing: {}", missing_binaries.join(", ")),
+                remediation: Some(
+                    "Run `go run ./cmd/dev build` from the Jarvis workspace root (or pass --broker, --bank, and --verifier) to build the required local binaries."
+                        .into(),
+                ),
+            });
+        }
+
+        // 2. Policy engine (Gusset)
+        match gusset {
+            "ok" => checks.push(DiagnosticCheck {
+                id: "gusset".into(),
+                label: "Policy engine (Gusset)".into(),
+                status: CheckStatus::Pass,
+                required: true,
+                detail: "In-process Gusset policy engine self-test passed.".into(),
+                remediation: None,
+            }),
+            "not_linked" => checks.push(DiagnosticCheck {
+                id: "gusset".into(),
+                label: "Policy engine (Gusset)".into(),
+                status: CheckStatus::Pass,
+                required: true,
+                detail: "Not linked in this cgo-off build; host policy plane active.".into(),
+                remediation: None,
+            }),
+            other => checks.push(DiagnosticCheck {
+                id: "gusset".into(),
+                label: "Policy engine (Gusset)".into(),
+                status: CheckStatus::Fail,
+                required: true,
+                detail: if other.is_empty() {
+                    "Gusset status was omitted from doctor output.".into()
+                } else {
+                    other.to_string()
+                },
+                remediation: Some(
+                    "Run `jarvis gusset-check` or rebuild the Jarvis host binary with `go run ./cmd/dev build`."
+                        .into(),
+                ),
+            }),
+        }
+
+        // 3. Broker probe reachability
+        if !error.is_empty() {
+            checks.push(DiagnosticCheck {
+                id: "broker".into(),
+                label: "Native broker probe".into(),
+                status: CheckStatus::Fail,
+                required: true,
+                detail: error.to_string(),
+                remediation: Some(broker_remediation(&platform)),
+            });
+        } else if broker.is_none() {
+            checks.push(DiagnosticCheck {
+                id: "broker".into(),
+                label: "Native broker probe".into(),
+                status: CheckStatus::Fail,
+                required: true,
+                detail: "Broker probe returned no data.".into(),
+                remediation: Some(broker_remediation(&platform)),
+            });
+        } else {
+            checks.push(DiagnosticCheck {
+                id: "broker".into(),
+                label: "Native broker probe".into(),
+                status: CheckStatus::Pass,
+                required: true,
+                detail: "Native desktop broker responded to probe.".into(),
+                remediation: None,
+            });
+        }
+
+        // 4. Accessibility permission / service
+        let a11y_state = broker
+            .and_then(|b| b.get("accessibility"))
+            .and_then(|a| a.get("state"))
+            .and_then(Value::as_str);
+        match a11y_state {
+            Some(state @ ("granted" | "enabled" | "available")) => checks.push(DiagnosticCheck {
+                id: "accessibility".into(),
+                label: "OS Accessibility".into(),
+                status: CheckStatus::Pass,
+                required: true,
+                detail: format!("State: {state}"),
+                remediation: None,
+            }),
+            other => checks.push(DiagnosticCheck {
+                id: "accessibility".into(),
+                label: "OS Accessibility".into(),
+                status: CheckStatus::Fail,
+                required: true,
+                detail: match other {
+                    Some(state) => format!("State: {state}"),
+                    None => "Accessibility state unavailable.".into(),
+                },
+                remediation: Some(accessibility_remediation(&platform)),
+            }),
+        }
+
+        // 5. Screen capture permission / service
+        let capture_state = broker
+            .and_then(|b| b.get("screen_capture"))
+            .and_then(|s| s.get("state"))
+            .and_then(Value::as_str);
+        match capture_state {
+            Some(state @ ("granted" | "enabled" | "available")) => checks.push(DiagnosticCheck {
+                id: "screen_capture".into(),
+                label: "Screen capture".into(),
+                status: CheckStatus::Pass,
+                required: true,
+                detail: format!("State: {state}"),
+                remediation: None,
+            }),
+            Some("not_tested") => checks.push(DiagnosticCheck {
+                id: "screen_capture".into(),
+                label: "Screen capture".into(),
+                status: CheckStatus::Warn,
+                required: true,
+                detail: "State: not_tested".into(),
+                remediation: Some(
+                    "Screen capture is reported as not_tested on this platform; verify window capture during a dry run."
+                        .into(),
+                ),
+            }),
+            other => checks.push(DiagnosticCheck {
+                id: "screen_capture".into(),
+                label: "Screen capture".into(),
+                status: CheckStatus::Fail,
+                required: true,
+                detail: match other {
+                    Some(state) => format!("State: {state}"),
+                    None => "Screen capture state unavailable.".into(),
+                },
+                remediation: Some(screen_capture_remediation(&platform)),
+            }),
+        }
+
+        // 6. Optional Gemini credential
+        checks.push(DiagnosticCheck {
+            id: "gemini".into(),
+            label: "Gemini API key (optional)".into(),
+            status: if gemini_configured {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            },
+            required: false,
+            detail: if gemini_configured {
+                "Configured in backend memory for Discovery and assisted recovery.".into()
+            } else {
+                "Not configured. Optional for replay; required for Discovery and assisted recovery."
+                    .into()
+            },
+            remediation: if gemini_configured {
+                None
+            } else {
+                Some(
+                    "Enter a Gemini API key in the setup wizard or Diagnostics tab to enable Discovery."
+                        .into(),
+                )
+            },
+        });
+
+        Some(Self {
+            platform,
+            architecture,
+            qualification,
+            gemini_configured,
+            checks,
+        })
+    }
+
+    pub fn has_core_failures(&self) -> bool {
+        self.checks
+            .iter()
+            .any(|check| check.required && check.status == CheckStatus::Fail)
+    }
+
+    pub fn failed_core_count(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|check| check.required && check.status == CheckStatus::Fail)
+            .count()
+    }
+}
+
+fn broker_remediation(platform: &str) -> String {
+    match platform {
+        "darwin" | "macos" => "Ensure the macOS native broker binary is built (`go run ./cmd/dev build`) and allowed to execute, then click Re-run checks.".into(),
+        "linux" => "Ensure the Linux native broker binary is built (`go run ./cmd/dev build`) and launched inside an active X11/D-Bus desktop session.".into(),
+        "windows" => "Ensure the Windows native broker binary is built (`go run ./cmd/dev build`) and accessible from the active desktop session.".into(),
+        _ => "Build the native broker binary (`go run ./cmd/dev build`) and verify it can execute on this host.".into(),
+    }
+}
+
+fn accessibility_remediation(platform: &str) -> String {
+    match platform {
+        "darwin" | "macos" => "Open System Settings → Privacy & Security → Accessibility, enable Jarvis Workbench (and Terminal if launched from CLI), then click Re-run checks.".into(),
+        "linux" => "Enable AT-SPI accessibility in your desktop session (e.g. `gsettings set org.gnome.desktop.interface toolkit-accessibility true` or enable Assistive Technologies in XFCE Settings) and ensure DBUS_SESSION_BUS_ADDRESS is set.".into(),
+        "windows" => "Verify Windows UI Automation (UIA) is enabled for the active desktop session and that Jarvis matches the target application's elevation level.".into(),
+        _ => "Grant OS accessibility permission for Jarvis Workbench, then click Re-run checks.".into(),
+    }
+}
+
+fn screen_capture_remediation(platform: &str) -> String {
+    match platform {
+        "darwin" | "macos" => "Open System Settings → Privacy & Security → Screen & System Audio Recording, enable Jarvis Workbench (and Terminal if launched from CLI), restart if prompted, then click Re-run checks.".into(),
+        "linux" => "Ensure an active X11 display (`DISPLAY` and `XAUTHORITY`) is available for x11_get_image window capture, then click Re-run checks.".into(),
+        "windows" => "Ensure the target application is running on an interactive desktop session so GDI window capture can read its frame.".into(),
+        _ => "Grant OS screen capture permission for Jarvis Workbench, then click Re-run checks.".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CheckStatus, DiagnosticSummary};
+    use serde_json::json;
+
+    #[test]
+    fn parses_healthy_linux_probe_without_core_failures() {
+        let payload = json!({
+            "platform": "linux",
+            "architecture": "amd64",
+            "qualification": "not_tested",
+            "gusset": "not_linked",
+            "gemini_configured": false,
+            "binaries": {"broker": true, "bank": true, "verifier": true},
+            "broker": {
+                "accessibility": {"backend": "atspi", "state": "enabled"},
+                "screen_capture": {"backend": "x11_get_image", "scope": "unoccluded_window", "state": "available"}
+            }
+        });
+        let summary = DiagnosticSummary::from_value(&payload).unwrap();
+        assert!(!summary.has_core_failures());
+        assert_eq!(summary.failed_core_count(), 0);
+        assert!(!summary.gemini_configured);
+        let gemini = summary.checks.iter().find(|c| c.id == "gemini").unwrap();
+        assert_eq!(gemini.status, CheckStatus::Warn);
+        assert!(!gemini.required);
+    }
+
+    #[test]
+    fn flags_macos_denied_permissions_with_os_remediation() {
+        let payload = json!({
+            "platform": "darwin",
+            "architecture": "arm64",
+            "qualification": "not_tested",
+            "gusset": "ok",
+            "gemini_configured": true,
+            "binaries": {"broker": true, "bank": true, "verifier": true},
+            "broker": {
+                "accessibility": {"state": "denied"},
+                "screen_capture": {"state": "denied", "backend": "screencapturekit"}
+            }
+        });
+        let summary = DiagnosticSummary::from_value(&payload).unwrap();
+        assert!(summary.has_core_failures());
+        assert_eq!(summary.failed_core_count(), 2);
+        assert!(summary.gemini_configured);
+        let a11y = summary
+            .checks
+            .iter()
+            .find(|c| c.id == "accessibility")
+            .unwrap();
+        assert_eq!(a11y.status, CheckStatus::Fail);
+        assert!(
+            a11y.remediation
+                .as_deref()
+                .unwrap()
+                .contains("System Settings")
+        );
+        let capture = summary
+            .checks
+            .iter()
+            .find(|c| c.id == "screen_capture")
+            .unwrap();
+        assert_eq!(capture.status, CheckStatus::Fail);
+        assert!(
+            capture
+                .remediation
+                .as_deref()
+                .unwrap()
+                .contains("Screen & System Audio Recording")
+        );
+    }
+
+    #[test]
+    fn flags_missing_binaries_gusset_failure_and_broker_error() {
+        let payload = json!({
+            "platform": "linux",
+            "architecture": "arm64",
+            "qualification": "not_tested",
+            "gusset": "failed: worker exited",
+            "error": "broker not found",
+            "gemini_configured": false,
+            "binaries": {"broker": false, "bank": true, "verifier": false}
+        });
+        let summary = DiagnosticSummary::from_value(&payload).unwrap();
+        assert!(summary.has_core_failures());
+        let bins = summary.checks.iter().find(|c| c.id == "binaries").unwrap();
+        assert_eq!(bins.status, CheckStatus::Fail);
+        assert!(bins.detail.contains("broker"));
+        assert!(bins.detail.contains("verifier"));
+        let gusset = summary.checks.iter().find(|c| c.id == "gusset").unwrap();
+        assert_eq!(gusset.status, CheckStatus::Fail);
+        let broker = summary.checks.iter().find(|c| c.id == "broker").unwrap();
+        assert_eq!(broker.status, CheckStatus::Fail);
+        assert!(broker.detail.contains("broker not found"));
+    }
+
+    #[test]
+    fn windows_not_tested_screen_capture_is_warning_not_core_failure() {
+        let payload = json!({
+            "platform": "windows",
+            "architecture": "amd64",
+            "qualification": "not_tested",
+            "gusset": "not_linked",
+            "gemini_configured": true,
+            "binaries": {"broker": true, "bank": true, "verifier": true},
+            "broker": {
+                "accessibility": {"backend": "uia", "state": "available"},
+                "screen_capture": {"backend": "gdi_print_window", "state": "not_tested"}
+            }
+        });
+        let summary = DiagnosticSummary::from_value(&payload).unwrap();
+        assert!(!summary.has_core_failures());
+        let capture = summary
+            .checks
+            .iter()
+            .find(|c| c.id == "screen_capture")
+            .unwrap();
+        assert_eq!(capture.status, CheckStatus::Warn);
+    }
+}
