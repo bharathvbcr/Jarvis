@@ -20,6 +20,38 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
+type assistRunner interface {
+	Snapshot() workflow.State
+	Observation() *computer.Observation
+	Send(context.Context, computer.Control) error
+}
+
+func (e *runEntry) assistSource() assistRunner {
+	if e.assistRun != nil {
+		return e.assistRun
+	}
+	if e.run != nil {
+		return e.run
+	}
+	return nil
+}
+
+func hasSafeRecoveryTarget(nodes []computer.Node) bool {
+	var back, dismiss int
+	for _, n := range nodes {
+		if n.Role != "button" || !n.Enabled {
+			continue
+		}
+		switch n.Name {
+		case "Back":
+			back++
+		case "Dismiss":
+			dismiss++
+		}
+	}
+	return back == 1 || dismiss == 1
+}
+
 func (a *App) Assist(id string) error {
 	e, err := a.entry(id)
 	if err != nil {
@@ -33,13 +65,27 @@ func (a *App) Assist(id string) error {
 	if !e.assisted {
 		return errors.New("assisted mode was not enabled for this invocation")
 	}
-	if e.view.Finished || e.run == nil || e.run.Snapshot().Phase != workflow.Paused {
+	run := e.assistSource()
+	if e.view.Finished || run == nil {
 		return errors.New("assistance requires a paused live run")
 	}
-	if e.assistanceUsed || e.assistanceRunning {
+	state := run.Snapshot()
+	if state.Phase != workflow.Paused {
+		return errors.New("assistance requires a paused live run")
+	}
+	if e.assistanceUsed {
 		return errors.New("one assisted attempt per run is permitted")
 	}
-	e.assistanceUsed = true
+	if e.assistanceRunning {
+		return errors.New("assisted recovery is already running")
+	}
+	observation := run.Observation()
+	if observation == nil || observation.Epoch != state.Epoch {
+		return errors.New("fresh paused observation required; refresh first")
+	}
+	if !hasSafeRecoveryTarget(observation.Nodes) {
+		return errors.New("safe recovery requires a unique enabled Back or Dismiss button")
+	}
 	e.assistanceRunning = true
 	e.view.Assistance = "running"
 	go a.assist(e)
@@ -47,9 +93,13 @@ func (a *App) Assist(id string) error {
 }
 func (a *App) assist(e *runEntry) {
 	var failure error
+	admitted := false
 	defer func() {
 		e.mu.Lock()
 		e.assistanceRunning = false
+		if admitted {
+			e.assistanceUsed = true
+		}
 		if failure != nil {
 			e.view.Assistance = "failed: " + failure.Error()
 		} else {
@@ -66,14 +116,22 @@ func (a *App) assist(e *runEntry) {
 		case <-ctx.Done():
 		}
 	}()
-	ledger, err := openCampaignLedger(ctx, a.cfg.Root)
+	openLedger := a.assistLedger
+	if openLedger == nil {
+		openLedger = openCampaignLedger
+	}
+	ledger, err := openLedger(ctx, a.cfg.Root)
 	if err != nil {
 		failure = err
 		return
 	}
 	e.mu.Lock()
-	run := e.run
+	run := e.assistSource()
 	e.mu.Unlock()
+	if run == nil {
+		failure = errors.New("assistance requires a paused live run")
+		return
+	}
 	state := run.Snapshot()
 	observation := run.Observation()
 	if observation == nil || observation.Epoch != state.Epoch {
@@ -87,7 +145,6 @@ func (a *App) assist(e *runEntry) {
 	}
 	b := bus.New()
 	registry := tools.NewRegistry(b)
-	admitted := false
 	if err = registry.Register(tools.Tool{Schema: llm.ToolSchema{Name: "safe_recovery", Description: "Press one currently observed Back or Dismiss button. This cannot approve or change an account.", InputSchema: json.RawMessage(`{"type":"object","properties":{"name":{"type":"string","enum":["Back","Dismiss"]}},"required":["name"],"additionalProperties":false}`)}, Handler: func(ctx context.Context, c tools.Call) tools.Result {
 		if admitted {
 			return tools.Result{Text: "one recovery action already admitted", IsError: true}
@@ -120,12 +177,20 @@ func (a *App) assist(e *runEntry) {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
 		admitted = true
+		e.mu.Lock()
+		e.assistanceUsed = true
+		e.mu.Unlock()
 		return tools.Result{Text: "Safe recovery command admitted. It does not establish a successful checkpoint; a fresh observation and canonical resume are required."}
 	}}); err != nil {
 		failure = err
 		return
 	}
-	provider := &budget.Provider{Inner: gemini.New("", func() (credentials.Secret, error) { return a.credentials.Resolve("gemini") }), Ledger: ledger}
+	var provider llm.Provider
+	if a.assistProvider != nil {
+		provider = a.assistProvider(ledger)
+	} else {
+		provider = &budget.Provider{Inner: gemini.New("", func() (credentials.Secret, error) { return a.credentials.Resolve("gemini") }), Ledger: ledger}
+	}
 	log := session.NewLog()
 	scrubber := credentials.NewScrubber()
 	scrubber.WatchAll(a.credentials)
@@ -136,8 +201,9 @@ func (a *App) assist(e *runEntry) {
 		failure = err
 		return
 	}
-	observation.Screenshot.Base64 = ""
-	text, err := json.Marshal(observation)
+	obsForModel := *observation
+	obsForModel.Screenshot.Base64 = ""
+	text, err := json.Marshal(&obsForModel)
 	if err != nil {
 		failure = err
 		return

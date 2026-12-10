@@ -18,6 +18,8 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
@@ -29,16 +31,18 @@ type Config struct {
 	Operator string
 }
 type App struct {
-	jobs        jobRegistry
-	cfg         Config
-	ctx         context.Context
-	cancel      context.CancelFunc
-	mu          sync.Mutex
-	inputsMu    sync.Mutex
-	active      string
-	runs        map[string]*runEntry
-	client      *computer.Client
-	credentials *credentials.Resolver
+	jobs           jobRegistry
+	cfg            Config
+	ctx            context.Context
+	cancel         context.CancelFunc
+	mu             sync.Mutex
+	inputsMu       sync.Mutex
+	active         string
+	runs           map[string]*runEntry
+	client         *computer.Client
+	credentials    *credentials.Resolver
+	assistLedger   func(context.Context, string) (*budget.Ledger, error)
+	assistProvider func(*budget.Ledger) llm.Provider
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -66,6 +70,8 @@ type RunView struct {
 	TotalRecords      int                            `json:"total_records"`
 	Assistance        string                         `json:"assistance,omitempty"`
 	Assisted          bool                           `json:"assisted"`
+	AssistanceUsed    bool                           `json:"assistance_used,omitempty"`
+	AssistanceRunning bool                           `json:"assistance_running,omitempty"`
 	Controller        string                         `json:"controller,omitempty"`
 	Interventions     []computer.InterventionRequest `json:"interventions,omitempty"`
 	// Operator is "agent" for a run an agent operated in yolo mode. Such a run
@@ -85,6 +91,7 @@ type runEntry struct {
 	// nil in production; tests set it to a source whose values are deliberately
 	// shared, to prove Get hands out copies whatever the run returns.
 	liveSource        liveSource
+	assistRun         assistRunner
 	cancel            context.CancelFunc
 	session           computer.Session
 	expected          evidence.Request
@@ -549,6 +556,8 @@ func (a *App) GetSince(id string, cursor int) (RunView, error) {
 	v := e.view
 	v.Records = v.Records[cursor:]
 	v.Assisted = e.assisted
+	v.AssistanceUsed = e.assistanceUsed
+	v.AssistanceRunning = e.assistanceRunning
 	v.TotalRecords = total
 	live := e.liveSource
 	if live == nil && e.run != nil {

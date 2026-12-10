@@ -271,6 +271,10 @@ pub struct RunSnapshot {
     pub assistance: String,
     #[serde(default)]
     pub assisted: bool,
+    #[serde(default)]
+    pub assistance_used: bool,
+    #[serde(default)]
+    pub assistance_running: bool,
     pub reconciliation: Option<Reconciliation>,
 }
 
@@ -349,6 +353,24 @@ pub struct Control {
     pub observation_id: String,
     pub epoch: u64,
     pub action: Option<Action>,
+}
+
+impl Observation {
+    pub fn has_safe_recovery_target(&self) -> bool {
+        let mut back = 0usize;
+        let mut dismiss = 0usize;
+        for node in &self.nodes {
+            if node.role != "button" || !node.enabled {
+                continue;
+            }
+            match node.name.as_str() {
+                "Back" => back += 1,
+                "Dismiss" => dismiss += 1,
+                _ => {}
+            }
+        }
+        back == 1 || dismiss == 1
+    }
 }
 
 impl RunSnapshot {
