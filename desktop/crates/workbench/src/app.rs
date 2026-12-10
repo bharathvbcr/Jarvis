@@ -1,3 +1,6 @@
+use crate::anchor::{
+    AnchorCanvas, AnchorTool, clamp_click_to_crop, crop_bounds_warning, search_budget_warning,
+};
 use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor, rect_ui};
 use crate::model::{
     Action, Capability, Control, Entry, Input, Observation, Record, RunList, RunSnapshot,
@@ -101,6 +104,8 @@ pub struct Workbench {
     anchor_crop: PixelRect,
     anchor_search: PixelRect,
     anchor_click: PixelPoint,
+    anchor_tool: AnchorTool,
+    anchor_drag_origin: Option<PixelPoint>,
     doctor: Value,
     evidence: Value,
     export_path: String,
@@ -181,6 +186,8 @@ impl Workbench {
                 height: 256,
             },
             anchor_click: PixelPoint { x: 16, y: 16 },
+            anchor_tool: AnchorTool::TemplateCrop,
+            anchor_drag_origin: None,
             doctor: Value::Null,
             evidence: Value::Null,
             export_path: String::new(),
@@ -911,8 +918,27 @@ impl Workbench {
         Ok(())
     }
 
+    fn awaiting_approval_count(&self) -> usize {
+        self.run_list
+            .runs
+            .iter()
+            .filter(|r| !r.finished && r.state.phase == "awaiting_approval")
+            .count()
+    }
+
+    fn first_awaiting_approval_run_id(&self) -> Option<String> {
+        self.run_list
+            .runs
+            .iter()
+            .find(|r| !r.finished && r.state.phase == "awaiting_approval")
+            .map(|r| r.run_id.clone())
+    }
+
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.poll(ui.ctx());
+        let pending_approvals = self.awaiting_approval_count();
+        let first_awaiting = self.first_awaiting_approval_run_id();
+        let mut jump_to_run = None;
         egui::Panel::top("heading").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Jarvis");
@@ -943,6 +969,45 @@ impl Workbench {
                         Err(error) => self.error = error,
                     }
                 }
+                if pending_approvals > 0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgb(255, 220, 195))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgb(255, 183, 125),
+                            ))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let jump_btn = egui::Button::new(
+                                        egui::RichText::new("Jump to approval")
+                                            .color(egui::Color32::from_rgb(25, 28, 32))
+                                            .strong(),
+                                    )
+                                    .fill(egui::Color32::WHITE)
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgb(195, 198, 215),
+                                    ))
+                                    .corner_radius(4.0);
+                                    if ui.add(jump_btn).clicked() {
+                                        jump_to_run = first_awaiting.clone();
+                                    }
+                                    let label = if pending_approvals == 1 {
+                                        "1 approval pending".to_string()
+                                    } else {
+                                        format!("{pending_approvals} approvals pending")
+                                    };
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(110, 57, 0),
+                                        egui::RichText::new(label).strong(),
+                                    );
+                                });
+                            });
+                    });
+                }
             });
             if !self.error.is_empty() {
                 ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &self.error);
@@ -953,9 +1018,12 @@ impl Workbench {
                 ui.small(format!("{} · {}", job.original.op, job.status));
             }
         });
+        if let Some(run_id) = jump_to_run {
+            self.select_run(run_id);
+        }
         egui::Panel::left("navigation")
             .resizable(false)
-            .default_size(170.0)
+            .default_size(180.0)
             .show(ui, |ui| {
                 ui.add_space(16.0);
                 for (tab, label) in [
@@ -966,7 +1034,25 @@ impl Workbench {
                     (Tab::Diagnostics, "Diagnostics"),
                     (Tab::Evidence, "Evidence & replay"),
                 ] {
-                    ui.selectable_value(&mut self.tab, tab, label);
+                    if tab == Tab::Run && pending_approvals > 0 {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.tab, tab, label);
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgb(255, 220, 195))
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(110, 57, 0),
+                                        egui::RichText::new(pending_approvals.to_string())
+                                            .small()
+                                            .strong(),
+                                    );
+                                });
+                        });
+                    } else {
+                        ui.selectable_value(&mut self.tab, tab, label);
+                    }
                 }
                 ui.separator();
                 ui.label("Workspace");
@@ -1418,71 +1504,201 @@ impl Workbench {
                 }
             });
             if run.state.phase == "awaiting_approval" {
-                ui.group(|ui| {
-                    ui.heading("Approval queue");
-                    ui.label(
-                        "Review the target and captured state before approving this one action.",
-                    );
-                    ui.monospace(format!(
-                        "Action {}\nObservation {}\nEpoch {}",
-                        run.pending_action_id, run.state.observation.id, run.state.epoch
-                    ));
-                    if let Some(observation) = &run.observation {
-                        ui.label(format!("Current window: {}", observation.window.title));
-                        for node in &observation.nodes {
-                            if let Some(value) = &node.value
-                                && node.role == "text_field"
+                let card = egui::Frame::new()
+                    .fill(egui::Color32::WHITE)
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgb(195, 198, 215),
+                    ))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin {
+                        left: 16,
+                        right: 12,
+                        top: 12,
+                        bottom: 12,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.heading("Approval queue");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    egui::Frame::new()
+                                        .fill(egui::Color32::from_rgb(255, 220, 195))
+                                        .corner_radius(4.0)
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(110, 57, 0),
+                                                egui::RichText::new("Pending human review")
+                                                    .small()
+                                                    .strong(),
+                                            );
+                                        });
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        if let Some(capability) = &run.capability
+                            && let Some(step) = capability.steps.get(run.state.step_index)
+                        {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} → {} · effect {}",
+                                    step.kind, step.target, step.effect
+                                ))
+                                .size(16.0)
+                                .strong(),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Review the target and captured state before approving this one action.",
+                                )
+                                .strong(),
+                            );
+                        }
+                        if let Some(observation) = &run.observation {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(format!("Current window: {}", observation.window.title));
+                                for node in &observation.nodes {
+                                    if let Some(value) = &node.value
+                                        && node.role == "text_field"
+                                    {
+                                        ui.label("·");
+                                        ui.label(format!("{}: {}", node.name, value));
+                                    }
+                                }
+                            });
+                        }
+                        let visual_frame_ready = run.visual_anchor().is_none()
+                            || (self.selected_record.is_none()
+                                && self
+                                    .texture
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| id == &run.state.observation.id));
+                        if let Some(anchor) = run.visual_anchor() {
+                            ui.add_space(4.0);
+                            ui.strong("Visual click · human approval required");
+                            if let Some(visual) = &run.state.observation.visual {
+                                ui.label(format!(
+                                    "Matched crop x={} y={} width={} height={}; click offset {},{}",
+                                    visual.matched.x,
+                                    visual.matched.y,
+                                    visual.matched.width,
+                                    visual.matched.height,
+                                    anchor.click.x,
+                                    anchor.click.y
+                                ));
+                                if visual_frame_ready
+                                    && let Some((_, texture)) = &self.texture
+                                {
+                                    let width = anchor.frame_width.max(1) as f32;
+                                    let height = anchor.frame_height.max(1) as f32;
+                                    let uv = egui::Rect::from_min_max(
+                                        egui::pos2(
+                                            visual.matched.x as f32 / width,
+                                            visual.matched.y as f32 / height,
+                                        ),
+                                        egui::pos2(
+                                            visual.matched.x.saturating_add(visual.matched.width)
+                                                as f32
+                                                / width,
+                                            visual.matched.y.saturating_add(visual.matched.height)
+                                                as f32
+                                                / height,
+                                        ),
+                                    );
+                                    ui.add(
+                                        egui::Image::new(texture).uv(uv).fit_to_exact_size(
+                                            egui::vec2(
+                                                anchor.width as f32 * 2.0,
+                                                anchor.height as f32 * 2.0,
+                                            ),
+                                        ),
+                                    );
+                                    ui.small(format!("Crop {}×{} px", anchor.width, anchor.height));
+                                }
+                            }
+                            if !visual_frame_ready {
+                                ui.label(
+                                    "Show the latest decoded capture before approving this visual click.",
+                                );
+                            }
+                            ui.label("The worker rechecks the exact pixels, geometry and input recipient after approval. Any uncertainty refuses dispatch.");
+                        }
+                        ui.add_space(6.0);
+                        egui::CollapsingHeader::new("Binding details")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.monospace(format!(
+                                    "Action {}\nObservation {}\nEpoch {}",
+                                    run.pending_action_id,
+                                    run.state.observation.id,
+                                    run.state.epoch
+                                ));
+                                if let Some(anchor) = run.visual_anchor() {
+                                    ui.small(format!("Template SHA-256 {}", anchor.sha256));
+                                    if let Some(visual) = &run.state.observation.visual {
+                                        ui.small(format!(
+                                            "Reviewed sanitized frame SHA-256 {}",
+                                            visual.frame_sha256
+                                        ));
+                                    }
+                                }
+                            });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let approve_btn = egui::Button::new(
+                                egui::RichText::new("Approve this action")
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(egui::Color32::from_rgb(0, 108, 74))
+                            .corner_radius(6.0);
+                            if ui
+                                .add_enabled(
+                                    idle && visual_frame_ready && run.approval("approve").is_ok(),
+                                    approve_btn,
+                                )
+                                .clicked()
                             {
-                                ui.label(format!("{}: {}", node.name, value));
+                                control = Some(run.approval("approve"));
                             }
-                        }
-                    }
-                    if let Some(capability) = &run.capability
-                        && let Some(step) = capability.steps.get(run.state.step_index)
-                    {
-                        ui.label(format!(
-                            "{} → {} · effect {}",
-                            step.kind, step.target, step.effect
-                        ));
-                    }
-                    let visual_frame_ready = run.visual_anchor().is_none() || (self.selected_record.is_none() && self.texture.as_ref().is_some_and(|(id, _)| id == &run.state.observation.id));
-                    if let Some(anchor) = run.visual_anchor() {
-                        ui.strong("Visual click · human approval required");
-                        ui.small(format!("Template SHA-256 {}", anchor.sha256));
-                        if let Some(visual) = &run.state.observation.visual {
-                            ui.label(format!("Matched crop x={} y={} width={} height={}; click offset {},{}", visual.matched.x, visual.matched.y, visual.matched.width, visual.matched.height, anchor.click.x, anchor.click.y));
-                            ui.small(format!("Reviewed sanitized frame SHA-256 {}", visual.frame_sha256));
-                            if visual_frame_ready && let Some((_, texture)) = &self.texture {
-                                let width = anchor.frame_width.max(1) as f32;
-                                let height = anchor.frame_height.max(1) as f32;
-                                let uv = egui::Rect::from_min_max(egui::pos2(visual.matched.x as f32 / width, visual.matched.y as f32 / height), egui::pos2(visual.matched.x.saturating_add(visual.matched.width) as f32 / width, visual.matched.y.saturating_add(visual.matched.height) as f32 / height));
-                                ui.add(egui::Image::new(texture).uv(uv).fit_to_exact_size(egui::vec2(anchor.width as f32 * 2.0, anchor.height as f32 * 2.0)));
+                            ui.add_space(8.0);
+                            let deny_btn = egui::Button::new(
+                                egui::RichText::new("Deny this action")
+                                    .color(egui::Color32::from_rgb(186, 26, 26))
+                                    .strong(),
+                            )
+                            .fill(egui::Color32::WHITE)
+                            .stroke(egui::Stroke::new(
+                                1.25,
+                                egui::Color32::from_rgb(186, 26, 26),
+                            ))
+                            .corner_radius(6.0);
+                            if ui
+                                .add_enabled(idle && run.approval("deny").is_ok(), deny_btn)
+                                .clicked()
+                            {
+                                control = Some(run.approval("deny"));
                             }
-                        }
-                        if !visual_frame_ready { ui.label("Show the latest decoded capture before approving this visual click."); }
-                        ui.label("The worker rechecks the exact pixels, geometry and input recipient after approval. Any uncertainty refuses dispatch.");
-                    }
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                idle && visual_frame_ready && run.approval("approve").is_ok(),
-                                egui::Button::new("Approve this action"),
-                            )
-                            .clicked()
-                        {
-                            control = Some(run.approval("approve"));
-                        }
-                        if ui
-                            .add_enabled(
-                                idle && run.approval("deny").is_ok(),
-                                egui::Button::new("Deny this action"),
-                            )
-                            .clicked()
-                        {
-                            control = Some(run.approval("deny"));
-                        }
+                        });
                     });
-                });
+                let accent = egui::Rect::from_min_max(
+                    card.response.rect.left_top(),
+                    egui::pos2(card.response.rect.min.x + 4.0, card.response.rect.max.y),
+                );
+                ui.painter().rect_filled(
+                    accent,
+                    egui::CornerRadius {
+                        nw: 8,
+                        sw: 8,
+                        ne: 0,
+                        se: 0,
+                    },
+                    egui::Color32::from_rgb(130, 69, 0),
+                );
             }
             if run.state.phase == "paused" {
                 ui.group(|ui| {
@@ -1690,6 +1906,7 @@ impl Workbench {
         self.control_pending = None;
         self.selected_node.clear();
         self.human_text.clear();
+        self.anchor_drag_origin = None;
         self.run_assisted = false;
         self.next_poll = Instant::now();
         self.tab = Tab::Run;
@@ -1717,12 +1934,7 @@ impl Workbench {
             }
         }
         let mut selected = None;
-        let count = self
-            .run_list
-            .runs
-            .iter()
-            .filter(|r| !r.finished && r.state.phase == "awaiting_approval")
-            .count();
+        let count = self.awaiting_approval_count();
         ui.label(format!("Approval queue: {count} awaiting review. Select a run to obtain a fresh bound approval request."));
         egui::CollapsingHeader::new("Sessions and run history")
             .default_open(true)
@@ -1810,15 +2022,28 @@ impl Workbench {
     }
 
     fn frame_ui(&mut self, ui: &mut egui::Ui) {
-        let observation = self.displayed_observation.as_ref().or_else(|| {
-            if self.selected_record.is_none() {
-                self.run.as_ref().and_then(|r| r.observation.as_ref())
-            } else {
-                None
-            }
-        });
+        let interactive_capture = self.selected_record.is_none()
+            && self.run.as_ref().is_some_and(|run| {
+                !run.finished
+                    && self.snapshot_valid
+                    && run
+                        .observation
+                        .as_ref()
+                        .is_some_and(|o| o.complete && o.epoch == run.state.epoch)
+            });
+        let observation = self
+            .displayed_observation
+            .as_ref()
+            .or_else(|| {
+                if self.selected_record.is_none() {
+                    self.run.as_ref().and_then(|r| r.observation.as_ref())
+                } else {
+                    None
+                }
+            })
+            .cloned();
         if let Some(observation) = observation {
-            ui.heading("Sanitized native capture");
+            ui.heading("Sanitized native capture & visual anchor");
             ui.label(format!(
                 "{} · epoch {} · {}",
                 observation.observation_id,
@@ -1829,7 +2054,63 @@ impl Workbench {
                     "incomplete"
                 }
             ));
-            if let Some((id, texture)) = &self.texture
+            let has_matching_texture = self
+                .texture
+                .as_ref()
+                .is_some_and(|(id, _)| id == &observation.observation_id);
+            if has_matching_texture && interactive_capture {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.anchor_tool,
+                        AnchorTool::TemplateCrop,
+                        format!(
+                            "Template crop ({}×{} px)",
+                            self.anchor_crop.width, self.anchor_crop.height
+                        ),
+                    );
+                    ui.selectable_value(
+                        &mut self.anchor_tool,
+                        AnchorTool::SearchRegion,
+                        format!(
+                            "Search region ({}×{} px)",
+                            self.anchor_search.width, self.anchor_search.height
+                        ),
+                    );
+                    ui.selectable_value(
+                        &mut self.anchor_tool,
+                        AnchorTool::ClickPoint,
+                        format!(
+                            "Click point ({}, {})",
+                            self.anchor_click.x, self.anchor_click.y
+                        ),
+                    );
+                });
+                let img_w = observation.screenshot.width.max(1);
+                let img_h = observation.screenshot.height.max(1);
+                if let Some((_, texture)) = self.texture.clone() {
+                    AnchorCanvas {
+                        texture: &texture,
+                        img_w,
+                        img_h,
+                        tool: self.anchor_tool,
+                        drag_origin: &mut self.anchor_drag_origin,
+                        crop: &mut self.anchor_crop,
+                        search: &mut self.anchor_search,
+                        click: &mut self.anchor_click,
+                    }
+                    .show(ui);
+                }
+                if let Some(warning) = crop_bounds_warning(&self.anchor_crop) {
+                    ui.colored_label(egui::Color32::from_rgb(180, 40, 35), warning);
+                }
+                if let Some(warning) = search_budget_warning(
+                    self.anchor_crop.width,
+                    self.anchor_crop.height,
+                    &self.anchor_search,
+                ) {
+                    ui.colored_label(egui::Color32::from_rgb(180, 40, 35), warning);
+                }
+            } else if let Some((id, texture)) = &self.texture
                 && id == &observation.observation_id
             {
                 ui.add(egui::Image::new(texture).fit_to_exact_size(
@@ -1856,30 +2137,85 @@ impl Workbench {
     }
 
     fn anchor_ui(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("Create a visual target from the latest capture").show(ui, |ui| {
-            ui.label("Coordinates are pixels in the captured image. The coordinator rejects sensitive-region overlap, invisible or uniform templates, and oversized searches. Every visual click requires a fresh human approval; no input is sent by this editor.");
-            let current = self.run.as_ref().and_then(|run| run.observation.as_ref().filter(|o| {
-                !run.finished && o.complete && o.epoch == run.state.epoch && self.snapshot_valid
-            }).map(|o| (run.run_id.clone(), o.observation_id.clone(), o.epoch, o.screenshot.width, o.screenshot.height)));
+        let current = self.run.as_ref().and_then(|run| {
+            run.observation
+                .as_ref()
+                .filter(|o| {
+                    !run.finished && o.complete && o.epoch == run.state.epoch && self.snapshot_valid
+                })
+                .map(|o| {
+                    (
+                        run.run_id.clone(),
+                        o.observation_id.clone(),
+                        o.epoch,
+                        o.screenshot.width,
+                        o.screenshot.height,
+                    )
+                })
+        });
+        ui.group(|ui| {
             let Some((run_id, observation_id, epoch, width, height)) = current else {
                 ui.label("A complete current capture from an active run is required. Pause and capture the attached session before choosing an anchor.");
                 return;
             };
-            ui.label(format!("Source {observation_id} · {width}×{height} pixels"));
-            editable_text(ui, "New visual target key", "anchor-key", &mut self.anchor_key, 96, false);
-            rect_ui(ui, "Template crop (8–128 pixels per side)", &mut self.anchor_crop, width, height);
-            rect_ui(ui, "Bounded search region", &mut self.anchor_search, width, height);
             ui.horizontal(|ui| {
-                let label = ui.label("Click X inside template");
-                ui.add(egui::DragValue::new(&mut self.anchor_click.x).range(0..=127)).labelled_by(label.id);
-                let label = ui.label("Click Y inside template");
-                ui.add(egui::DragValue::new(&mut self.anchor_click.y).range(0..=127)).labelled_by(label.id);
+                ui.label(format!("Source {observation_id} · {width}×{height} pixels"));
+                if ui
+                    .add_enabled(
+                        self.editor.is_some() && !self.busy("jarvis.anchor.create"),
+                        egui::Button::new("Create and insert visual anchor"),
+                    )
+                    .clicked()
+                {
+                    let key = self.anchor_key.clone();
+                    self.request(
+                        "jarvis.anchor.create",
+                        json!({"run_id":run_id,"observation_id":observation_id,"epoch":epoch,"crop":self.anchor_crop,"search":self.anchor_search,"click":self.anchor_click}),
+                        &key,
+                    );
+                }
             });
-            if self.editor.is_none() { ui.label("Load or compile a capability to receive this target."); }
-            if ui.add_enabled(self.editor.is_some() && !self.busy("jarvis.anchor.create"), egui::Button::new("Create and insert visual anchor")).clicked() {
-                let key = self.anchor_key.clone();
-                self.request("jarvis.anchor.create", json!({"run_id":run_id,"observation_id":observation_id,"epoch":epoch,"crop":self.anchor_crop,"search":self.anchor_search,"click":self.anchor_click}), &key);
+            if self.editor.is_none() {
+                ui.small("Load or compile a capability to receive this target.");
             }
+            editable_text(
+                ui,
+                "New visual target key",
+                "anchor-key",
+                &mut self.anchor_key,
+                96,
+                false,
+            );
+            egui::CollapsingHeader::new("Fine-tune coordinates")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.small("Coordinates are pixels in the captured image. The coordinator rejects sensitive-region overlap, invisible or uniform templates, and oversized searches. Every visual click requires a fresh human approval; no input is sent by this editor.");
+                    rect_ui(
+                        ui,
+                        "Template crop (8–128 pixels per side)",
+                        &mut self.anchor_crop,
+                        width,
+                        height,
+                    );
+                    clamp_click_to_crop(&mut self.anchor_click, &self.anchor_crop);
+                    rect_ui(
+                        ui,
+                        "Bounded search region",
+                        &mut self.anchor_search,
+                        width,
+                        height,
+                    );
+                    ui.horizontal(|ui| {
+                        let max_click_x = self.anchor_crop.width.saturating_sub(1).min(127);
+                        let max_click_y = self.anchor_crop.height.saturating_sub(1).min(127);
+                        let label = ui.label("Click X inside template");
+                        ui.add(egui::DragValue::new(&mut self.anchor_click.x).range(0..=max_click_x))
+                            .labelled_by(label.id);
+                        let label = ui.label("Click Y inside template");
+                        ui.add(egui::DragValue::new(&mut self.anchor_click.y).range(0..=max_click_y))
+                            .labelled_by(label.id);
+                    });
+                });
         });
     }
 
@@ -2943,5 +3279,371 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn pending_approval_banner_and_sidebar_badge_appear_on_every_tab() {
+        let (mut app, _input, _output) = app();
+        let active_summary = json!({
+            "run_id": "run-await",
+            "started_at": "2026-12-09T00:00:00Z",
+            "state": {"session_id": "desktop-1", "epoch": 2, "phase": "awaiting_approval"},
+            "finished": false,
+            "evidence_dir": "evidence/run-await"
+        });
+        let finished_summary = json!({
+            "run_id": "run-done",
+            "started_at": "2026-12-09T00:00:00Z",
+            "state": {"session_id": "desktop-2", "epoch": 1, "phase": "awaiting_approval"},
+            "finished": true,
+            "evidence_dir": "evidence/run-done"
+        });
+        app.apply_result(
+            &pending("jarvis.run.list", ""),
+            json!({
+                "runs": [active_summary, finished_summary],
+                "total_runs": 2,
+                "truncated": false,
+                "desktop_owner": "run-await"
+            }),
+        )
+        .unwrap();
+        let mut harness = harness(app);
+        for tab in [
+            Tab::Catalog,
+            Tab::Editor,
+            Tab::Run,
+            Tab::Discovery,
+            Tab::Diagnostics,
+            Tab::Evidence,
+        ] {
+            harness.state_mut().tab = tab;
+            harness.run_steps(2);
+            assert!(
+                harness.query_by_label("1 approval pending").is_some(),
+                "top bar approval alert must appear on every tab"
+            );
+            assert!(
+                harness
+                    .query_by_role_and_label(Role::Button, "Jump to approval")
+                    .is_some(),
+                "Jump to approval button must appear on every tab"
+            );
+            assert!(
+                harness.query_by_label("1").is_some(),
+                "sidebar pending count badge must appear on every tab"
+            );
+        }
+
+        // Clearing active awaiting runs hides the banner.
+        harness
+            .state_mut()
+            .apply_result(
+                &pending("jarvis.run.list", ""),
+                json!({"runs": [], "total_runs": 0, "truncated": false, "desktop_owner": ""}),
+            )
+            .unwrap();
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Jump to approval")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn jump_to_approval_selects_run_and_waits_for_fresh_snapshot() {
+        let (mut app, input, _output) = app();
+        app.tab = Tab::Editor;
+        app.run_id = "run-old".into();
+        app.run = Some(snapshot());
+        app.apply_result(
+            &pending("jarvis.run.list", ""),
+            json!({
+                "runs": [{
+                    "run_id": "run-await",
+                    "started_at": "2026-12-09T00:00:00Z",
+                    "state": {"session_id": "desktop-2", "epoch": 4, "phase": "awaiting_approval"},
+                    "finished": false,
+                    "evidence_dir": "evidence/run-await"
+                }],
+                "total_runs": 1,
+                "truncated": false,
+                "desktop_owner": "run-await"
+            }),
+        )
+        .unwrap();
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Jump to approval")
+            .click();
+        harness.run_steps(3);
+        assert!(matches!(harness.state().tab, Tab::Run));
+        assert_eq!(harness.state().run_id, "run-await");
+        assert!(harness.state().run.is_none());
+        assert!(!harness.state().snapshot_valid);
+        // Should request a fresh jarvis.run.get and NEVER submit an approval control.
+        let mut saw_run_get = false;
+        while let Ok(bytes) = input.try_recv() {
+            let msg: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_ne!(
+                msg["op"], "jarvis.run.control",
+                "Jump to approval must never auto-approve"
+            );
+            if msg["op"] == "jarvis.run.get" && msg["params"]["run_id"] == "run-await" {
+                saw_run_get = true;
+            }
+        }
+        assert!(saw_run_get, "Jump to approval must fetch a fresh snapshot");
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Approve this action")
+                .is_none(),
+            "Approve button stays unavailable until fresh bound snapshot arrives"
+        );
+    }
+
+    #[test]
+    fn approval_card_shows_action_summary_above_collapsed_binding_details() {
+        let (mut app, input, _output) = app();
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.run = Some(
+            serde_json::from_value(json!({
+                "run_id": "run-1",
+                "state": {
+                    "run_id": "run-1",
+                    "session_id": "desktop-1",
+                    "epoch": 3,
+                    "sequence": 14,
+                    "phase": "awaiting_approval",
+                    "capability_sha256": "abc",
+                    "step_index": 0,
+                    "observation": {
+                        "id": "obs-14",
+                        "target_id": "node-7",
+                        "matches": 1,
+                        "complete": true,
+                        "actionable": true
+                    }
+                },
+                "finished": false,
+                "pending_action_id": "run-1:confirm",
+                "records": [],
+                "capability": {
+                    "schema_version": 1,
+                    "id": "transfer",
+                    "revision": "1",
+                    "description": "Transfer funds",
+                    "parameters": [],
+                    "steps": [{
+                        "id": "submit",
+                        "kind": "click",
+                        "target": "submit_transfer",
+                        "effect": "change"
+                    }]
+                },
+                "observation": {
+                    "observation_id": "obs-14",
+                    "epoch": 3,
+                    "complete": true,
+                    "window": {
+                        "pid": 1,
+                        "window_id": 2,
+                        "title": "North Member Bank",
+                        "foreground": true
+                    },
+                    "nodes": [{
+                        "id": "n1",
+                        "role": "text_field",
+                        "name": "Member ID",
+                        "value": "M-1001",
+                        "enabled": true,
+                        "editable": true
+                    }],
+                    "screenshot": {
+                        "mime_type": "image/png",
+                        "base64": "",
+                        "width": 64,
+                        "height": 64
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("click → submit_transfer · effect change")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label("Current window: North Member Bank")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Member ID: M-1001").is_some());
+        assert!(harness.query_by_label("Binding details").is_some());
+        assert!(
+            harness
+                .query_by_label("Action run-1:confirm\nObservation obs-14\nEpoch 3")
+                .is_none(),
+            "raw binding identifiers should be collapsed by default"
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Deny this action")
+            .click();
+        harness.run_steps(3);
+        let sent: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(sent["op"], "jarvis.run.control");
+        assert_eq!(sent["params"]["control"]["kind"], "deny");
+        assert_eq!(sent["params"]["control"]["action_id"], "run-1:confirm");
+    }
+
+    #[test]
+    fn anchor_canvas_drag_updates_coordinates_and_syncs_fine_tune_section() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.run = Some(
+            serde_json::from_value(json!({
+                "run_id": "run-1",
+                "state": {
+                    "run_id": "run-1",
+                    "session_id": "desktop-1",
+                    "epoch": 3,
+                    "sequence": 14,
+                    "phase": "paused"
+                },
+                "finished": false,
+                "records": [],
+                "observation": {
+                    "observation_id": "obs-paused",
+                    "epoch": 3,
+                    "complete": true,
+                    "window": {
+                        "pid": 1,
+                        "window_id": 2,
+                        "title": "North Member Bank",
+                        "foreground": true
+                    },
+                    "nodes": [],
+                    "screenshot": {
+                        "mime_type": "image/png",
+                        "base64": "",
+                        "width": 200,
+                        "height": 100
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let mut harness = harness(app);
+        let image = egui::ColorImage::filled([200, 100], egui::Color32::from_rgb(240, 240, 240));
+        let texture =
+            harness
+                .ctx
+                .load_texture("sanitized-obs-paused", image, egui::TextureOptions::LINEAR);
+        harness.state_mut().texture = Some(("obs-paused".into(), texture));
+        harness.run_steps(3);
+
+        assert!(harness.query_by_label("Template crop (32×32 px)").is_some());
+        assert!(
+            harness
+                .query_by_label("Search region (256×256 px)")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Click point (16, 16)").is_some());
+        assert!(harness.query_by_label("Fine-tune coordinates").is_some());
+
+        // Switch mode to Search region via the mode toggle button.
+        harness.get_by_label("Search region (256×256 px)").click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().anchor_tool,
+            crate::anchor::AnchorTool::SearchRegion
+        );
+
+        // Switch mode to Click point via the mode toggle button.
+        harness.get_by_label("Click point (16, 16)").click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().anchor_tool,
+            crate::anchor::AnchorTool::ClickPoint
+        );
+    }
+
+    #[test]
+    fn editor_renders_decoded_visual_anchor_preview_and_schematic() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use std::io::Cursor;
+
+        let img = image::RgbaImage::from_fn(16, 16, |x, y| {
+            image::Rgba([x as u8 * 15, y as u8 * 15, 200, 255])
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let b64 = STANDARD.encode(&png);
+
+        let source = json!({
+            "schema_version": 1,
+            "id": "visual_demo",
+            "revision": "1",
+            "application": "bank",
+            "description": "Visual anchor test",
+            "targets": {
+                "submit_btn": {
+                    "visual": {
+                        "png_base64": b64,
+                        "sha256": "a".repeat(64),
+                        "width": 16,
+                        "height": 16,
+                        "frame_width": 320,
+                        "frame_height": 200,
+                        "window_width": 320.0,
+                        "window_height": 200.0,
+                        "scale": 1.0,
+                        "search": {"x": 40, "y": 40, "width": 120, "height": 80},
+                        "click": {"x": 8, "y": 8}
+                    }
+                }
+            },
+            "steps": [{
+                "id": "click_submit",
+                "kind": "click",
+                "target": "submit_btn",
+                "effect": "change"
+            }],
+            "limits": {
+                "max_actions": 10,
+                "active_seconds": 30,
+                "observation_attempts": 3,
+                "intervention_seconds": 60
+            }
+        })
+        .to_string();
+
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Editor;
+        app.source = source.clone();
+        app.editor = Some(crate::editor::Document::from_compiled_source(&source).unwrap());
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        harness.get_by_label("Targets").click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("Template preview (16×16 px) · click to move crosshair")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label("Search region schematic (120×80 in 320×200 frame)")
+                .is_some()
+        );
     }
 }

@@ -1,3 +1,4 @@
+mod anchor;
 pub mod app;
 mod changes;
 mod editor;
