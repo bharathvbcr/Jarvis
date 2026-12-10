@@ -61,6 +61,7 @@ func run() error {
 	engine := f.Bool("engine", runtime.GOOS == "linux" || runtime.GOOS == "darwin", "build: link the Gusset engine into the jarvis host, so policy decisions run on it (unix only)")
 	bundles := f.String("bundles", "build/upstream", "directory containing portable upstream Git bundles")
 	serial := f.Bool("serial", false, "test: run the steps one at a time in plan order, instead of one Go and one Rust step at once")
+	buildHost := f.Bool("build-host", false, "check-specs: build devcouncil from the pinned DevCouncil checkout into a temporary directory instead of using PATH")
 	if err := f.Parse(os.Args[2:]); err != nil {
 		return err
 	}
@@ -123,7 +124,7 @@ func run() error {
 	case "check-pins":
 		return checkPins(ctx, *manvi, *dc, *gusset)
 	case "check-specs":
-		return command(root, "devcouncil", "spec", "validate", "--all", "--strict")
+		return checkSpecs(ctx, root, *manvi, *dc, *gusset, *buildHost, *engine, commandEnv)
 	case "build":
 		if err := workspace(); err != nil {
 			return err
@@ -235,6 +236,37 @@ func run() error {
 	default:
 		return fmt.Errorf("unknown command %q", action)
 	}
+}
+
+func checkSpecs(ctx context.Context, root, manvi, dc, gusset string, buildHost, engine bool, commandEnv func([]string, string, string, ...string) error) error {
+	if !buildHost {
+		return commandEnv(nil, root, "devcouncil", "spec", "validate", "--all", "--strict")
+	}
+	var hostEnv []string
+	var err error
+	if engine {
+		if hostEnv, err = gussetEnv(ctx, manvi, dc, gusset); err != nil {
+			return err
+		}
+	}
+	orchestrator := filepath.Join(dc, "backend", "go_orchestrator")
+	if _, err := os.Stat(orchestrator); err != nil {
+		return fmt.Errorf("DevCouncil checkout missing backend/go_orchestrator: %w", err)
+	}
+	hostDir, err := os.MkdirTemp("", "jarvis-devcouncil-host-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(hostDir)
+	host := filepath.Join(hostDir, "devcouncil")
+	if runtime.GOOS == "windows" {
+		host += ".exe"
+	}
+	buildEnv := append([]string{"GOWORK=off"}, hostEnv...)
+	if err := commandEnv(buildEnv, orchestrator, "go", "build", "-o", host, "./cmd/devcouncil"); err != nil {
+		return fmt.Errorf("build devcouncil host: %w", err)
+	}
+	return commandEnv(nil, root, host, "spec", "validate", "--all", "--strict")
 }
 
 // testStep is one command `dev test` runs; env is added after runCommand's

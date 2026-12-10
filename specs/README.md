@@ -14,10 +14,20 @@ This directory holds Jarvis's 7-layer specifications (`spec.md`, `plan.md`, `res
 Run from the repository root:
 
 ```bash
-go run ./cmd/dev check-specs   # devcouncil spec validate --all --strict
+go run ./cmd/dev check-specs               # uses devcouncil on PATH
+go run ./cmd/dev check-specs --build-host  # builds devcouncil from the pinned DevCouncil checkout
 ```
 
-The command fails loudly when the `devcouncil` binary is missing. It is deliberately not part of `dev test` or the GitHub Actions workflow, because CI runners do not carry the binary.
+Without `--build-host`, `check-specs` looks up `devcouncil` on `PATH` and fails loudly when it is missing. With `--build-host`, `cmd/dev` compiles `devcouncil` from `.local/upstream/DevCouncil` into a temporary directory (keeping the pinned checkout clean) and runs `devcouncil spec validate --all --strict` from the repository root.
+
+In GitHub Actions (`.github/workflows/ci.yml`), four parallel jobs run the full verification suite and report into `ci-gate`:
+
+| CI Job | Local Command |
+| --- | --- |
+| `test-core` | `go run ./cmd/dev test` |
+| `gusset-race` | `go run ./cmd/dev gusset` |
+| `build-and-bundle` | `go run ./cmd/dev build` |
+| `check-specs` | `go run ./cmd/dev check-specs --build-host` |
 
 ## Cross-Repository Boundary Reference
 

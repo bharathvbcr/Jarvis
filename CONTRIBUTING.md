@@ -6,8 +6,14 @@ Thank you for your interest in contributing to Jarvis!
 
 - Read [AGENTS.md](AGENTS.md) and [README.md](README.md) for architecture and
   qualification invariants.
-- Run the Go tests (`go test ./...`) and desktop Rust checks
-  (`cargo test --manifest-path desktop/Cargo.toml`) before opening a PR.
+- Bootstrap pinned upstreams once (`go run ./cmd/dev bootstrap`), then run the
+  local verification commands that mirror the four parallel CI jobs in
+  `.github/workflows/ci.yml`:
+  - `go run ./cmd/dev test` (`test-core` — Go/Cargo unit suites, `dc-verify`, and boundary checks)
+  - `go run ./cmd/dev gusset` (`gusset-race` — cgo Gusset engine linking and `-race` tests)
+  - `go run ./cmd/dev build` (`build-and-bundle` — native binaries, `gusset-check`, and macOS app bundle)
+  - `go run ./cmd/dev check-specs --build-host` (`check-specs` — strict spec validation; omit `--build-host` if `devcouncil` is already on `PATH`)
+- CI aggregates the blocking `macos-latest` legs in `ci-gate` while `ubuntu-latest` runs advisory.
 - Keep commits scoped and describe the verification you ran in your PR description.
 
 ## Licensing & Developer Certificate of Origin (DCO 1.1)

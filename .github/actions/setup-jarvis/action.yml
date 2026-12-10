@@ -1,0 +1,76 @@
+name: Setup Jarvis
+description: Install Go and Rust toolchains, bootstrap pinned upstreams, and restore/save per-job Cargo caches.
+
+inputs:
+  rust-toolchain:
+    description: Pinned Rust toolchain version for Jarvis desktop and Manvi native workspaces.
+    required: false
+    default: "1.100.0"
+  cache-prefix:
+    description: Distinct cache key prefix for the calling job so parallel jobs do not thrash Cargo caches.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # go.mod names the release, so this action cannot drift from it.
+    - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version-file: go.mod
+        cache-dependency-path: go.sum
+
+    # No marketplace action for Rust: both runner images ship rustup, and an
+    # action here would be a supply-chain dependency bought for two lines.
+    - name: Rust toolchain
+      shell: bash
+      env:
+        RUST_TOOLCHAIN: ${{ inputs.rust-toolchain }}
+      run: |
+        rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+        rustup default "$RUST_TOOLCHAIN"
+        rustc --version
+        cargo --version
+
+    # Clones Manvi, DevCouncil and gusset at their pins into
+    # .local/upstream, writes go.work, and runs check-pins. All three
+    # repositories are public, so no token is involved.
+    - name: Pinned upstreams
+      shell: bash
+      run: go run ./cmd/dev bootstrap
+
+    # DevCouncil's rust/ and its gusset engine build under the rust-toolchain.toml
+    # at DevCouncil's root, and rustup resolves that file from the working
+    # directory, so RUST_TOOLCHAIN does not reach them. Installing it here, as
+    # DevCouncil's own setup-rust action does, keeps a toolchain download out of
+    # the verification step, where it would be counted as test time or fail there.
+    - name: DevCouncil toolchain
+      shell: bash
+      working-directory: .local/upstream/DevCouncil
+      run: |
+        rustup toolchain install --no-self-update
+        rustc --version --verbose
+
+    # After bootstrap, not before: bootstrap treats an existing directory as a
+    # checkout to move to its pin, and a restored target/ would create it
+    # empty, which is no checkout at all. The upstreams gitignore target/, so a
+    # restore does not dirty them.
+    #
+    # Keyed with a per-job cache-prefix so parallel jobs on the same commit do
+    # not thrash or overwrite each other's Cargo caches. restore-keys lets a
+    # job warm from its own previous cache or from test-core's cache on a cold
+    # pin bump.
+    - name: Cache Rust build
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          desktop/target
+          .local/upstream/Manvi/native/target
+          .local/upstream/DevCouncil/rust/target
+          .local/upstream/DevCouncil/rust/gusset-engine/target
+        key: cargo-${{ inputs.cache-prefix }}-${{ runner.os }}-${{ hashFiles('upstream.lock.json', 'desktop/Cargo.lock') }}
+        restore-keys: |
+          cargo-${{ inputs.cache-prefix }}-${{ runner.os }}-
+          cargo-test-core-${{ runner.os }}-
+          cargo-${{ runner.os }}-

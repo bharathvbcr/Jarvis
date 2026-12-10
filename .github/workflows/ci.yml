@@ -1,16 +1,16 @@
-# The gate this repository already has, run by a machine on a checkout nobody has
-# been developing on: restore the pinned upstreams, then `dev test`.
+# Parallel verification gates run on a clean checkout: restore the pinned
+# upstreams via ./.github/actions/setup-jarvis, then run each cmd/dev
+# verification command in its own job so failures are isolated and reported
+# concurrently:
+#   - test-core:        go run ./cmd/dev test
+#   - gusset-race:      go run ./cmd/dev gusset
+#   - build-and-bundle: go run ./cmd/dev build
+#   - check-specs:      go run ./cmd/dev check-specs --build-host
 #
-# There is deliberately no second list of checks here. `dev test` is the plan
-# (Jarvis Go suites, Manvi Go packages, the desktop and native Cargo
-# workspaces, DevCouncil's dc-verify against a host it builds, and the
-# dependency-boundary check), and `dev bootstrap` ends with `check-pins`, which
-# refuses a lock that disagrees with Manvi's, DevCouncil's or go.mod's own pins.
-# A step added here but not to the plan would pass in CI and not on a laptop.
-#
-# The upstreams are cloned from the revisions in upstream.lock.json, never from a
-# branch, so a push to Manvi, DevCouncil or gusset cannot turn this red without a
-# commit here.
+# Every job runs a cmd/dev subcommand so local verification and CI stay in
+# lockstep. The upstreams are cloned from the revisions in upstream.lock.json,
+# never from a branch, so a push to Manvi, DevCouncil or gusset cannot turn
+# this red without a commit here.
 name: ci
 
 on:
@@ -36,36 +36,24 @@ env:
   # desktop/Cargo.toml's rust-version floor. A named version, not `stable`: a
   # new release adds lints and can turn main red on a day nothing changed here.
   # DevCouncil's rust/ is different: its own rust-toolchain.toml wins there and
-  # is installed in its own step below.
+  # is installed inside ./.github/actions/setup-jarvis.
   RUST_TOOLCHAIN: "1.100.0"
 
 # Actions are pinned by commit SHA, with the tag beside each. A tag is a
 # reference its owner can move. Both halves were checked against the actions'
 # own tag lists on 2026-11-16 and match the pins Manvi's verify.yml uses.
 jobs:
-  gate:
-    name: dev test (${{ matrix.os }})
+  test-core:
+    name: test-core (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # An explicit bound, since the default is six hours and a wedged step would
-    # hold the runner for all of them. A cold run compiles three Rust
-    # workspaces and the gusset engine, so this is set well above a guess at
-    # that; replace it with a measured figure once there is one.
     timeout-minutes: 90
-    # An advisory leg reports without blocking. See the matrix.
     continue-on-error: ${{ matrix.advisory }}
     strategy:
-      # Both legs report. A failure on one platform is a fact about the code,
-      # not a reason to stop learning about the other.
       fail-fast: false
       matrix:
         include:
-          # The platform the project's native qualification was recorded on.
           - os: macos-latest
             advisory: false
-          # Advisory until it has been green. Nothing here has been run on
-          # Linux: the desktop crates' system libraries and the Linux behaviour
-          # of the upstream suites are untested, so the first run is expected
-          # to say what is missing. Make it blocking by setting this to false.
           - os: ubuntu-latest
             advisory: true
     steps:
@@ -73,64 +61,130 @@ jobs:
         with:
           persist-credentials: false
 
-      # go.mod names the release, so this file cannot drift from it.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - name: Setup Jarvis
+        uses: ./.github/actions/setup-jarvis
         with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
+          rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-prefix: test-core
 
-      # No marketplace action for Rust: both runner images ship rustup, and an
-      # action here would be a supply-chain dependency bought for two lines.
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
-          rustc --version
-          cargo --version
-
-      # Clones Manvi, DevCouncil and gusset at their pins into
-      # .local/upstream, writes go.work, and runs check-pins. All three
-      # repositories are public, so no token is involved.
-      - name: Pinned upstreams
-        run: go run ./cmd/dev bootstrap
-
-      # DevCouncil's rust/ and its gusset engine build under the rust-toolchain.toml
-      # at DevCouncil's root, and rustup resolves that file from the working
-      # directory, so RUST_TOOLCHAIN does not reach them. Installing it here, as
-      # DevCouncil's own setup-rust action does, keeps a toolchain download out of
-      # the test step, where it would be counted as test time or fail there.
-      - name: DevCouncil toolchain
-        working-directory: .local/upstream/DevCouncil
-        run: |
-          rustup toolchain install --no-self-update
-          rustc --version --verbose
-
-      # After bootstrap, not before: bootstrap treats an existing directory as a
-      # checkout to move to its pin, and a restored target/ would create it
-      # empty, which is no checkout at all. The upstreams gitignore target/, so a
-      # restore does not dirty them.
-      #
-      # Keyed on the lock and desktop's lockfile. restore-keys deliberately lets
-      # a pin bump start from the previous build, so cargo recompiles what changed
-      # instead of everything. The cache's size, its hit rate and whether the
-      # three target directories fit the repository's quota beside the other leg
-      # are all unmeasured; when they do not fit, the oldest entries are evicted
-      # and a run is merely cold.
-      - name: Cache Rust build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            desktop/target
-            .local/upstream/Manvi/native/target
-            .local/upstream/DevCouncil/rust/target
-            .local/upstream/DevCouncil/rust/gusset-engine/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('upstream.lock.json', 'desktop/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-
-      # A runner is not shared with other sessions, so the first green run's
-      # duration here is the first timing of this gate that is not mostly queue
-      # wait. Use it to replace the job timeout above.
       - name: Test plan
         run: go run ./cmd/dev test
+
+  gusset-race:
+    name: gusset-race (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.advisory }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            advisory: false
+          - os: ubuntu-latest
+            advisory: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Jarvis
+        uses: ./.github/actions/setup-jarvis
+        with:
+          rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-prefix: gusset-race
+
+      - name: Gusset cgo and race tests
+        run: go run ./cmd/dev gusset
+
+  build-and-bundle:
+    name: build-and-bundle (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    continue-on-error: ${{ matrix.advisory }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            advisory: false
+          - os: ubuntu-latest
+            advisory: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Jarvis
+        uses: ./.github/actions/setup-jarvis
+        with:
+          rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-prefix: build-and-bundle
+
+      - name: Build native binaries and app bundle
+        run: go run ./cmd/dev build
+
+  check-specs:
+    name: check-specs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.advisory }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            advisory: false
+          - os: ubuntu-latest
+            advisory: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Jarvis
+        uses: ./.github/actions/setup-jarvis
+        with:
+          rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-prefix: check-specs
+
+      - name: Validate specs (strict)
+        run: go run ./cmd/dev check-specs --build-host
+
+  # Single stable required status check for branch protection. Because the
+  # ubuntu-latest matrix leg runs with continue-on-error: true, a failure there
+  # stays advisory while any failure or cancellation on macos-latest causes the
+  # corresponding needs.<job>.result to be non-success and fails this gate.
+  ci-gate:
+    name: ci-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: always()
+    needs:
+      - test-core
+      - gusset-race
+      - build-and-bundle
+      - check-specs
+    steps:
+      - name: Verify blocking jobs succeeded
+        env:
+          TEST_CORE: ${{ needs.test-core.result }}
+          GUSSET_RACE: ${{ needs.gusset-race.result }}
+          BUILD_AND_BUNDLE: ${{ needs.build-and-bundle.result }}
+          CHECK_SPECS: ${{ needs.check-specs.result }}
+        run: |
+          failed=0
+          for pair in \
+            "test-core:$TEST_CORE" \
+            "gusset-race:$GUSSET_RACE" \
+            "build-and-bundle:$BUILD_AND_BUNDLE" \
+            "check-specs:$CHECK_SPECS"; do
+            job="${pair%%:*}"
+            result="${pair#*:}"
+            echo "$job: $result"
+            if [ "$result" != "success" ]; then
+              echo "::error::Blocking job '$job' did not succeed (result: $result)"
+              failed=1
+            fi
+          done
+          exit "$failed"

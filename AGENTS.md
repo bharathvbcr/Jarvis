@@ -30,6 +30,15 @@ Important surfaces:
 5. `cmd/dev/` — cmd/dev: 5 files, go (3 entry, 2 tests)
 6. `desktop/crates/bank-demo/src/` — desktop/crates/bank-demo/src: 4 files, rust (1 entry)
 
+## Verification & CI parity
+
+GitHub Actions (`.github/workflows/ci.yml`) runs four parallel verification jobs after `go run ./cmd/dev bootstrap` and aggregates the blocking `macos-latest` legs in `ci-gate` (`ubuntu-latest` is advisory). Reproduce any CI job locally with the matching `cmd/dev` command:
+
+- `test-core`: `go run ./cmd/dev test` (Go suites, Manvi Go packages, desktop/native Cargo workspaces, `dc-verify`, boundary checks)
+- `gusset-race`: `go run ./cmd/dev gusset` (cgo Gusset engine linking, `-race` tests, and `gusset-check`)
+- `build-and-bundle`: `go run ./cmd/dev build` (native binaries, linked `jarvis` host `gusset-check`, and macOS app bundle)
+- `check-specs`: `go run ./cmd/dev check-specs --build-host` (compiles `devcouncil` into a temporary directory and runs `spec validate --all --strict`; omit `--build-host` to use `devcouncil` from `PATH`)
+
 ## Repository hygiene
 
 - Keep generated output in ignored, producer-owned directories. Use per-workspace Cargo targets and the native Go build cache; reuse valid caches instead of clearing them after every build.
