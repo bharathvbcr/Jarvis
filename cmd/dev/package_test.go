@@ -60,10 +60,12 @@ func packageFixture(t *testing.T) string {
 func TestPackageIncludesCuratedEvidenceAndCompleteRustWorkspace(t *testing.T) {
 	root := packageFixture(t)
 	writeFixture(t, root, "tests/native-platform/local/private-vm/disk.img", []byte("private guest state"))
-	if err := packageBuild(root); err != nil {
+	if err := packageBuild(root, ""); err != nil {
 		t.Fatal(err)
 	}
-	reader, err := zip.OpenReader(filepath.Join(root, "build", "jarvis-"+runtime.GOOS+"-"+runtime.GOARCH+".zip"))
+	archiveName := "jarvis-" + runtime.GOOS + "-" + runtime.GOARCH + ".zip"
+	archivePath := filepath.Join(root, "build", archiveName)
+	reader, err := zip.OpenReader(archivePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +107,247 @@ func TestPackageIncludesCuratedEvidenceAndCompleteRustWorkspace(t *testing.T) {
 			t.Fatalf("manifest mismatch: %+v", item)
 		}
 	}
+	verifyDetachedSHA256(t, archivePath, archiveName)
+}
+
+func verifyDetachedSHA256(t *testing.T, archivePath, archiveName string) {
+	t.Helper()
+	rawSum, err := os.ReadFile(archivePath + ".sha256")
+	if err != nil {
+		t.Fatalf("missing detached checksum file: %v", err)
+	}
+	wantDigest, err := sha256File(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLine := wantDigest + "  " + archiveName + "\n"
+	if string(rawSum) != wantLine {
+		t.Fatalf("detached checksum mismatch: got %q, want %q", string(rawSum), wantLine)
+	}
+}
+
+func TestPackageVersionedArchiveAndDetachedChecksum(t *testing.T) {
+	root := packageFixture(t)
+	const version = "v0.3.0"
+	if err := packageBuild(root, version); err != nil {
+		t.Fatal(err)
+	}
+	archiveName := "jarvis-" + version + "-" + runtime.GOOS + "-" + runtime.GOARCH + ".zip"
+	archivePath := filepath.Join(root, "build", archiveName)
+	if _, err := os.Stat(archivePath); err != nil {
+		t.Fatalf("missing versioned archive: %v", err)
+	}
+	verifyDetachedSHA256(t, archivePath, archiveName)
+
+	// Re-running with the same version must refuse to overwrite.
+	if err := packageBuild(root, version); err == nil {
+		t.Fatal("expected duplicate versioned archive to be refused")
+	}
+
+	// Invalid versions (including path traversal) must be rejected.
+	for _, bad := range []string{"0.3.0", "v0.3", "../v0.3.0", "v0.3.0;rm -rf /"} {
+		if err := packageBuild(root, bad); err == nil {
+			t.Errorf("expected invalid version %q to be rejected", bad)
+		}
+	}
+}
+
+func TestBundleMacAppStampsInfoPlistAndInvokesCodesign(t *testing.T) {
+	root := t.TempDir()
+	plistTemplate, err := os.ReadFile(filepath.Join(sourceRoot(t), "desktop", "packaging", "macos", "Info.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entitlementsTemplate, err := os.ReadFile(filepath.Join(sourceRoot(t), "desktop", "packaging", "macos", "entitlements.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, root, "desktop/packaging/macos/Info.plist", plistTemplate)
+	writeFixture(t, root, "desktop/packaging/macos/entitlements.plist", entitlementsTemplate)
+	for _, bin := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+		writeFixture(t, root, "build/"+bin, []byte(bin))
+	}
+
+	var calls [][]string
+	err = bundleMacApp(context.Background(), root, macBundleOptions{
+		Version:      "v0.3.0-rc.1",
+		BuildNumber:  "42",
+		SignIdentity: "Developer ID Application: Test (TEAM123)",
+		runCodesign: func(_ context.Context, _ string, args ...string) error {
+			calls = append(calls, append([]string(nil), args...))
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stamped, err := os.ReadFile(filepath.Join(root, "build", "JarvisWorkbench.app", "Contents", "Info.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stamped), "<key>CFBundleShortVersionString</key><string>0.3.0</string>") {
+		t.Fatalf("CFBundleShortVersionString not stamped: %s", stamped)
+	}
+	if !strings.Contains(string(stamped), "<key>CFBundleVersion</key><string>42</string>") {
+		t.Fatalf("CFBundleVersion not stamped: %s", stamped)
+	}
+
+	// 5 CLI binaries + bundled executable + .app bundle + final --verify call = 8 calls.
+	if len(calls) != 8 {
+		t.Fatalf("expected 8 codesign invocations, got %d: %v", len(calls), calls)
+	}
+	last := calls[len(calls)-1]
+	if strings.Join(last[:3], " ") != "--verify --deep --strict" {
+		t.Fatalf("expected final codesign verification, got %v", last)
+	}
+	for _, call := range calls[:len(calls)-1] {
+		joined := strings.Join(call, " ")
+		for _, want := range []string{"--force", "--options runtime", "--timestamp", "--entitlements", "--sign Developer ID Application: Test (TEAM123)"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("codesign call %q missing %q", joined, want)
+			}
+		}
+	}
+
+	// Default monotonic build number derived from semver when --build-number is omitted.
+	if err := bundleMacApp(context.Background(), root, macBundleOptions{Version: "v1.2.3"}); err != nil {
+		t.Fatal(err)
+	}
+	stampedDefault, err := os.ReadFile(filepath.Join(root, "build", "JarvisWorkbench.app", "Contents", "Info.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stampedDefault), "<key>CFBundleShortVersionString</key><string>1.2.3</string>") ||
+		!strings.Contains(string(stampedDefault), "<key>CFBundleVersion</key><string>10203</string>") {
+		t.Fatalf("unexpected default version stamping: %s", stampedDefault)
+	}
+}
+
+func TestGenerateBuildVerificationCapturesPinsAndDigests(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	pins := lock{
+		SchemaVersion: 1,
+		Manvi:         source{URL: "https://github.com/bharathvbcr/Manvi.git", Revision: strings.Repeat("a", 40)},
+		DevCouncil:    source{URL: "https://github.com/bharathvbcr/DevCouncil.git", Revision: strings.Repeat("b", 40)},
+		Gusset:        source{URL: "https://github.com/bharathvbcr/gusset.git", Revision: strings.Repeat("c", 40)},
+	}
+	rawPins, err := json.Marshal(pins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, root, "upstream.lock.json", rawPins)
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	for _, bin := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+		writeFixture(t, root, "build/"+bin+suffix, []byte("binary-"+bin))
+	}
+	if _, err := git(ctx, root, "init", "-b", "main"); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "upstream.lock.json"}, {"-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "init"}} {
+		if _, err := git(ctx, root, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantCommit, err := git(ctx, root, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outPath := filepath.Join(root, "build", "build-verification.json")
+	if err := generateBuildVerification(ctx, root, "v0.3.0", outPath); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got buildVerificationEvidence
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.SchemaVersion != 1 || got.JarvisVersion != "v0.3.0" || got.JarvisSourceRevision != wantCommit {
+		t.Fatalf("unexpected evidence header: %+v", got)
+	}
+	if got.Platform != runtime.GOOS+"/"+runtime.GOARCH {
+		t.Fatalf("unexpected platform: %s", got.Platform)
+	}
+	if got.RecordedDate != time.Now().UTC().Format("2006-01-02") {
+		t.Fatalf("unexpected recorded_date: %s", got.RecordedDate)
+	}
+	if got.Upstream.Manvi != pins.Manvi.Revision || got.Upstream.DevCouncil != pins.DevCouncil.Revision || got.Upstream.Gusset != pins.Gusset.Revision {
+		t.Fatalf("unexpected upstream pins: %+v", got.Upstream)
+	}
+	digests := map[string]string{}
+	for _, f := range got.Files {
+		digests[f.Path] = f.SHA256
+	}
+	for _, bin := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+		rel := "build/" + bin + suffix
+		wantSum := sha256.Sum256([]byte("binary-" + bin))
+		if digests[rel] != hex.EncodeToString(wantSum[:]) {
+			t.Errorf("digest mismatch for %s: got %q", rel, digests[rel])
+		}
+	}
+	if digests["upstream.lock.json"] == "" {
+		t.Error("expected upstream.lock.json digest in build-verification.json")
+	}
+}
+
+func TestEnrichCycloneDXSBOMAddsUpstreamPinsIdempotently(t *testing.T) {
+	root := t.TempDir()
+	pins := lock{
+		SchemaVersion: 1,
+		Manvi:         source{URL: "https://github.com/bharathvbcr/Manvi.git", Revision: strings.Repeat("1", 40)},
+		DevCouncil:    source{URL: "https://github.com/bharathvbcr/DevCouncil.git", Revision: strings.Repeat("2", 40)},
+		Gusset:        source{URL: "https://github.com/bharathvbcr/gusset.git", Revision: strings.Repeat("3", 40)},
+	}
+	rawPins, err := json.Marshal(pins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, root, "upstream.lock.json", rawPins)
+	sbomPath := filepath.Join(root, "build", "jarvis-v0.3.0.cdx.json")
+	writeFixture(t, root, "build/jarvis-v0.3.0.cdx.json", []byte(`{"bomFormat":"CycloneDX","specVersion":"1.6","components":[]}`))
+
+	if err := enrichCycloneDXSBOM(root, sbomPath); err != nil {
+		t.Fatal(err)
+	}
+	// Running twice must not duplicate components.
+	if err := enrichCycloneDXSBOM(root, sbomPath); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(sbomPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Components []struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+			PURL    string `json:"purl"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Components) != 3 {
+		t.Fatalf("expected 3 upstream components, got %d: %+v", len(doc.Components), doc.Components)
+	}
+	got := map[string]string{}
+	for _, c := range doc.Components {
+		got[c.Name] = c.PURL
+	}
+	if got["Manvi"] != "pkg:github/bharathvbcr/Manvi@"+pins.Manvi.Revision ||
+		got["DevCouncil"] != "pkg:github/bharathvbcr/DevCouncil@"+pins.DevCouncil.Revision ||
+		got["gusset"] != "pkg:github/bharathvbcr/gusset@"+pins.Gusset.Revision {
+		t.Fatalf("unexpected SBOM components: %+v", got)
+	}
 }
 
 func TestCopyBinaryRefusesSymlinkAndLeavesTargetUnchanged(t *testing.T) {
@@ -131,7 +374,7 @@ func TestPackageDoesNotReplaceDestinationCreatedDuringAssembly(t *testing.T) {
 	writeFixture(t, root, "cmd/large-fixture.data", bytes.Repeat([]byte("large fixture input\n"), 2<<20))
 	destination := filepath.Join(root, "build", "jarvis-"+runtime.GOOS+"-"+runtime.GOARCH+".zip")
 	done := make(chan error, 1)
-	go func() { done <- packageBuild(root) }()
+	go func() { done <- packageBuild(root, "") }()
 	deadline := time.After(5 * time.Second)
 	for {
 		staged, err := filepath.Glob(filepath.Join(root, "build", ".package-*.zip"))

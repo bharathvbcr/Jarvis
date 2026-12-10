@@ -13,14 +13,27 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
 
+var (
+	releaseVersionPattern = regexp.MustCompile(`^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$`)
+	buildNumberPattern    = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*$`)
+	plistShortVersionRe   = regexp.MustCompile(`(<key>CFBundleShortVersionString</key>\s*<string>)[^<]*(</string>)`)
+	plistBundleVersionRe  = regexp.MustCompile(`(<key>CFBundleVersion</key>\s*<string>)[^<]*(</string>)`)
+)
+
 func readPins() (lock, error) {
+	return readPinsAt(".")
+}
+
+func readPinsAt(root string) (lock, error) {
 	var pins lock
-	raw, err := os.ReadFile("upstream.lock.json")
+	raw, err := os.ReadFile(filepath.Join(root, "upstream.lock.json"))
 	if err != nil {
 		return pins, err
 	}
@@ -296,19 +309,131 @@ func bundleSources(ctx context.Context, manvi, dc, gusset, bundles string) error
 	return nil
 }
 
-func bundleMacApp(root string) error {
-	contents := filepath.Join(root, "build", "JarvisWorkbench.app", "Contents")
+type macBundleOptions struct {
+	Version      string
+	BuildNumber  string
+	SignIdentity string
+	Entitlements string
+	runCodesign  func(ctx context.Context, dir string, args ...string) error
+}
+
+func validateVersion(version string) error {
+	if version == "" {
+		return nil
+	}
+	if !releaseVersionPattern.MatchString(version) {
+		return fmt.Errorf("invalid release version %q: must match ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$", version)
+	}
+	return nil
+}
+
+func macBundleVersions(version, buildNumber string) (shortVersion, bundleVersion string, err error) {
+	if err := validateVersion(version); err != nil {
+		return "", "", err
+	}
+	if buildNumber != "" && !buildNumberPattern.MatchString(buildNumber) {
+		return "", "", fmt.Errorf("invalid build number %q: must be dot-separated non-negative integers", buildNumber)
+	}
+	if version != "" {
+		matches := releaseVersionPattern.FindStringSubmatch(version)
+		major, _ := strconv.Atoi(matches[1])
+		minor, _ := strconv.Atoi(matches[2])
+		patch, _ := strconv.Atoi(matches[3])
+		shortVersion = fmt.Sprintf("%d.%d.%d", major, minor, patch)
+		if buildNumber == "" {
+			bundleVersion = strconv.Itoa(major*10000 + minor*100 + patch)
+		} else {
+			bundleVersion = buildNumber
+		}
+		return shortVersion, bundleVersion, nil
+	}
+	return "", buildNumber, nil
+}
+
+func stampInfoPlist(raw []byte, version, buildNumber string) ([]byte, error) {
+	if version == "" && buildNumber == "" {
+		return raw, nil
+	}
+	shortVersion, bundleVersion, err := macBundleVersions(version, buildNumber)
+	if err != nil {
+		return nil, err
+	}
+	updated := string(raw)
+	if shortVersion != "" {
+		if !plistShortVersionRe.MatchString(updated) {
+			return nil, errors.New("Info.plist missing CFBundleShortVersionString entry")
+		}
+		updated = plistShortVersionRe.ReplaceAllString(updated, "${1}"+shortVersion+"${2}")
+	}
+	if bundleVersion != "" {
+		if !plistBundleVersionRe.MatchString(updated) {
+			return nil, errors.New("Info.plist missing CFBundleVersion entry")
+		}
+		updated = plistBundleVersionRe.ReplaceAllString(updated, "${1}"+bundleVersion+"${2}")
+	}
+	return []byte(updated), nil
+}
+
+func execCodesign(ctx context.Context, dir string, args ...string) error {
+	return runCommand(ctx, os.Stdin, os.Stdout, os.Stderr, nil, dir, "codesign", args...)
+}
+
+func bundleMacApp(ctx context.Context, root string, opts macBundleOptions) error {
+	appPath := filepath.Join(root, "build", "JarvisWorkbench.app")
+	contents := filepath.Join(appPath, "Contents")
 	if err := os.MkdirAll(filepath.Join(contents, "MacOS"), 0755); err != nil {
 		return err
 	}
-	if err := copyBinary(filepath.Join(root, "build", "jarvis-workbench"), filepath.Join(contents, "MacOS", "jarvis-workbench")); err != nil {
+	bundledExec := filepath.Join(contents, "MacOS", "jarvis-workbench")
+	if err := copyBinary(filepath.Join(root, "build", "jarvis-workbench"), bundledExec); err != nil {
 		return err
 	}
 	plist, err := os.ReadFile(filepath.Join(root, "desktop", "packaging", "macos", "Info.plist"))
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(contents, "Info.plist"), plist, 0644)
+	plist, err = stampInfoPlist(plist, opts.Version, opts.BuildNumber)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(contents, "Info.plist"), plist, 0644); err != nil {
+		return err
+	}
+	if opts.SignIdentity == "" {
+		return nil
+	}
+	entitlements := opts.Entitlements
+	if entitlements == "" {
+		entitlements = filepath.Join(root, "desktop", "packaging", "macos", "entitlements.plist")
+	}
+	if info, err := os.Stat(entitlements); err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("macOS entitlements file unavailable at %s: %w", entitlements, err)
+	}
+	codesign := opts.runCodesign
+	if codesign == nil {
+		codesign = execCodesign
+	}
+	sign := func(target string) error {
+		return codesign(ctx, root, "--force", "--options", "runtime", "--timestamp", "--entitlements", entitlements, "--sign", opts.SignIdentity, target)
+	}
+	for _, name := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+		binPath := filepath.Join(root, "build", name)
+		if info, err := os.Stat(binPath); err == nil && info.Mode().IsRegular() {
+			if err := sign(binPath); err != nil {
+				return fmt.Errorf("codesign %s: %w", name, err)
+			}
+		}
+	}
+	if err := sign(bundledExec); err != nil {
+		return fmt.Errorf("codesign bundled jarvis-workbench: %w", err)
+	}
+	if err := sign(appPath); err != nil {
+		return fmt.Errorf("codesign JarvisWorkbench.app: %w", err)
+	}
+	if err := codesign(ctx, root, "--verify", "--deep", "--strict", appPath); err != nil {
+		return fmt.Errorf("codesign verify JarvisWorkbench.app: %w", err)
+	}
+	return nil
 }
 
 type packageFile struct {
@@ -317,20 +442,48 @@ type packageFile struct {
 	Bytes  int64  `json:"bytes"`
 }
 
-func packageBuild(root string) (err error) {
-	name := "jarvis-" + runtime.GOOS + "-" + runtime.GOARCH + ".zip"
-	path := filepath.Join(root, "build", name)
-	if _, err := os.Lstat(path); err == nil {
-		return fmt.Errorf("package already exists: %s", path)
-	} else if !errors.Is(err, os.ErrNotExist) {
+func packageArchiveName(version, goos, goarch string) string {
+	if version != "" {
+		return fmt.Sprintf("jarvis-%s-%s-%s.zip", version, goos, goarch)
+	}
+	return fmt.Sprintf("jarvis-%s-%s.zip", goos, goarch)
+}
+
+func packageBuild(root, version string) (err error) {
+	if err := validateVersion(version); err != nil {
 		return err
+	}
+	name := packageArchiveName(version, runtime.GOOS, runtime.GOARCH)
+	path := filepath.Join(root, "build", name)
+	checksumPath := path + ".sha256"
+	for _, target := range []string{path, checksumPath} {
+		if _, err := os.Lstat(target); err == nil {
+			return fmt.Errorf("package already exists: %s", target)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if runtime.GOOS == "darwin" && version != "" {
+		appPath := filepath.Join(root, "build", "JarvisWorkbench.app")
+		codeSigPath := filepath.Join(appPath, "Contents", "_CodeSignature")
+		plistPath := filepath.Join(appPath, "Contents", "Info.plist")
+		if _, sigErr := os.Stat(codeSigPath); errors.Is(sigErr, os.ErrNotExist) {
+			if rawPlist, readErr := os.ReadFile(plistPath); readErr == nil {
+				if stamped, stampErr := stampInfoPlist(rawPlist, version, ""); stampErr == nil {
+					if writeErr := os.WriteFile(plistPath, stamped, 0644); writeErr != nil {
+						return writeErr
+					}
+				}
+			}
+		}
 	}
 	tmp, err := os.CreateTemp(filepath.Join(root, "build"), ".package-*.zip")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tmp.Close(); _ = os.Remove(tmp.Name()) }()
-	z := zip.NewWriter(tmp)
+	archiveHash := sha256.New()
+	z := zip.NewWriter(io.MultiWriter(tmp, archiveHash))
 	files := []packageFile{}
 	add := func(path, name string) error {
 		info, err := os.Lstat(path)
@@ -446,11 +599,21 @@ func packageBuild(root string) (err error) {
 		return err
 	}
 	if runtime.GOOS == "darwin" {
-		for _, name := range []string{"Contents/Info.plist", "Contents/MacOS/jarvis-workbench"} {
-			rel := filepath.Join("build", "JarvisWorkbench.app", name)
-			if err := add(filepath.Join(root, rel), rel); err != nil {
+		appRoot := filepath.Join(root, "build", "JarvisWorkbench.app")
+		if err := filepath.WalkDir(appRoot, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
 				return err
 			}
+			return add(path, rel)
+		}); err != nil {
+			return err
 		}
 	}
 	w, err := z.Create("artifact-manifest.json")
@@ -469,5 +632,237 @@ func packageBuild(root string) (err error) {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Link(tmp.Name(), path)
+	if err := os.Link(tmp.Name(), path); err != nil {
+		return err
+	}
+	sumLine := fmt.Sprintf("%s  %s\n", hex.EncodeToString(archiveHash.Sum(nil)), name)
+	sumTmp, err := os.CreateTemp(filepath.Join(root, "build"), ".package-*.sha256")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = sumTmp.Close(); _ = os.Remove(sumTmp.Name()) }()
+	if _, err := sumTmp.WriteString(sumLine); err != nil {
+		return err
+	}
+	if err := sumTmp.Sync(); err != nil {
+		return err
+	}
+	if err := sumTmp.Close(); err != nil {
+		return err
+	}
+	return os.Link(sumTmp.Name(), checksumPath)
+}
+
+type buildVerificationEvidence struct {
+	SchemaVersion        int                     `json:"schema_version"`
+	RecordedDate         string                  `json:"recorded_date"`
+	Platform             string                  `json:"platform"`
+	JarvisVersion        string                  `json:"jarvis_version,omitempty"`
+	JarvisSourceRevision string                  `json:"jarvis_source_revision"`
+	Upstream             buildVerificationPins   `json:"upstream"`
+	Files                []buildVerificationFile `json:"files"`
+}
+
+type buildVerificationPins struct {
+	Manvi      string `json:"manvi"`
+	DevCouncil string `json:"devcouncil"`
+	Gusset     string `json:"gusset"`
+}
+
+type buildVerificationFile struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+}
+
+func sha256File(path string) (string, error) {
+	in, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, in); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func generateBuildVerification(ctx context.Context, root, version, outPath string) error {
+	if err := validateVersion(version); err != nil {
+		return err
+	}
+	pins, err := readPinsAt(root)
+	if err != nil {
+		return err
+	}
+	rev, err := git(ctx, root, "rev-parse", "HEAD")
+	if err != nil {
+		rev = strings.TrimSpace(os.Getenv("GITHUB_SHA"))
+		if rev == "" {
+			return fmt.Errorf("resolve jarvis commit SHA: %w", err)
+		}
+	}
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	var files []buildVerificationFile
+	addFile := func(rel string, required bool) error {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		info, statErr := os.Stat(full)
+		if statErr != nil {
+			if !required && errors.Is(statErr, os.ErrNotExist) {
+				return nil
+			}
+			return statErr
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("evidence input must be a regular file: %s", rel)
+		}
+		digest, err := sha256File(full)
+		if err != nil {
+			return err
+		}
+		files = append(files, buildVerificationFile{Path: rel, SHA256: digest})
+		return nil
+	}
+	for _, name := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+		if err := addFile("build/"+name+suffix, true); err != nil {
+			return err
+		}
+	}
+	for _, rel := range []string{
+		"build/JarvisWorkbench.app/Contents/MacOS/jarvis-workbench",
+		"build/JarvisWorkbench.app/Contents/Info.plist",
+		"build/upstream/Manvi.bundle",
+		"build/upstream/DevCouncil.bundle",
+		"build/upstream/gusset.bundle",
+		"upstream.lock.json",
+	} {
+		if err := addFile(rel, false); err != nil {
+			return err
+		}
+	}
+	archiveRel := "build/" + packageArchiveName(version, runtime.GOOS, runtime.GOARCH)
+	if err := addFile(archiveRel, false); err != nil {
+		return err
+	}
+	evidence := buildVerificationEvidence{
+		SchemaVersion:        1,
+		RecordedDate:         time.Now().UTC().Format("2006-01-02"),
+		Platform:             runtime.GOOS + "/" + runtime.GOARCH,
+		JarvisVersion:        version,
+		JarvisSourceRevision: rev,
+		Upstream: buildVerificationPins{
+			Manvi:      pins.Manvi.Revision,
+			DevCouncil: pins.DevCouncil.Revision,
+			Gusset:     pins.Gusset.Revision,
+		},
+		Files: files,
+	}
+	encoded, err := json.MarshalIndent(evidence, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	if outPath == "" {
+		outPath = filepath.Join(root, "build", "build-verification.json")
+	} else if !filepath.IsAbs(outPath) {
+		outPath = filepath.Join(root, outPath)
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(outPath), ".build-verification-*.json")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tmp.Close(); _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.Write(encoded); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), outPath)
+}
+
+func enrichCycloneDXSBOM(root, sbomPath string) error {
+	if sbomPath == "" {
+		return errors.New("--sbom path is required")
+	}
+	pins, err := readPinsAt(root)
+	if err != nil {
+		return err
+	}
+	if !filepath.IsAbs(sbomPath) {
+		sbomPath = filepath.Join(root, sbomPath)
+	}
+	raw, err := os.ReadFile(sbomPath)
+	if err != nil {
+		return err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("parse CycloneDX SBOM: %w", err)
+	}
+	components, _ := doc["components"].([]any)
+	existingPURLs := map[string]bool{}
+	for _, c := range components {
+		if m, ok := c.(map[string]any); ok {
+			if purl, ok := m["purl"].(string); ok && purl != "" {
+				existingPURLs[purl] = true
+			}
+		}
+	}
+	for _, p := range pins.checkouts("", "", "") {
+		repoName := strings.TrimSuffix(strings.TrimPrefix(p.pin.URL, "https://github.com/"), ".git")
+		purl := fmt.Sprintf("pkg:github/%s@%s", repoName, p.pin.Revision)
+		if existingPURLs[purl] {
+			continue
+		}
+		components = append(components, map[string]any{
+			"type":    "library",
+			"bom-ref": purl,
+			"name":    p.name,
+			"version": p.pin.Revision,
+			"purl":    purl,
+			"externalReferences": []map[string]string{
+				{
+					"type": "vcs",
+					"url":  p.pin.URL,
+				},
+			},
+			"properties": []map[string]string{
+				{
+					"name":  "jarvis:source",
+					"value": "upstream.lock.json",
+				},
+			},
+		})
+	}
+	doc["components"] = components
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	tmp, err := os.CreateTemp(filepath.Dir(sbomPath), ".sbom-*.json")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tmp.Close(); _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.Write(encoded); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), sbomPath)
 }
