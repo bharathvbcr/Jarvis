@@ -17,7 +17,6 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	offline "github.com/bharathvbcr/Jarvis/internal/trace"
-	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -246,7 +245,7 @@ func run() (err error) {
 		err := serve.New(os.Stdout, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(ctx, os.Stdin)
 		// The policy plane's engine handle, when this build links one. Bounded,
 		// so a stuck engine is reported rather than hanging exit.
-		err = errors.Join(err, gussetcheck.Shutdown(2*time.Second))
+		err = errors.Join(err, shutdownGusset(2*time.Second))
 		// Worker respawns and caught panics, which the bounded ring would
 		// otherwise evict unseen.
 		_, _ = drainGussetLogs(os.Stderr)

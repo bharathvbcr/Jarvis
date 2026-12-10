@@ -141,10 +141,8 @@ func TestTestStepsConditionalCgoGussetSteps(t *testing.T) {
 		if s.name != "go" || s.dir != want.dir || !slices.Equal(s.args, want.args) {
 			t.Fatalf("step %q = %+v, want dir=%q args=%q", want.id, s, want.dir, want.args)
 		}
-		for _, env := range engine {
-			if !slices.Contains(s.env, env) {
-				t.Fatalf("step %q env %q lacks %q", want.id, s.env, env)
-			}
+		if !slices.Equal(s.env, engine) {
+			t.Fatalf("step %q env = %q, want exact match %q", want.id, s.env, engine)
 		}
 	}
 

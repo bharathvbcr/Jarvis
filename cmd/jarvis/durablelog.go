@@ -39,6 +39,11 @@ const (
 // respawns and caught panics; a variable so a cgo-off test can stand in.
 var drainGussetLogs = gussetcheck.DrainLogs
 
+// shutdownGusset is what serve calls on exit to close the process-wide engine
+// handle; a variable so in-process serve tests do not permanently close the
+// engine before cgo engine tests run in the same test binary.
+var shutdownGusset = gussetcheck.Shutdown
+
 // durableLogOptions is Jarvis's configuration of the shared package. Only the
 // long-lived serve mode prunes.
 func durableLogOptions(mode string) durablelog.Options {
