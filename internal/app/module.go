@@ -22,8 +22,8 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
 
-func handler[P, R interface{}](fn func(context.Context, P) (R, error)) serve.Handler {
-	return func(ctx context.Context, raw json.RawMessage) (interface{}, *serve.Error) {
+func handler[P, R any](fn func(context.Context, P) (R, error)) serve.Handler {
+	return func(ctx context.Context, raw json.RawMessage) (any, *serve.Error) {
 		var p P
 		if len(raw) == 0 {
 			raw = json.RawMessage(`{}`)
