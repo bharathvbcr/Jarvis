@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -159,16 +160,67 @@ func TestAdmitAgentRefusesHumanOnlyOps(t *testing.T) {
 func TestAdmitAgentRefusesApprovalBeforeProcessScope(t *testing.T) {
 	a, _ := agentApp(t)
 	for params, code := range map[string]string{
-		`{"run_id":"r","control":{"kind":"approve","epoch":1}}`: ErrAgentRefused,
-		`{"run_id":"r","control":{"kind":"resume","epoch":1}}`:  ErrAgentRefused,
-		`{"run_id":"r","Control":{"KIND":" Approve "}}`:         ErrAgentRefused,
-		`{"run_id":"r","control":"approve"}`:                    ErrAgentRefused,
-		`not json`:                                              ErrAgentRefused,
-		`{"run_id":"r","control":{"kind":"cancel","epoch":1}}`:  ErrProcessScoped,
-		`{"run_id":"r","control":{"kind":"deny","epoch":1}}`:    ErrProcessScoped,
+		`{"run_id":"r","control":{"kind":"approve","epoch":1}}`:                               ErrAgentRefused,
+		`{"run_id":"r","control":{"kind":"resume","epoch":1}}`:                                ErrAgentRefused,
+		`{"run_id":"r","control":{"kind":"takeover","epoch":1}}`:                              ErrAgentRefused,
+		`{"run_id":"r","control":{"kind":"handback","epoch":1}}`:                              ErrAgentRefused,
+		`{"run_id":"r","control":{"kind":"human_act","epoch":1}}`:                             ErrAgentRefused,
+		`{"run_id":"r","control":{"kind":"assisted_action","epoch":1}}`:                       ErrAgentRefused,
+		`{"run_id":"r","control":{"kind":"unknown","epoch":1}}`:                               ErrAgentRefused,
+		`{"run_id":"r","control":{"kind":"","epoch":1}}`:                                      ErrAgentRefused,
+		`{"run_id":"r","control":{"kind":"   ","epoch":1}}`:                                   ErrAgentRefused,
+		`{"run_id":"r","control":{"epoch":1}}`:                                                ErrAgentRefused,
+		`{"run_id":"r"}`:                                                                      ErrAgentRefused,
+		`{}`:                                                                                  ErrAgentRefused,
+		`{"run_id":"r","Control":{"KIND":" Approve "}}`:                                       ErrAgentRefused,
+		`{"run_id":"r","Control":{"KIND":" Takeover "}}`:                                      ErrAgentRefused,
+		`{"run_id":"r","control":{"kind":"cancel"},"Control":{"kind":"human_act","epoch":1}}`: ErrAgentRefused,
+		`{"run_id":"r","control":"approve"}`:                                                  ErrAgentRefused,
+		`not json`:                                                                            ErrAgentRefused,
+		`{"run_id":"r","control":{"kind":"deny","epoch":1}}`:                                  ErrProcessScoped,
+		`{"run_id":"r","control":{"kind":"cancel","epoch":1}}`:                                ErrProcessScoped,
+		`{"run_id":"r","control":{"kind":"pause","epoch":1}}`:                                 ErrProcessScoped,
+		`{"run_id":"r","control":{"kind":"refresh","epoch":1}}`:                               ErrProcessScoped,
+		`{"run_id":"r","control":{"kind":"focus","epoch":1}}`:                                 ErrProcessScoped,
+		`{"run_id":"r","Control":{"KIND":" cancel "}}`:                                        ErrProcessScoped,
 	} {
 		t.Run(params, func(t *testing.T) {
 			wantCode(t, a.AdmitAgent("jarvis.run.control", json.RawMessage(params), false, AgentModeDefault), code)
+		})
+	}
+}
+
+func TestAgentOpsControlNoteListsSafeControls(t *testing.T) {
+	ops := AgentOps([]string{"jarvis.run.control"})
+	if len(ops) != 1 {
+		t.Fatalf("got %d ops, want 1", len(ops))
+	}
+	for _, safe := range safeControls {
+		if !strings.Contains(ops[0].Note, safe) {
+			t.Errorf("jarvis.run.control note %q does not mention safe control %q", ops[0].Note, safe)
+		}
+	}
+}
+
+func TestControlRejectsDedicatedHandlerKinds(t *testing.T) {
+	a, _ := agentApp(t)
+	cases := map[string]string{
+		"human_act":         "jarvis.run.act",
+		" HUMAN_ACT ":       "jarvis.run.act",
+		"assisted_action":   "jarvis.run.assist",
+		" Assisted_Action ": "jarvis.run.assist",
+		"takeover":          "jarvis.run.takeover",
+		"handback":          "jarvis.run.handback",
+	}
+	for kind, wantHandler := range cases {
+		t.Run(kind, func(t *testing.T) {
+			err := a.Control(context.Background(), "run-1", computer.Control{Kind: kind, Epoch: 1})
+			if err == nil {
+				t.Fatalf("Control(%q) succeeded, want error directing to %s", kind, wantHandler)
+			}
+			if !strings.Contains(err.Error(), wantHandler) {
+				t.Fatalf("Control(%q) error %q does not direct caller to %s", kind, err.Error(), wantHandler)
+			}
 		})
 	}
 }
