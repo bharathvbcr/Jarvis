@@ -6,8 +6,20 @@ Thank you for your interest in contributing to Jarvis!
 
 - Read [AGENTS.md](AGENTS.md) and [README.md](README.md) for architecture and
   qualification invariants.
+- Enable the tracked pre-commit hook once after cloning:
+  ```bash
+  git config core.hooksPath .githooks
+  ```
 - Run the Go tests (`go test ./...`) and desktop Rust checks
   (`cargo test --manifest-path desktop/Cargo.toml`) before opening a PR.
+- Run the local security and hygiene checks matching `.github/workflows/security.yml`:
+  ```bash
+  git ls-files -i --exclude-standard -c   # must output nothing
+  gitleaks git --redact --verbose .       # staged diff: gitleaks protect --staged --redact
+  go run ./cmd/dev bootstrap && govulncheck ./...
+  cargo audit --file desktop/Cargo.lock
+  actionlint
+  ```
 - Keep commits scoped and describe the verification you ran in your PR description.
 
 ## Licensing & Developer Certificate of Origin (DCO 1.1)

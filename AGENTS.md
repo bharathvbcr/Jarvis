@@ -38,5 +38,12 @@ Important surfaces:
 - Prefer Cargo automatic GC, Go automatic expiry, npm cache verify, uv cache prune and pnpm store prune for shared caches. Explain download and rebuild costs; never silently change global target/cache configuration.
 - Agents must not enable or widen cleanup schedules. Only execute a user's saved scope and limits, with fresh checks immediately before mutation; stop when files, policy or activity change.
 - Record what was measured, removed, skipped and failed, including incomplete scans and logical versus physical bytes. Cancellation does not restore entries already removed.
+- Enable the tracked pre-commit hook once per clone with `git config core.hooksPath .githooks`.
+- Local security and hygiene checks (matching `.github/workflows/security.yml`):
+  - Tracked ignored files (must return zero lines): `git ls-files -i --exclude-standard -c`
+  - Secret scan: `gitleaks git --redact --verbose .` (staged diff: `gitleaks protect --staged --redact`)
+  - Go vulnerability scan (after `go run ./cmd/dev bootstrap`): `govulncheck ./...`
+  - Rust advisory scan: `cargo audit --file desktop/Cargo.lock`
+  - Workflow validation: `actionlint`
 
 If the map and source disagree, trust the source and re-run `devmap build --manifest`.
