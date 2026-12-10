@@ -38,5 +38,6 @@ Important surfaces:
 - Prefer Cargo automatic GC, Go automatic expiry, npm cache verify, uv cache prune and pnpm store prune for shared caches. Explain download and rebuild costs; never silently change global target/cache configuration.
 - Agents must not enable or widen cleanup schedules. Only execute a user's saved scope and limits, with fresh checks immediately before mutation; stop when files, policy or activity change.
 - Record what was measured, removed, skipped and failed, including incomplete scans and logical versus physical bytes. Cancellation does not restore entries already removed.
+- Install Git hooks once per checkout with `lefthook install`. Before pushing, run the same guardrail suite CI enforces (`lefthook run pre-commit --all-files`) and vulnerability scans (`govulncheck ./...` and `cargo audit --file desktop/Cargo.lock`).
 
 If the map and source disagree, trust the source and re-run `devmap build --manifest`.

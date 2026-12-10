@@ -1,0 +1,44 @@
+pre-commit:
+  parallel: true
+  jobs:
+    - name: tracked-ignored-files
+      run: |
+        tracked=$(git ls-files -i --exclude-standard -c)
+        if [ -n "$tracked" ]; then
+          printf 'Tracked ignored files detected:\n%s\n' "$tracked" >&2
+          exit 1
+        fi
+
+    - name: gitleaks
+      run: |
+        if [ "${CI:-}" = "true" ]; then
+          gitleaks detect --redact --verbose
+        else
+          gitleaks protect --staged --redact
+        fi
+
+    - name: actionlint
+      glob: ".github/workflows/*.{yml,yaml}"
+      run: actionlint {staged_files}
+
+    - name: gofmt
+      glob: "*.go"
+      run: |
+        unformatted=$(gofmt -l {staged_files})
+        if [ -n "$unformatted" ]; then
+          printf 'Unformatted Go files:\n%s\n' "$unformatted" >&2
+          exit 1
+        fi
+
+    - name: rustfmt
+      glob: "desktop/**/*.rs"
+      run: cargo fmt --manifest-path desktop/Cargo.toml --check
+
+commit-msg:
+  jobs:
+    - name: dco-signoff
+      run: |
+        if ! grep -Eq '^Signed-off-by: .+ <.+@.+>$' {1}; then
+          echo "Commit message must include a DCO Signed-off-by trailer (use 'git commit -s')." >&2
+          exit 1
+        fi

@@ -1,0 +1,15 @@
+title = "Jarvis gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic test fixture keys in unit tests"
+paths = [
+  '''^cmd/jarvis/agent_test\.go$''',
+  '''^internal/app/key_set_test\.go$''',
+]
+regexes = [
+  '''^sk-test-0123456789abcdef$''',
+  '''^jarvis-test-key-0123456789abcdef$''',
+]

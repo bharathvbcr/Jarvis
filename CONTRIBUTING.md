@@ -6,8 +6,15 @@ Thank you for your interest in contributing to Jarvis!
 
 - Read [AGENTS.md](AGENTS.md) and [README.md](README.md) for architecture and
   qualification invariants.
-- Run the Go tests (`go test ./...`) and desktop Rust checks
-  (`cargo test --manifest-path desktop/Cargo.toml`) before opening a PR.
+- Install the repository Git hooks once after cloning with `lefthook install`.
+  The `pre-commit` hooks check for tracked ignored files, secrets (`gitleaks`),
+  workflow lint (`actionlint`), and Go/Rust formatting (`gofmt`, `cargo fmt`),
+  and the `commit-msg` hook verifies the DCO `Signed-off-by:` trailer.
+- Run the full guardrail suite (`lefthook run pre-commit --all-files`), the
+  dependency vulnerability scans (`govulncheck ./...` and
+  `cargo audit --file desktop/Cargo.lock`), the Go tests (`go test ./...`), and
+  desktop Rust checks (`cargo test --manifest-path desktop/Cargo.toml`) before
+  opening a PR.
 - Keep commits scoped and describe the verification you ran in your PR description.
 
 ## Licensing & Developer Certificate of Origin (DCO 1.1)
