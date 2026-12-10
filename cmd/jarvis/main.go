@@ -50,7 +50,7 @@ func isTerminal(f *os.File) bool {
 }
 func run() (err error) {
 	if len(os.Args) < 2 {
-		return errors.New("commands: doctor, discover, compile, replay, drift, trace replay, verify, catalog, codegen, serve, gusset-check, ops, call, logs")
+		return errors.New("commands: doctor, discover, compile, replay, drift, trace replay, verify, catalog, codegen, serve, gusset-check, ops, call, logs, budget")
 	}
 	command := os.Args[1]
 	args := os.Args[2:]
@@ -253,6 +253,12 @@ func run() (err error) {
 		return err
 	case "doctor":
 		return output(doctorReport{Diagnostic: a.Doctor(ctx), Log: currentLogStatus()})
+	case "budget":
+		report, err := a.Budget(ctx)
+		if err != nil {
+			return err
+		}
+		return output(report)
 	case "compile":
 		p, err := a.Compile(*capability)
 		if err != nil {

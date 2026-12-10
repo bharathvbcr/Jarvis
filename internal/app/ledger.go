@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
@@ -32,8 +34,55 @@ type campaignGemini struct{ *gemini.Adapter }
 // PriceOf answers budget.Pricer for every model the campaign may use.
 func (*campaignGemini) PriceOf(string) (budget.Prices, bool) { return campaignLedgerPrices, true }
 
+func campaignLedgerPath(root string) string {
+	return filepath.Join(root, ".local", "gemini-campaign.json")
+}
+
 // openCampaignLedger opens the campaign ledger, waiting for its file lock no
 // longer than ctx allows.
 func openCampaignLedger(ctx context.Context, root string) (*budget.Ledger, error) {
-	return budget.Open(ctx, filepath.Join(root, ".local", "gemini-campaign.json"), campaignLedgerSoftCap)
+	return budget.Open(ctx, campaignLedgerPath(root), campaignLedgerSoftCap)
+}
+
+// BudgetReport is the operator- and agent-facing view of the campaign ledger.
+type BudgetReport struct {
+	Path             string          `json:"path"`
+	PriceRevision    string          `json:"price_revision"`
+	LimitNanoUSD     int64           `json:"limit_nano_usd"`
+	CommittedNanoUSD int64           `json:"committed_nano_usd"`
+	InFlightNanoUSD  int64           `json:"in_flight_nano_usd"`
+	RemainingNanoUSD int64           `json:"remaining_nano_usd"`
+	LimitUSD         string          `json:"limit_usd"`
+	CommittedUSD     string          `json:"committed_usd"`
+	InFlightUSD      string          `json:"in_flight_usd"`
+	RemainingUSD     string          `json:"remaining_usd"`
+	Snapshot         budget.Snapshot `json:"snapshot"`
+}
+
+// Budget returns the current campaign ledger snapshot, formatted USD totals,
+// and remaining soft-cap headroom from .local/gemini-campaign.json.
+func (a *App) Budget(ctx context.Context) (BudgetReport, error) {
+	path := campaignLedgerPath(a.cfg.Root)
+	snap, err := budget.Inspect(ctx, path)
+	if errors.Is(err, os.ErrNotExist) {
+		snap = budget.Snapshot{SchemaVersion: 2}
+		err = nil
+	}
+	if err != nil {
+		return BudgetReport{}, err
+	}
+	summary := budgetSummaryFromSnapshot(snap, campaignLedgerSoftCap)
+	return BudgetReport{
+		Path:             path,
+		PriceRevision:    campaignPriceRevision,
+		LimitNanoUSD:     summary.LimitNanoUSD,
+		CommittedNanoUSD: summary.CommittedNanoUSD,
+		InFlightNanoUSD:  summary.InFlightNanoUSD,
+		RemainingNanoUSD: summary.RemainingNanoUSD,
+		LimitUSD:         summary.LimitUSD,
+		CommittedUSD:     summary.CommittedUSD,
+		InFlightUSD:      summary.InFlightUSD,
+		RemainingUSD:     summary.RemainingUSD,
+		Snapshot:         snap,
+	}, nil
 }

@@ -70,9 +70,11 @@ type RunView struct {
 	Interventions     []computer.InterventionRequest `json:"interventions,omitempty"`
 	// Operator is "agent" for a run an agent operated in yolo mode. Such a run
 	// is never evidence of a human approval.
-	Operator       string                     `json:"operator,omitempty"`
-	Reconciliation *Reconciliation            `json:"reconciliation,omitempty"`
-	Matching       *computer.MatchDiagnostics `json:"matching,omitempty"`
+	Operator             string                     `json:"operator,omitempty"`
+	Reconciliation       *Reconciliation            `json:"reconciliation,omitempty"`
+	Matching             *computer.MatchDiagnostics `json:"matching,omitempty"`
+	DiscoveryEvents      []DiscoveryEvent           `json:"discovery_events,omitempty"`
+	TotalDiscoveryEvents int                        `json:"total_discovery_events,omitempty"`
 }
 type runEntry struct {
 	mu        sync.Mutex
@@ -522,11 +524,23 @@ func (e *runEntry) appendRecord(record computer.Record) error {
 	return nil
 }
 
+func (e *runEntry) appendDiscoveryEvent(ev DiscoveryEvent) {
+	owned := ownedCopy(ev)
+	e.mu.Lock()
+	if len(e.view.DiscoveryEvents) < maxDiscoveryEvents {
+		e.view.DiscoveryEvents = append(e.view.DiscoveryEvents, owned)
+	}
+	e.mu.Unlock()
+}
+
 // errRecordCursor is returned by GetSince for a cursor past the records seen.
 var errRecordCursor = errors.New("record cursor out of range")
 
-// Get returns the whole run view, every record included.
-func (a *App) Get(id string) (RunView, error) { return a.GetSince(id, 0) }
+// errDiscoveryCursor is returned by GetSinceCursors for a discovery cursor past the events seen.
+var errDiscoveryCursor = errors.New("discovery event cursor out of range")
+
+// Get returns the whole run view, every record and discovery event included.
+func (a *App) Get(id string) (RunView, error) { return a.GetSinceCursors(id, 0, 0) }
 
 // GetSince returns the run view with only the records from index cursor on;
 // TotalRecords still counts them all. A poller that keeps the total it was last
@@ -536,20 +550,35 @@ func (a *App) Get(id string) (RunView, error) { return a.GetSince(id, 0) }
 // The view is a private copy: nothing in it aliases run state, so a caller may
 // write to any part of it (TestGetViewCannotMutateRunState).
 func (a *App) GetSince(id string, cursor int) (RunView, error) {
+	return a.GetSinceCursors(id, cursor, 0)
+}
+
+// GetSinceCursors returns the run view with records from cursorRecords on and
+// discovery telemetry events from cursorDiscovery on. TotalRecords and
+// TotalDiscoveryEvents still report the full counts.
+func (a *App) GetSinceCursors(id string, cursorRecords, cursorDiscovery int) (RunView, error) {
 	e, err := a.entry(id)
 	if err != nil {
 		return RunView{}, err
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if cursor < 0 || cursor > len(e.view.Records) {
+	if cursorRecords < 0 || cursorRecords > len(e.view.Records) {
 		return RunView{}, errRecordCursor
 	}
+	if cursorDiscovery < 0 || cursorDiscovery > len(e.view.DiscoveryEvents) {
+		return RunView{}, errDiscoveryCursor
+	}
 	total := len(e.view.Records)
+	totalDiscovery := len(e.view.DiscoveryEvents)
 	v := e.view
-	v.Records = v.Records[cursor:]
+	v.Records = v.Records[cursorRecords:]
+	if v.DiscoveryEvents != nil {
+		v.DiscoveryEvents = v.DiscoveryEvents[cursorDiscovery:]
+	}
 	v.Assisted = e.assisted
 	v.TotalRecords = total
+	v.TotalDiscoveryEvents = totalDiscovery
 	live := e.liveSource
 	if live == nil && e.run != nil {
 		live = e.run

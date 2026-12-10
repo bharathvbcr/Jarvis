@@ -143,10 +143,14 @@ func (a *App) Configure(r *serve.Router) error {
 			}{err == nil}, err
 		}),
 		"jarvis.run.get": handler(func(_ context.Context, p struct {
-			RunID         string `json:"run_id"`
-			CursorRecords int    `json:"cursor_records,omitempty"`
+			RunID           string `json:"run_id"`
+			CursorRecords   int    `json:"cursor_records,omitempty"`
+			CursorDiscovery int    `json:"cursor_discovery,omitempty"`
 		}) (RunView, error) {
-			return a.GetSince(p.RunID, p.CursorRecords)
+			return a.GetSinceCursors(p.RunID, p.CursorRecords, p.CursorDiscovery)
+		}),
+		"jarvis.budget.get": handler(func(ctx context.Context, _ empty) (BudgetReport, error) {
+			return a.Budget(ctx)
 		}),
 		"jarvis.run.control": handler(func(ctx context.Context, p struct {
 			RunID   string           `json:"run_id"`

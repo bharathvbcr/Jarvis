@@ -1,7 +1,7 @@
 use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor, rect_ui};
 use crate::model::{
-    Action, Capability, Control, Entry, Input, Observation, Record, RunList, RunSnapshot,
-    revision_diff,
+    Action, BudgetSummary, Capability, Control, DiscoveryEvent, Entry, Input, Observation, Record,
+    RunList, RunSnapshot, revision_diff,
 };
 use crate::transport::{Backend, Frame, MAX_PENDING, Message, Request, Response};
 use eframe::egui;
@@ -14,6 +14,9 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 const MAX_RECORDS: usize = 4096;
+const MAX_DISCOVERY_EVENTS: usize = 1024;
+const DISCOVERY_MAX_STEPS: u32 = 40;
+const DISCOVERY_MAX_ACTIONS: u32 = 40;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -115,6 +118,9 @@ pub struct Workbench {
     discovery_id: String,
     discovery: Value,
     discovery_finished: bool,
+    discovery_events: Vec<DiscoveryEvent>,
+    total_discovery_events: usize,
+    discovery_budget: Option<BudgetSummary>,
 }
 
 impl Workbench {
@@ -195,6 +201,9 @@ impl Workbench {
             discovery_id: String::new(),
             discovery: Value::Null,
             discovery_finished: true,
+            discovery_events: Vec::new(),
+            total_discovery_events: 0,
+            discovery_budget: None,
         };
         app.request("hello", json!({"protocol":1,"host":"jarvis-workbench"}), "");
         app
@@ -235,7 +244,11 @@ impl Workbench {
                         subject: subject.into(),
                         sent: Instant::now(),
                         source,
-                        cursor: self.records.len(),
+                        cursor: if op == "jarvis.discovery.get" {
+                            self.discovery_events.len()
+                        } else {
+                            self.records.len()
+                        },
                         run_binding,
                     },
                 );
@@ -329,11 +342,17 @@ impl Workbench {
                 );
             }
             if !self.discovery_id.is_empty()
-                && !self.discovery_finished
+                && (!self.discovery_finished
+                    || self.discovery_events.len() < self.total_discovery_events)
                 && !self.busy("jarvis.discovery.get")
             {
                 let id = self.discovery_id.clone();
-                self.request("jarvis.discovery.get", json!({"run_id":id}), &id);
+                let cursor = self.discovery_events.len();
+                self.request(
+                    "jarvis.discovery.get",
+                    json!({"run_id":id,"cursor_discovery":cursor}),
+                    &id,
+                );
             }
         }
         if self.ready
@@ -896,15 +915,57 @@ impl Workbench {
                     .into();
                 self.discovery = Value::Null;
                 self.discovery_finished = false;
+                self.discovery_events.clear();
+                self.total_discovery_events = 0;
+                self.discovery_budget = None;
                 self.next_poll = Instant::now();
             }
             "jarvis.discovery.get" => {
                 let was_finished = self.discovery_finished;
                 self.discovery_finished = value.get("finished") == Some(&Value::Bool(true));
+                if let Some(total) = value
+                    .get("total_discovery_events")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                {
+                    if total > self.total_discovery_events {
+                        self.total_discovery_events = total;
+                    }
+                }
+                if let Some(events_val) = value.get("discovery_events")
+                    && !events_val.is_null()
+                {
+                    let incoming: Vec<DiscoveryEvent> = serde_json::from_value(events_val.clone())
+                        .map_err(|e| format!("Invalid discovery telemetry event: {e}"))?;
+                    let last_seq = self
+                        .discovery_events
+                        .last()
+                        .map(|e| e.sequence)
+                        .unwrap_or(0);
+                    for ev in incoming {
+                        if ev.sequence > 0 && ev.sequence <= last_seq {
+                            continue;
+                        }
+                        if let Some(budget) = ev.budget.clone() {
+                            self.discovery_budget = Some(budget);
+                        }
+                        if self.discovery_events.len() < MAX_DISCOVERY_EVENTS {
+                            self.discovery_events.push(ev);
+                        }
+                    }
+                    if self.discovery_events.len() > self.total_discovery_events {
+                        self.total_discovery_events = self.discovery_events.len();
+                    }
+                }
                 self.discovery = value;
                 if self.discovery_finished && !was_finished {
                     self.request("jarvis.catalog.list", json!({}), "");
                 }
+            }
+            "jarvis.budget.get" => {
+                let budget: BudgetSummary = serde_json::from_value(value)
+                    .map_err(|e| format!("Invalid budget report: {e}"))?;
+                self.discovery_budget = Some(budget);
             }
             _ => return Err("Unhandled backend operation response.".into()),
         }
@@ -1949,6 +2010,17 @@ impl Workbench {
                 "",
             );
         }
+        if self.ops.contains("jarvis.budget.get")
+            && ui
+                .add_enabled(
+                    !self.busy("jarvis.budget.get"),
+                    egui::Button::new("Refresh campaign budget"),
+                )
+                .clicked()
+        {
+            self.request("jarvis.budget.get", json!({}), "");
+        }
+        self.discovery_timeline_ui(ui);
         json_view(ui, &self.discovery);
         if !self.discovery_id.is_empty() && ui.button("Inspect live discovery session").clicked() {
             self.select_run(self.discovery_id.clone());
@@ -1972,6 +2044,99 @@ impl Workbench {
             );
             self.tab = Tab::Editor;
         }
+    }
+
+    fn discovery_timeline_ui(&self, ui: &mut egui::Ui) {
+        if self.discovery_id.is_empty()
+            && self.discovery_events.is_empty()
+            && self.discovery_budget.is_none()
+        {
+            return;
+        }
+        ui.separator();
+        ui.strong("Live discovery progress & budget");
+        let mut current_step = 0u32;
+        let mut max_steps = DISCOVERY_MAX_STEPS;
+        let mut current_action = 0u32;
+        let mut max_actions = DISCOVERY_MAX_ACTIONS;
+        let mut active_tool: Option<String> = None;
+        let mut total_in_tokens = 0u64;
+        let mut total_out_tokens = 0u64;
+        for ev in &self.discovery_events {
+            if ev.step > current_step {
+                current_step = ev.step;
+            }
+            if ev.max_steps > 0 {
+                max_steps = ev.max_steps;
+            }
+            if ev.action > current_action {
+                current_action = ev.action;
+            }
+            if ev.max_actions > 0 {
+                max_actions = ev.max_actions;
+            }
+            match ev.kind.as_str() {
+                "tool_started" => {
+                    active_tool = Some(if ev.detail.is_empty() {
+                        ev.tool.clone()
+                    } else {
+                        format!("{} ({})", ev.tool, ev.detail)
+                    });
+                }
+                "tool_finished" => {
+                    active_tool = None;
+                }
+                _ => {}
+            }
+            if let Some(u) = &ev.usage {
+                total_in_tokens += u.input_tokens;
+                total_out_tokens += u.output_tokens;
+            }
+        }
+        let fraction = if self.discovery_finished && current_step > 0 {
+            1.0
+        } else {
+            (current_step as f32 / max_steps.max(1) as f32).clamp(0.0, 1.0)
+        };
+        ui.add(
+            egui::ProgressBar::new(fraction).text(format!(
+                "Step {current_step} / {max_steps} · Action {current_action} / {max_actions}"
+            )),
+        );
+        let status_text = if self.discovery_finished {
+            "Status: Finished".to_string()
+        } else if let Some(tool) = active_tool {
+            format!("Active tool: {tool}")
+        } else {
+            "Status: Waiting on model step…".to_string()
+        };
+        ui.label(status_text);
+        if let Some(budget) = &self.discovery_budget {
+            ui.label(format!(
+                "Campaign budget: Remaining {} of {} · Committed {} · In-flight {}",
+                budget.remaining_usd, budget.limit_usd, budget.committed_usd, budget.in_flight_usd
+            ));
+        }
+        if total_in_tokens > 0 || total_out_tokens > 0 {
+            ui.small(format!(
+                "Tokens: {total_in_tokens} input · {total_out_tokens} output · {} telemetry event(s)",
+                self.total_discovery_events.max(self.discovery_events.len())
+            ));
+        }
+        if !self.discovery_events.is_empty() {
+            ui.add_space(4.0);
+            ui.strong("Step & tool timeline");
+            egui::ScrollArea::vertical()
+                .id_salt("discovery-timeline")
+                .max_height(220.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for ev in &self.discovery_events {
+                        ui.label(format_discovery_event_line(ev));
+                    }
+                });
+        }
+        ui.separator();
     }
 
     fn discovery_inputs(&self) -> Result<Value, String> {
@@ -2145,6 +2310,65 @@ fn json_view(ui: &mut egui::Ui, value: &Value) {
     ui.monospace(String::from_utf8_lossy(&preview.0));
     if truncated {
         ui.label("JSON preview stopped at 128 KiB. Export the evidence for the complete data.");
+    }
+}
+
+fn format_discovery_event_line(ev: &DiscoveryEvent) -> String {
+    let seq = if ev.sequence > 0 {
+        format!("#{} ", ev.sequence)
+    } else {
+        String::new()
+    };
+    let max_steps = if ev.max_steps > 0 {
+        ev.max_steps
+    } else {
+        DISCOVERY_MAX_STEPS
+    };
+    match ev.kind.as_str() {
+        "step_started" => format!("{seq}Step {}/{} started", ev.step, max_steps),
+        "tools_dispatching" => format!(
+            "{seq}Step {}/{}: dispatching {} tool call(s)",
+            ev.step, max_steps, ev.calls
+        ),
+        "tool_started" => {
+            if ev.detail.is_empty() {
+                format!("{seq}Tool start: {}", ev.tool)
+            } else {
+                format!("{seq}Tool start: {} ({})", ev.tool, ev.detail)
+            }
+        }
+        "tool_finished" => {
+            let status = if ev.is_error { "error" } else { "ok" };
+            if ev.detail.is_empty() {
+                format!("{seq}Tool done: {} · {} ms · {status}", ev.tool, ev.duration_ms)
+            } else {
+                format!(
+                    "{seq}Tool done: {} · {} ms · {status} ({})",
+                    ev.tool, ev.duration_ms, ev.detail
+                )
+            }
+        }
+        "budget" | "usage" => {
+            let mut parts = Vec::new();
+            if let Some(budget) = &ev.budget {
+                parts.push(format!(
+                    "remaining {} (committed {})",
+                    budget.remaining_usd, budget.committed_usd
+                ));
+            }
+            if let Some(usage) = &ev.usage {
+                parts.push(format!(
+                    "{} in / {} out tok",
+                    usage.input_tokens, usage.output_tokens
+                ));
+            }
+            if parts.is_empty() {
+                format!("{seq}Budget update")
+            } else {
+                format!("{seq}Budget: {}", parts.join(" · "))
+            }
+        }
+        other => format!("{seq}{other}"),
     }
 }
 
@@ -2943,5 +3167,85 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn discovery_polling_uses_cursor_and_renders_progress_budget_and_timeline() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.discovery.get".into());
+        app.ops.insert("jarvis.budget.get".into());
+        app.tab = Tab::Discovery;
+        app.apply_result(
+            &pending("jarvis.discovery.start", ""),
+            json!({"run_id": "disc-42"}),
+        )
+        .unwrap();
+        assert_eq!(app.discovery_id, "disc-42");
+        assert!(!app.discovery_finished);
+
+        // First poll sends cursor_discovery = 0.
+        app.next_poll = Instant::now() - Duration::from_secs(1);
+        app.poll(&egui::Context::default());
+        let first_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(first_req["op"], "jarvis.discovery.get");
+        assert_eq!(first_req["params"]["run_id"], "disc-42");
+        assert_eq!(first_req["params"]["cursor_discovery"], 0);
+        app.pending.clear();
+
+        // Deliver first batch of 4 events.
+        let batch1 = json!({
+            "run_id": "disc-42",
+            "finished": false,
+            "state": {"phase": "discovering", "epoch": 1, "sequence": 1},
+            "records": [],
+            "total_records": 0,
+            "total_discovery_events": 4,
+            "discovery_events": [
+                {"sequence": 1, "timestamp": "2026-12-09T21:00:00Z", "kind": "step_started", "step": 1, "max_steps": 40, "action": 0, "max_actions": 40},
+                {"sequence": 2, "timestamp": "2026-12-09T21:00:01Z", "kind": "budget", "step": 1, "max_steps": 40, "usage": {"input_tokens": 500, "output_tokens": 120}, "budget": {"limit_nano_usd": 25000000000i64, "committed_nano_usd": 150000000i64, "in_flight_nano_usd": 0, "remaining_nano_usd": 24850000000i64, "limit_usd": "$25.00", "committed_usd": "$0.15", "in_flight_usd": "$0.00", "remaining_usd": "$24.85"}},
+                {"sequence": 3, "timestamp": "2026-12-09T21:00:01Z", "kind": "tool_started", "step": 1, "tool": "desktop_observe", "call_id": "c1"},
+                {"sequence": 4, "timestamp": "2026-12-09T21:00:01Z", "kind": "tool_finished", "step": 1, "tool": "desktop_observe", "call_id": "c1", "duration_ms": 14}
+            ]
+        });
+        app.apply_result(&pending("jarvis.discovery.get", "disc-42"), batch1)
+            .unwrap();
+        assert_eq!(app.discovery_events.len(), 4);
+        assert_eq!(app.total_discovery_events, 4);
+
+        // Next poll sends cursor_discovery = 4.
+        app.next_poll = Instant::now() - Duration::from_secs(1);
+        app.poll(&egui::Context::default());
+        let second_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(second_req["op"], "jarvis.discovery.get");
+        assert_eq!(second_req["params"]["cursor_discovery"], 4);
+        app.pending.clear();
+
+        // Deliver second batch (including a duplicate seq 4 that must be skipped) with an active tool in flight.
+        let batch2 = json!({
+            "run_id": "disc-42",
+            "finished": false,
+            "state": {"phase": "discovering", "epoch": 1, "sequence": 2},
+            "records": [],
+            "total_records": 0,
+            "total_discovery_events": 6,
+            "discovery_events": [
+                {"sequence": 4, "timestamp": "2026-12-09T21:00:01Z", "kind": "tool_finished", "step": 1, "tool": "desktop_observe", "call_id": "c1", "duration_ms": 14},
+                {"sequence": 5, "timestamp": "2026-12-09T21:00:02Z", "kind": "step_started", "step": 2, "max_steps": 40, "action": 1, "max_actions": 40},
+                {"sequence": 6, "timestamp": "2026-12-09T21:00:02Z", "kind": "tool_started", "step": 2, "action": 1, "max_actions": 40, "tool": "desktop_step", "call_id": "c2", "detail": "press \"Search\""}
+            ]
+        });
+        app.apply_result(&pending("jarvis.discovery.get", "disc-42"), batch2)
+            .unwrap();
+        assert_eq!(app.discovery_events.len(), 6);
+
+        let mut h = harness(app);
+        h.run_steps(3);
+        let _ = h.get_by_label("Live discovery progress & budget");
+        let _ = h.get_by_label("Active tool: desktop_step (press \"Search\")");
+        let _ = h.get_by_label(
+            "Campaign budget: Remaining $24.85 of $25.00 · Committed $0.15 · In-flight $0.00",
+        );
+        let _ = h.get_by_label("#4 Tool done: desktop_observe · 14 ms · ok");
+        let _ = h.get_by_label("#6 Tool start: desktop_step (press \"Search\")");
     }
 }

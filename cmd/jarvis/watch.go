@@ -14,6 +14,7 @@ import (
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
@@ -26,6 +27,10 @@ type runHost interface {
 	Takeover(ctx context.Context, id string) error
 	Handback(ctx context.Context, id string) error
 	ActHuman(ctx context.Context, id, spec string) error
+}
+
+type discoveryCursorHost interface {
+	GetSinceCursors(id string, cursorRecords, cursorDiscovery int) (app.RunView, error)
 }
 
 type watchOptions struct {
@@ -72,6 +77,134 @@ type controlEvent struct {
 	Kind   string `json:"kind"`
 	Sent   bool   `json:"sent"`
 	Reason string `json:"reason,omitempty"`
+}
+
+// discoveryRunEvent is one --events NDJSON line for discovery telemetry.
+type discoveryRunEvent struct {
+	Event      string             `json:"event"`
+	RunID      string             `json:"run_id"`
+	Sequence   uint64             `json:"sequence,omitempty"`
+	Timestamp  string             `json:"timestamp,omitempty"`
+	Kind       string             `json:"kind,omitempty"`
+	Step       int                `json:"step,omitempty"`
+	MaxSteps   int                `json:"max_steps,omitempty"`
+	Action     int                `json:"action,omitempty"`
+	MaxActions int                `json:"max_actions,omitempty"`
+	Calls      int                `json:"calls,omitempty"`
+	CallID     string             `json:"call_id,omitempty"`
+	Tool       string             `json:"tool,omitempty"`
+	Detail     string             `json:"detail,omitempty"`
+	DurationMs int64              `json:"duration_ms,omitempty"`
+	IsError    bool               `json:"is_error,omitempty"`
+	Usage      *llm.Usage         `json:"usage,omitempty"`
+	Budget     *app.BudgetSummary `json:"budget,omitempty"`
+}
+
+func pollSince(h runHost, id string, seenRecords, seenDiscovery int) (app.RunView, error) {
+	if dh, ok := h.(discoveryCursorHost); ok {
+		return dh.GetSinceCursors(id, seenRecords, seenDiscovery)
+	}
+	v, err := h.GetSince(id, seenRecords)
+	if err != nil {
+		return v, err
+	}
+	if seenDiscovery > 0 {
+		if seenDiscovery >= len(v.DiscoveryEvents) {
+			v.DiscoveryEvents = nil
+		} else {
+			v.DiscoveryEvents = v.DiscoveryEvents[seenDiscovery:]
+		}
+	}
+	return v, nil
+}
+
+func discoveryNDJSONEventName(kind string) string {
+	switch kind {
+	case "tool_started", "tool_finished":
+		return "discovery_tool"
+	case "budget", "usage":
+		return "discovery_budget"
+	default:
+		return "discovery_step"
+	}
+}
+
+func emitDiscoveryEvent(o watchOptions, runID string, ev app.DiscoveryEvent) error {
+	if o.events {
+		return writeLine(o.stdout, discoveryRunEvent{
+			Event:      discoveryNDJSONEventName(ev.Kind),
+			RunID:      runID,
+			Sequence:   ev.Sequence,
+			Timestamp:  ev.Timestamp,
+			Kind:       ev.Kind,
+			Step:       ev.Step,
+			MaxSteps:   ev.MaxSteps,
+			Action:     ev.Action,
+			MaxActions: ev.MaxActions,
+			Calls:      ev.Calls,
+			CallID:     ev.CallID,
+			Tool:       ev.Tool,
+			Detail:     ev.Detail,
+			DurationMs: ev.DurationMs,
+			IsError:    ev.IsError,
+			Usage:      ev.Usage,
+			Budget:     ev.Budget,
+		})
+	}
+	if o.stderr == nil {
+		return nil
+	}
+	maxSteps := ev.MaxSteps
+	if maxSteps == 0 {
+		maxSteps = app.DiscoveryMaxSteps
+	}
+	maxActions := ev.MaxActions
+	if maxActions == 0 {
+		maxActions = app.DiscoveryMaxActions
+	}
+	switch ev.Kind {
+	case "step_started":
+		_, err := fmt.Fprintf(o.stderr, "discovery step %d/%d (actions %d/%d)\n", ev.Step, maxSteps, ev.Action, maxActions)
+		return err
+	case "tools_dispatching":
+		if ev.Budget != nil {
+			_, err := fmt.Fprintf(o.stderr, "discovery step %d/%d: dispatching %d tool call(s) [remaining %s]\n", ev.Step, maxSteps, ev.Calls, ev.Budget.RemainingUSD)
+			return err
+		}
+		_, err := fmt.Fprintf(o.stderr, "discovery step %d/%d: dispatching %d tool call(s)\n", ev.Step, maxSteps, ev.Calls)
+		return err
+	case "tool_started":
+		if ev.Detail != "" {
+			_, err := fmt.Fprintf(o.stderr, "discovery tool start %s (%s)\n", ev.Tool, ev.Detail)
+			return err
+		}
+		_, err := fmt.Fprintf(o.stderr, "discovery tool start %s\n", ev.Tool)
+		return err
+	case "tool_finished":
+		status := "ok"
+		if ev.IsError {
+			status = "error"
+		}
+		if ev.Detail != "" {
+			_, err := fmt.Fprintf(o.stderr, "discovery tool done %s (%dms, %s: %s)\n", ev.Tool, ev.DurationMs, status, ev.Detail)
+			return err
+		}
+		_, err := fmt.Fprintf(o.stderr, "discovery tool done %s (%dms, %s)\n", ev.Tool, ev.DurationMs, status)
+		return err
+	case "budget", "usage":
+		parts := []string{}
+		if ev.Budget != nil {
+			parts = append(parts, fmt.Sprintf("committed=%s in_flight=%s remaining=%s", ev.Budget.CommittedUSD, ev.Budget.InFlightUSD, ev.Budget.RemainingUSD))
+		}
+		if ev.Usage != nil {
+			parts = append(parts, fmt.Sprintf("tokens in=%d out=%d", ev.Usage.InputTokens, ev.Usage.OutputTokens))
+		}
+		if len(parts) > 0 {
+			_, err := fmt.Fprintf(o.stderr, "discovery budget: %s\n", strings.Join(parts, " "))
+			return err
+		}
+	}
+	return nil
 }
 
 // controlLine is one yolo answer on stdin. Decoding is strict: unknown or
@@ -144,6 +277,7 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 	// mode, so no answer can come and a gate is cancelled instead of waited on.
 	linesClosed := false
 	seen := 0
+	seenDiscovery := 0
 	emit := func(v any) error {
 		if !o.events {
 			return nil
@@ -211,12 +345,22 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 			}
 		case <-ticker.C:
 			// The poll needs the state, not the history: ask only for the
-			// records that arrived since the last tick.
-			v, err := h.GetSince(id, seen)
+			// records and discovery events that arrived since the last tick.
+			v, err := pollSince(h, id, seen, seenDiscovery)
 			if err != nil {
 				return err
 			}
 			seen = v.TotalRecords
+			if v.TotalDiscoveryEvents > seenDiscovery {
+				seenDiscovery = v.TotalDiscoveryEvents
+			} else if len(v.DiscoveryEvents) > 0 {
+				seenDiscovery += len(v.DiscoveryEvents)
+			}
+			for _, ev := range v.DiscoveryEvents {
+				if err := emitDiscoveryEvent(o, id, ev); err != nil {
+					return err
+				}
+			}
 			for _, r := range v.Records {
 				if r.Kind == "control_refused" {
 					if err := emit(runEvent{Event: "control_refused", RunID: id, Epoch: r.Epoch, Reason: r.Reason}); err != nil {
@@ -227,6 +371,14 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 			if v.Finished {
 				if v, err = h.Get(id); err != nil {
 					return err
+				}
+				if len(v.DiscoveryEvents) > seenDiscovery {
+					for _, ev := range v.DiscoveryEvents[seenDiscovery:] {
+						if err := emitDiscoveryEvent(o, id, ev); err != nil {
+							return err
+						}
+					}
+					seenDiscovery = len(v.DiscoveryEvents)
 				}
 				if o.events {
 					err = writeLine(o.stdout, runEvent{Event: "finished", RunID: id, Phase: string(v.State.Phase), Run: &v})

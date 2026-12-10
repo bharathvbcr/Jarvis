@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/agent"
@@ -43,7 +44,13 @@ func (a *App) configureDiscovery(r *serve.Router) error {
 	})); err != nil {
 		return err
 	}
-	return r.Register("jarvis.discovery.get", handler(func(_ context.Context, p runID) (RunView, error) { return a.Get(p.RunID) }))
+	return r.Register("jarvis.discovery.get", handler(func(_ context.Context, p struct {
+		RunID           string `json:"run_id"`
+		CursorRecords   int    `json:"cursor_records,omitempty"`
+		CursorDiscovery int    `json:"cursor_discovery,omitempty"`
+	}) (RunView, error) {
+		return a.GetSinceCursors(p.RunID, p.CursorRecords, p.CursorDiscovery)
+	}))
 }
 func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if err := a.ctx.Err(); err != nil {
@@ -83,7 +90,7 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 		return "", err
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Minute)
-	e := &runEntry{startedAt: time.Now().UTC(), cancel: cancel, done: make(chan struct{}), view: RunView{RunID: id, State: workflow.State{Phase: "discovering"}, EvidenceDir: filepath.Join(a.cfg.Root, "evidence", "private", id), Records: []computer.Record{}, Operator: a.cfg.Operator}}
+	e := &runEntry{startedAt: time.Now().UTC(), cancel: cancel, done: make(chan struct{}), view: RunView{RunID: id, State: workflow.State{Phase: "discovering"}, EvidenceDir: filepath.Join(a.cfg.Root, "evidence", "private", id), Records: []computer.Record{}, DiscoveryEvents: []DiscoveryEvent{}, Operator: a.cfg.Operator}}
 	if admitGate != nil {
 		admitGate()
 	}
@@ -142,7 +149,13 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	writer := &discoveryWriter{journal: journal}
+	timelineFile, err := openDiscoveryTimeline(e.view.EvidenceDir)
+	if err != nil {
+		_ = journal.file.Close()
+		failure = err
+		return
+	}
+	writer := &discoveryWriter{journal: journal, timelineFile: timelineFile}
 	defer func() {
 		if err := writer.finish(e.view.RunID); err != nil {
 			failure = errors.Join(failure, err)
@@ -250,7 +263,15 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	targets := map[string]workflow.Selector{}
 	steps := []workflow.Step{}
 	published := false
+	var actionCount atomic.Int64
 	actions := 0
+	telemetry, err := attachDiscoveryTelemetry(b, writer, e, ledger, clean, func() int {
+		return int(actionCount.Load())
+	})
+	if err != nil {
+		failure = err
+		return
+	}
 	capture := func(ctx context.Context) (computer.Observation, error) {
 		var last error
 		for attempt := 0; attempt < 3; attempt++ {
@@ -312,10 +333,11 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		if published {
 			return tools.Result{Text: "capability already frozen", IsError: true}
 		}
-		if actions >= 40 {
+		if actions >= DiscoveryMaxActions {
 			return tools.Result{Text: "40 action limit reached", IsError: true}
 		}
 		actions++
+		actionCount.Store(int64(actions))
 		ladder, err := discoveryTargetSelector(args)
 		if err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
@@ -434,7 +456,17 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		return
 	}
 	system := discoverySystemPrompt(DiscoveryPromptRevision)
-	loop, err := agent.NewLoop(agent.Config{Provider: provider, Model: DiscoveryModel, SystemPrompt: system, MaxSteps: 40, MaxTokens: 8192, AssertInvariant: true}, b, log, registry)
+	loop, err := agent.NewLoop(agent.Config{
+		Provider:        provider,
+		Model:           DiscoveryModel,
+		SystemPrompt:    system,
+		MaxSteps:        DiscoveryMaxSteps,
+		MaxTokens:       8192,
+		AssertInvariant: true,
+		Price: func(u llm.Usage) (int64, error) {
+			return telemetry.priceStep(ctx, u)
+		},
+	}, b, log, registry)
 	if err != nil {
 		failure = err
 		return

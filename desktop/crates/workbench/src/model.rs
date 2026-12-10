@@ -535,3 +535,72 @@ pub fn revision_diff(before: &str, after: &str) -> Vec<String> {
     }
     out
 }
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct DiscoveryUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct BudgetSummary {
+    #[serde(default)]
+    pub limit_nano_usd: i64,
+    #[serde(default)]
+    pub committed_nano_usd: i64,
+    #[serde(default)]
+    pub in_flight_nano_usd: i64,
+    #[serde(default)]
+    pub remaining_nano_usd: i64,
+    #[serde(default)]
+    pub limit_usd: String,
+    #[serde(default)]
+    pub committed_usd: String,
+    #[serde(default)]
+    pub in_flight_usd: String,
+    #[serde(default)]
+    pub remaining_usd: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct DiscoveryEvent {
+    #[serde(default)]
+    pub sequence: u64,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub step: u32,
+    #[serde(default)]
+    pub max_steps: u32,
+    #[serde(default)]
+    pub action: u32,
+    #[serde(default)]
+    pub max_actions: u32,
+    #[serde(default)]
+    pub calls: u32,
+    #[serde(default)]
+    pub call_id: String,
+    #[serde(default)]
+    pub tool: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default)]
+    pub usage: Option<DiscoveryUsage>,
+    #[serde(default)]
+    pub budget: Option<BudgetSummary>,
+}
+

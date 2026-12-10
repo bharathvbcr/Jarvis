@@ -31,6 +31,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.trace.load` | agent | params may be inline; path params confined to the product root |
 | `jarvis.trace.replay` | agent | path params confined to the product root |
 | `jarvis.inputs.list-keys` | agent | params may be inline |
+| `jarvis.budget.get` | agent | params may be inline |
 | `jarvis.doctor` | agent | background job (`jarvis.job.get`); params may be inline |
 | `jarvis.run.start` | process-scoped | - |
 | `jarvis.run.list` | process-scoped | - |

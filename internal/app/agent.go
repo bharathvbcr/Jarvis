@@ -101,6 +101,7 @@ var agentOps = map[string]opPolicy{
 	"jarvis.trace.load":         {class: OpAgent, inline: true, paths: []string{"path"}},
 	"jarvis.trace.replay":       {class: OpAgent, paths: []string{"path", "capability_path"}},
 	"jarvis.inputs.list-keys":   {class: OpAgent, inline: true},
+	"jarvis.budget.get":         {class: OpAgent, inline: true},
 	"jarvis.doctor":             {class: OpAgent, async: true, inline: true},
 	"jarvis.catalog.promote":    {class: OpHumanOnly, yolo: true, inline: true},
 	"jarvis.inputs.put":         {class: OpHumanOnly, yolo: true},
