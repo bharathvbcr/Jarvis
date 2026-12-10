@@ -14,6 +14,7 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 const MAX_RECORDS: usize = 4096;
+const MAX_FORM_UNDO: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -23,6 +24,15 @@ enum Tab {
     Discovery,
     Diagnostics,
     Evidence,
+}
+
+#[derive(Clone)]
+enum PendingDiscard {
+    CatalogEntry(Entry),
+    Example { subaccount: bool },
+    CapabilityPath(String),
+    DiscoveryEntry(Entry),
+    CloseWindow,
 }
 
 struct Pending {
@@ -68,6 +78,10 @@ pub struct Workbench {
     editor: Option<Document>,
     editor_error: String,
     baseline: String,
+    form_undo: Vec<Document>,
+    form_redo: Vec<Document>,
+    pending_discard: Option<PendingDiscard>,
+    allow_close: bool,
     compiled_source: String,
     compiler_error: String,
     capability: Option<Capability>,
@@ -138,6 +152,10 @@ impl Workbench {
             editor: None,
             editor_error: String::new(),
             baseline: String::new(),
+            form_undo: Vec::new(),
+            form_redo: Vec::new(),
+            pending_discard: None,
+            allow_close: false,
             compiled_source: String::new(),
             compiler_error: String::new(),
             capability: None,
@@ -604,6 +622,8 @@ impl Workbench {
                     self.source = source.clone();
                     self.baseline = source;
                     self.capability_path = pending.subject.clone();
+                    self.form_undo.clear();
+                    self.form_redo.clear();
                 }
                 self.compiled_source = self.source.clone();
                 match Document::from_compiled_source(&self.source) {
@@ -681,9 +701,12 @@ impl Workbench {
                     .editor
                     .as_ref()
                     .ok_or("Compile a capability before inserting an anchor")?;
+                let previous = document.clone();
                 let mut next = document.clone();
                 next.insert_visual(&pending.subject, created.visual)?;
                 let source = next.source()?;
+                push_form_history(&mut self.form_undo, previous);
+                self.form_redo.clear();
                 self.editor = Some(next);
                 self.source = source;
                 self.compiler_error.clear();
@@ -913,6 +936,14 @@ impl Workbench {
 
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.poll(ui.ctx());
+        if ui.ctx().input(|i| i.viewport().close_requested())
+            && self.is_dirty()
+            && !self.allow_close
+        {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_discard = Some(PendingDiscard::CloseWindow);
+        }
         egui::Panel::top("heading").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Jarvis");
@@ -958,9 +989,14 @@ impl Workbench {
             .default_size(170.0)
             .show(ui, |ui| {
                 ui.add_space(16.0);
+                let editor_label = if self.is_dirty() {
+                    "Editor & invocation · Unsaved"
+                } else {
+                    "Editor & invocation"
+                };
                 for (tab, label) in [
                     (Tab::Catalog, "Catalog"),
-                    (Tab::Editor, "Editor & invocation"),
+                    (Tab::Editor, editor_label),
                     (Tab::Run, "Run & takeover"),
                     (Tab::Discovery, "Discovery"),
                     (Tab::Diagnostics, "Diagnostics"),
@@ -989,6 +1025,7 @@ impl Workbench {
                     Tab::Evidence => self.evidence_ui(ui),
                 });
         });
+        self.discard_modal_ui(ui.ctx());
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
 
@@ -1002,10 +1039,10 @@ impl Workbench {
         }
         ui.horizontal(|ui| {
             if ui.button("Load balance example").clicked() {
-                self.load_example(false);
+                self.load_example(false, ui.ctx());
             }
             if ui.button("Load subaccount example").clicked() {
-                self.load_example(true);
+                self.load_example(true, ui.ctx());
             }
         });
         let mut selected = None;
@@ -1027,15 +1064,7 @@ impl Workbench {
             });
         }
         if let Some(entry) = selected {
-            self.selected_id = entry.id.clone();
-            self.capability_path = entry.path.clone();
-            self.request(
-                "jarvis.capability.read",
-                json!({"path":entry.path}),
-                &entry.path,
-            );
-            self.request("jarvis.catalog.history", json!({"id":entry.id}), &entry.id);
-            self.tab = Tab::Editor;
+            self.request_discard_or_run(PendingDiscard::CatalogEntry(entry), ui.ctx());
         }
         ui.separator();
         ui.heading("Promotion history");
@@ -1043,7 +1072,12 @@ impl Workbench {
     }
 
     fn editor_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Capability editor");
+        ui.horizontal(|ui| {
+            ui.heading("Capability editor");
+            if self.is_dirty() {
+                ui.colored_label(egui::Color32::from_rgb(180, 95, 20), "Unsaved edits");
+            }
+        });
         editable_text(
             ui,
             "Capability path",
@@ -1054,13 +1088,38 @@ impl Workbench {
         );
         if ui.button("Load capability").clicked() {
             let path = self.capability_path.clone();
-            self.request("jarvis.capability.read", json!({"path":path}), &path);
+            self.request_discard_or_run(PendingDiscard::CapabilityPath(path), ui.ctx());
         }
-        if let Some(document) = &mut self.editor {
-            if document.ui(ui) {
+        if self.editor.is_some() {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.form_undo.is_empty(), egui::Button::new("Undo"))
+                    .clicked()
+                {
+                    self.undo_form();
+                }
+                if ui
+                    .add_enabled(!self.form_redo.is_empty(), egui::Button::new("Redo"))
+                    .clicked()
+                {
+                    self.redo_form();
+                }
+            });
+            let mut edited_before = None;
+            let mut serialized = None;
+            if let Some(document) = &mut self.editor {
+                let before = document.clone();
+                if document.ui(ui) {
+                    edited_before = Some(before);
+                    serialized = Some(document.source());
+                }
+            }
+            if let Some(before) = edited_before {
+                push_form_history(&mut self.form_undo, before);
+                self.form_redo.clear();
                 self.notice =
                     "Capability source changed. Compile before invoking or promoting.".into();
-                match document.source() {
+                match serialized.expect("serialized set when form changed") {
                     Ok(source) => {
                         self.source = source;
                         self.compiler_error.clear();
@@ -1091,6 +1150,8 @@ impl Workbench {
         if changed {
             self.compiler_error.clear();
             self.editor = None;
+            self.form_undo.clear();
+            self.form_redo.clear();
             self.notice = "Capability source changed. Compile before invoking or promoting.".into();
         }
         ui.horizontal(|ui| {
@@ -1118,6 +1179,12 @@ impl Workbench {
             {
                 let params = json!({"id":capability.id,"revision":capability.revision});
                 self.request("jarvis.catalog.promote", params, "");
+            }
+            if ui
+                .add_enabled(self.is_dirty(), egui::Button::new("Revert to baseline"))
+                .clicked()
+            {
+                self.revert_to_baseline();
             }
         });
         if !self.compiler_error.is_empty() {
@@ -1199,7 +1266,177 @@ impl Workbench {
         }
     }
 
-    fn load_example(&mut self, subaccount: bool) {
+    fn is_dirty(&self) -> bool {
+        !self.baseline.is_empty() && self.source != self.baseline
+    }
+
+    fn request_discard_or_run(&mut self, action: PendingDiscard, ctx: &egui::Context) {
+        if self.is_dirty() {
+            self.pending_discard = Some(action);
+        } else {
+            self.execute_discard_action(action, ctx);
+        }
+    }
+
+    fn execute_discard_action(&mut self, action: PendingDiscard, ctx: &egui::Context) {
+        match action {
+            PendingDiscard::CatalogEntry(entry) => {
+                self.selected_id = entry.id.clone();
+                self.capability_path = entry.path.clone();
+                self.request(
+                    "jarvis.capability.read",
+                    json!({"path":entry.path}),
+                    &entry.path,
+                );
+                self.request("jarvis.catalog.history", json!({"id":entry.id}), &entry.id);
+                self.tab = Tab::Editor;
+            }
+            PendingDiscard::Example { subaccount } => {
+                self.execute_load_example(subaccount);
+            }
+            PendingDiscard::CapabilityPath(path) => {
+                self.capability_path = path.clone();
+                self.request("jarvis.capability.read", json!({"path":path}), &path);
+            }
+            PendingDiscard::DiscoveryEntry(entry) => {
+                self.capability_path = entry.path.clone();
+                self.request(
+                    "jarvis.capability.read",
+                    json!({"path":entry.path}),
+                    &entry.path,
+                );
+                self.tab = Tab::Editor;
+            }
+            PendingDiscard::CloseWindow => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn discard_modal_ui(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending_discard.clone() else {
+            return;
+        };
+        let description = match &action {
+            PendingDiscard::CatalogEntry(entry) => format!(
+                "Opening {} / {} will discard unsaved edits.",
+                entry.id, entry.revision
+            ),
+            PendingDiscard::Example { subaccount } => {
+                let name = if *subaccount {
+                    "the subaccount example"
+                } else {
+                    "the balance example"
+                };
+                format!("Loading {name} will discard unsaved edits.")
+            }
+            PendingDiscard::CapabilityPath(path) => {
+                format!("Loading {path} will discard unsaved edits.")
+            }
+            PendingDiscard::DiscoveryEntry(entry) => format!(
+                "Reviewing discovered revision {} / {} will discard unsaved edits.",
+                entry.id, entry.revision
+            ),
+            PendingDiscard::CloseWindow => {
+                "Closing the workbench will discard unsaved edits.".into()
+            }
+        };
+        let mut cancel = false;
+        let mut discard = false;
+        egui::Window::new("Discard unsaved changes?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(description);
+                ui.label("Cancel to keep editing, or discard your unsaved draft.");
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("Discard changes").clicked() {
+                        discard = true;
+                    }
+                });
+            });
+        if cancel {
+            self.pending_discard = None;
+        } else if discard {
+            self.pending_discard = None;
+            self.execute_discard_action(action, ctx);
+        }
+    }
+
+    fn revert_to_baseline(&mut self) {
+        if !self.is_dirty() {
+            return;
+        }
+        self.source = self.baseline.clone();
+        self.compiler_error.clear();
+        self.form_undo.clear();
+        self.form_redo.clear();
+        match Document::from_compiled_source(&self.source) {
+            Ok(document) => {
+                self.editor = Some(document);
+                self.editor_error.clear();
+            }
+            Err(error) => {
+                self.editor = None;
+                self.editor_error =
+                    format!("Structured editor cannot preserve this document: {error}");
+            }
+        }
+        if !(self.baseline == self.compiled_source && self.capability_path == self.compiled_path) {
+            self.compiled_source.clear();
+            self.compiled_path.clear();
+            self.digest.clear();
+            self.capability = None;
+        }
+        self.notice = "Reverted to last loaded baseline.".into();
+    }
+
+    fn undo_form(&mut self) {
+        let Some(previous) = self.form_undo.pop() else {
+            return;
+        };
+        if let Some(current) = self.editor.replace(previous) {
+            push_form_history(&mut self.form_redo, current);
+        }
+        self.sync_source_from_editor("Undid structured form edit.");
+    }
+
+    fn redo_form(&mut self) {
+        let Some(next) = self.form_redo.pop() else {
+            return;
+        };
+        if let Some(current) = self.editor.replace(next) {
+            push_form_history(&mut self.form_undo, current);
+        }
+        self.sync_source_from_editor("Redid structured form edit.");
+    }
+
+    fn sync_source_from_editor(&mut self, notice: &str) {
+        if let Some(document) = &self.editor {
+            match document.source() {
+                Ok(source) => {
+                    self.source = source;
+                    self.compiler_error.clear();
+                    self.editor_error.clear();
+                    self.notice = notice.into();
+                }
+                Err(error) => {
+                    self.editor_error = error;
+                }
+            }
+        }
+    }
+
+    fn load_example(&mut self, subaccount: bool, ctx: &egui::Context) {
+        self.request_discard_or_run(PendingDiscard::Example { subaccount }, ctx);
+    }
+
+    fn execute_load_example(&mut self, subaccount: bool) {
         let path = if subaccount {
             "examples/create-subaccount.json"
         } else {
@@ -1964,13 +2201,7 @@ impl Workbench {
         if let Some(entry) = published
             && ui.button("Review discovered revision in editor").clicked()
         {
-            self.capability_path = entry.path.clone();
-            self.request(
-                "jarvis.capability.read",
-                json!({"path":entry.path}),
-                &entry.path,
-            );
-            self.tab = Tab::Editor;
+            self.request_discard_or_run(PendingDiscard::DiscoveryEntry(entry), ui.ctx());
         }
     }
 
@@ -2101,6 +2332,14 @@ impl Workbench {
         }
         json_view(ui, &self.trace);
     }
+}
+
+fn push_form_history(stack: &mut Vec<Document>, doc: Document) {
+    if stack.len() >= MAX_FORM_UNDO {
+        let excess = stack.len() - MAX_FORM_UNDO + 1;
+        stack.drain(..excess);
+    }
+    stack.push(doc);
 }
 
 fn run_status(run: &RunSnapshot) -> String {
@@ -2943,5 +3182,416 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    fn dirty_editor_app() -> (Workbench, Receiver<Vec<u8>>, SyncSender<Message>) {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.capability.read".into());
+        app.ops.insert("jarvis.catalog.history".into());
+        let baseline = include_str!("../../../../examples/balance.json");
+        let draft = baseline.replace("\"revision\": \"1\"", "\"revision\": \"2\"");
+        app.baseline = baseline.into();
+        app.source = draft.clone();
+        app.compiled_source = baseline.into();
+        app.capability_path = "examples/balance.json".into();
+        app.compiled_path = app.capability_path.clone();
+        app.digest = "compiled-digest".into();
+        app.capability = Some(serde_json::from_str(baseline).unwrap());
+        app.editor = Some(crate::editor::Document::from_compiled_source(&draft).unwrap());
+        (app, input, output)
+    }
+
+    #[test]
+    fn dirty_helper_and_unsaved_badges_reflect_baseline_state() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Editor;
+        app.source = "{\"draft\":true}".into();
+        assert!(
+            !app.is_dirty(),
+            "empty baseline must not report dirty state"
+        );
+        let mut clean_harness = harness(app);
+        clean_harness.run_steps(2);
+        assert!(
+            clean_harness
+                .query_by_label("Editor & invocation")
+                .is_some()
+        );
+        assert!(
+            clean_harness
+                .query_by_label("Editor & invocation · Unsaved")
+                .is_none()
+        );
+        assert!(clean_harness.query_by_label("Unsaved edits").is_none());
+
+        let (mut dirty_app, _input, _output) = dirty_editor_app();
+        dirty_app.tab = Tab::Editor;
+        assert!(dirty_app.is_dirty());
+        let mut dirty_harness = harness(dirty_app);
+        dirty_harness.run_steps(2);
+        assert!(
+            dirty_harness
+                .query_by_label("Editor & invocation · Unsaved")
+                .is_some()
+        );
+        assert!(dirty_harness.query_by_label("Unsaved edits").is_some());
+    }
+
+    #[test]
+    fn dirty_guard_blocks_all_capability_loads_until_confirmed() {
+        let entry = crate::model::Entry {
+            id: "subaccount".into(),
+            revision: "3".into(),
+            path: "examples/create-subaccount.json".into(),
+            sha256: "abc".into(),
+            description: "Create subaccount".into(),
+            promoted: false,
+        };
+
+        // 1. Catalog entry open
+        {
+            let (mut app, input, _output) = dirty_editor_app();
+            app.tab = Tab::Catalog;
+            app.entries = vec![entry.clone()];
+            let original_source = app.source.clone();
+            let mut harness = harness(app);
+            harness.run_steps(2);
+            harness
+                .get_by_role_and_label(Role::Button, "Open subaccount / 3")
+                .click();
+            harness.run_steps(2);
+            assert!(input.try_recv().is_err());
+            assert!(harness.query_by_label("Discard unsaved changes?").is_some());
+            harness
+                .get_by_role_and_label(Role::Button, "Cancel")
+                .click();
+            harness.run_steps(2);
+            assert!(input.try_recv().is_err());
+            assert_eq!(harness.state().source, original_source);
+            assert!(harness.state().tab == Tab::Catalog);
+
+            harness
+                .get_by_role_and_label(Role::Button, "Open subaccount / 3")
+                .click();
+            harness.run_steps(2);
+            harness
+                .get_by_role_and_label(Role::Button, "Discard changes")
+                .click();
+            harness.run_steps(2);
+            let req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+            assert_eq!(req["op"], "jarvis.capability.read");
+            assert_eq!(req["params"]["path"], "examples/create-subaccount.json");
+            let history: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+            assert_eq!(history["op"], "jarvis.catalog.history");
+            assert!(harness.state().tab == Tab::Editor);
+        }
+
+        // 2. Load example
+        {
+            let (mut app, input, _output) = dirty_editor_app();
+            app.tab = Tab::Catalog;
+            let mut harness = harness(app);
+            harness.run_steps(2);
+            harness
+                .get_by_role_and_label(Role::Button, "Load subaccount example")
+                .click();
+            harness.run_steps(2);
+            assert!(input.try_recv().is_err());
+            assert_eq!(harness.state().capability_path, "examples/balance.json");
+            harness
+                .get_by_role_and_label(Role::Button, "Cancel")
+                .click();
+            harness.run_steps(2);
+            assert!(input.try_recv().is_err());
+
+            harness
+                .get_by_role_and_label(Role::Button, "Load subaccount example")
+                .click();
+            harness.run_steps(2);
+            harness
+                .get_by_role_and_label(Role::Button, "Discard changes")
+                .click();
+            harness.run_steps(2);
+            let req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+            assert_eq!(req["op"], "jarvis.capability.read");
+            assert_eq!(req["params"]["path"], "examples/create-subaccount.json");
+            assert!(harness.state().tab == Tab::Editor);
+        }
+
+        // 3. Editor Load capability
+        {
+            let (mut app, input, _output) = dirty_editor_app();
+            app.tab = Tab::Editor;
+            app.capability_path = "examples/create-subaccount.json".into();
+            let mut harness = harness(app);
+            harness.run_steps(2);
+            harness
+                .get_by_role_and_label(Role::Button, "Load capability")
+                .click();
+            harness.run_steps(2);
+            assert!(input.try_recv().is_err());
+            harness
+                .get_by_role_and_label(Role::Button, "Cancel")
+                .click();
+            harness.run_steps(2);
+            assert!(input.try_recv().is_err());
+
+            harness
+                .get_by_role_and_label(Role::Button, "Load capability")
+                .click();
+            harness.run_steps(2);
+            harness
+                .get_by_role_and_label(Role::Button, "Discard changes")
+                .click();
+            harness.run_steps(2);
+            let req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+            assert_eq!(req["op"], "jarvis.capability.read");
+            assert_eq!(req["params"]["path"], "examples/create-subaccount.json");
+        }
+
+        // 4. Discovery review
+        {
+            let (mut app, input, _output) = dirty_editor_app();
+            app.tab = Tab::Discovery;
+            app.entries = vec![entry.clone()];
+            app.discovery = json!({"capability": {"id": "subaccount", "revision": "3"}});
+            let mut harness = harness(app);
+            harness.run_steps(2);
+            harness
+                .get_by_role_and_label(Role::Button, "Review discovered revision in editor")
+                .click();
+            harness.run_steps(2);
+            assert!(input.try_recv().is_err());
+            harness
+                .get_by_role_and_label(Role::Button, "Cancel")
+                .click();
+            harness.run_steps(2);
+            assert!(input.try_recv().is_err());
+            assert!(harness.state().tab == Tab::Discovery);
+
+            harness
+                .get_by_role_and_label(Role::Button, "Review discovered revision in editor")
+                .click();
+            harness.run_steps(2);
+            harness
+                .get_by_role_and_label(Role::Button, "Discard changes")
+                .click();
+            harness.run_steps(2);
+            let req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+            assert_eq!(req["op"], "jarvis.capability.read");
+            assert_eq!(req["params"]["path"], "examples/create-subaccount.json");
+            assert!(harness.state().tab == Tab::Editor);
+        }
+    }
+
+    #[test]
+    fn dirty_guard_prompts_on_window_close_and_allows_confirmed_close() {
+        let (mut app, _input, _output) = dirty_editor_app();
+        app.tab = Tab::Editor;
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        harness
+            .input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        harness.run_steps(2);
+        assert!(harness.state().pending_discard.is_some());
+        assert!(!harness.state().allow_close);
+        assert!(harness.query_by_label("Discard unsaved changes?").is_some());
+
+        harness
+            .get_by_role_and_label(Role::Button, "Cancel")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().pending_discard.is_none());
+        assert!(!harness.state().allow_close);
+
+        harness
+            .input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Discard changes")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().allow_close);
+        assert!(harness.state().pending_discard.is_none());
+    }
+
+    #[test]
+    fn revert_to_baseline_restores_editor_and_handles_compilation_state() {
+        // Case 1: baseline matches compiled_source and capability_path == compiled_path -> preserves compilation state.
+        {
+            let (mut app, _input, _output) = dirty_editor_app();
+            app.tab = Tab::Editor;
+            app.source = "{broken raw json".into();
+            app.editor = None;
+            app.compiler_error = "E_COMPILE: invalid json".into();
+            let mut harness = harness(app);
+            harness.run_steps(2);
+            assert!(
+                !harness
+                    .get_by_role_and_label(Role::Button, "Revert to baseline")
+                    .accesskit_node()
+                    .is_disabled()
+            );
+            harness
+                .get_by_role_and_label(Role::Button, "Revert to baseline")
+                .click();
+            harness.run_steps(2);
+            assert!(!harness.state().is_dirty());
+            assert_eq!(harness.state().source, harness.state().baseline);
+            assert!(harness.state().editor.is_some());
+            assert!(harness.state().compiler_error.is_empty());
+            assert!(harness.state().current_compilation());
+            assert!(harness.query_by_label("Unsaved edits").is_none());
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, "Revert to baseline")
+                    .accesskit_node()
+                    .is_disabled()
+            );
+        }
+
+        // Case 2: compiled_source differs from baseline -> clears stale compilation state.
+        {
+            let (mut app, _input, _output) = dirty_editor_app();
+            app.tab = Tab::Editor;
+            app.compiled_source = app.source.clone();
+            app.compiled_path.clear();
+            app.digest = "stale-draft-digest".into();
+            app.revert_to_baseline();
+            assert!(!app.is_dirty());
+            assert_eq!(app.source, app.baseline);
+            assert!(app.editor.is_some());
+            assert!(app.compiled_source.is_empty());
+            assert!(app.compiled_path.is_empty());
+            assert!(app.digest.is_empty());
+            assert!(app.capability.is_none());
+            assert!(!app.current_compilation());
+        }
+    }
+
+    #[test]
+    fn structured_form_undo_redo_anchor_cap_and_raw_json_reset() {
+        let (mut app, _input, _output) = app();
+        let source = include_str!("../../../../examples/balance.json");
+        app.tab = Tab::Editor;
+        app.baseline = source.into();
+        app.source = source.into();
+        app.editor = Some(crate::editor::Document::from_compiled_source(source).unwrap());
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Undo")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Redo")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        let (target_node, target_tree) = harness
+            .get_by_role_and_label(Role::TextInput, "Revision")
+            .accesskit_node()
+            .locate();
+        harness.event(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_node,
+                target_tree,
+                data: Some(egui::accesskit::ActionData::Value("2".into())),
+            },
+        ));
+        harness.run_steps(2);
+        assert_eq!(harness.state().form_undo.len(), 1);
+        assert!(harness.state().form_redo.is_empty());
+        assert!(
+            crate::model::revision_diff(&harness.state().baseline, &harness.state().source)
+                .iter()
+                .any(|line| line.contains("\"revision\": \"2\""))
+        );
+
+        // Undo restores revision "1"
+        harness.get_by_role_and_label(Role::Button, "Undo").click();
+        harness.run_steps(2);
+        let undone: Value = serde_json::from_str(&harness.state().source).unwrap();
+        assert_eq!(undone["revision"], "1");
+        assert!(harness.state().form_undo.is_empty());
+        assert_eq!(harness.state().form_redo.len(), 1);
+        assert!(
+            !crate::model::revision_diff(&harness.state().baseline, &harness.state().source)
+                .iter()
+                .any(|line| line.contains("\"revision\": \"2\""))
+        );
+
+        // Redo replays revision "2"
+        harness.get_by_role_and_label(Role::Button, "Redo").click();
+        harness.run_steps(2);
+        let redone: Value = serde_json::from_str(&harness.state().source).unwrap();
+        assert_eq!(redone["revision"], "2");
+        assert_eq!(harness.state().form_undo.len(), 1);
+        assert!(harness.state().form_redo.is_empty());
+
+        // Anchor insertion records an undo snapshot and clears redo
+        let mut anchor_req = pending("jarvis.anchor.create", "visual_btn");
+        anchor_req.run_binding = Some(harness.state().run_id.clone());
+        anchor_req.source = Some(harness.state().source.clone());
+        let visual = json!({
+            "visual": {
+                "png_base64": "AAAA",
+                "sha256": "a".repeat(64),
+                "width": 16,
+                "height": 16,
+                "frame_width": 64,
+                "frame_height": 64,
+                "window_width": 64.0,
+                "window_height": 64.0,
+                "scale": 1.0,
+                "search": {"x": 0, "y": 0, "width": 32, "height": 32},
+                "click": {"x": 8, "y": 8}
+            }
+        });
+        harness
+            .state_mut()
+            .apply_result(&anchor_req, visual)
+            .unwrap();
+        assert_eq!(harness.state().form_undo.len(), 2);
+        assert!(harness.state().source.contains("visual_btn"));
+        harness.state_mut().undo_form();
+        assert!(!harness.state().source.contains("visual_btn"));
+        harness.state_mut().redo_form();
+        assert!(harness.state().source.contains("visual_btn"));
+
+        // History stack is capped at MAX_FORM_UNDO (32)
+        let doc = harness.state().editor.clone().unwrap();
+        for _ in 0..40 {
+            super::push_form_history(&mut harness.state_mut().form_undo, doc.clone());
+        }
+        assert_eq!(harness.state().form_undo.len(), super::MAX_FORM_UNDO);
+
+        // Raw JSON edit clears editor, form_undo, and form_redo
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::MultilineTextInput, "Capability JSON")
+            .focus();
+        harness.run_steps(2);
+        harness.event(egui::Event::Text(" ".into()));
+        harness.run_steps(2);
+        assert!(harness.state().editor.is_none());
+        assert!(harness.state().form_undo.is_empty());
+        assert!(harness.state().form_redo.is_empty());
     }
 }
