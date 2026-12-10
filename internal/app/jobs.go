@@ -27,6 +27,7 @@ type JobView struct {
 type backgroundJob struct {
 	view     JobView
 	ctx      context.Context
+	cancel   context.CancelFunc
 	finished time.Time
 	running  bool
 }
@@ -87,7 +88,7 @@ func (j *jobRegistry) start(parent context.Context, operation string, limit time
 	}
 	ctx, cancel := context.WithTimeout(parent, limit)
 	initial := JobView{JobID: id, Operation: operation, Status: "pending"}
-	job := &backgroundJob{view: initial, ctx: ctx, running: true}
+	job := &backgroundJob{view: initial, ctx: ctx, cancel: cancel, running: true}
 	j.jobs[id] = job
 	go func() {
 		defer cancel()
@@ -149,6 +150,33 @@ func (j *jobRegistry) get(id string) (JobView, error) {
 	job := j.jobs[id]
 	if job == nil {
 		return JobView{}, errors.New("unknown or expired job")
+	}
+	view := job.view
+	if job.running {
+		if err := job.ctx.Err(); err != nil {
+			view.Status = "failed"
+			if errors.Is(err, context.Canceled) {
+				view.Status = "cancelled"
+			}
+			view.Error = err.Error()
+		}
+	}
+	view.Result = bytes.Clone(view.Result)
+	return view, nil
+}
+func (j *jobRegistry) cancel(id string) (JobView, error) {
+	if len(id) != 32 {
+		return JobView{}, errors.New("invalid job ID")
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.prune(time.Now())
+	job := j.jobs[id]
+	if job == nil {
+		return JobView{}, errors.New("unknown or expired job")
+	}
+	if job.running && job.cancel != nil {
+		job.cancel()
 	}
 	view := job.view
 	if job.running {

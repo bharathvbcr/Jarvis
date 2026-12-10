@@ -186,6 +186,11 @@ func (a *App) Configure(r *serve.Router) error {
 		}) (JobView, error) {
 			return a.jobs.get(p.ID)
 		}),
+		"jarvis.job.cancel": handler(func(_ context.Context, p struct {
+			ID string `json:"id"`
+		}) (JobView, error) {
+			return a.jobs.cancel(p.ID)
+		}),
 		"jarvis.key.set": handler(func(_ context.Context, p struct {
 			Key string `json:"key"`
 		}) (struct {
