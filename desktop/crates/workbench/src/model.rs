@@ -465,6 +465,44 @@ impl RunSnapshot {
             action: None,
         })
     }
+
+    pub fn assist_recovery_ready(&self) -> Result<(), String> {
+        if !self.bound() || self.state.phase != "paused" {
+            return Err("Assisted recovery requires a paused owned session.".into());
+        }
+        let Some(observation) = self.observation.as_ref() else {
+            return Err(
+                "Capture a fresh state in this epoch before requesting assisted recovery.".into(),
+            );
+        };
+        if !observation.complete || observation.epoch != self.state.epoch {
+            return Err(
+                "Capture a fresh state in this epoch before requesting assisted recovery.".into(),
+            );
+        }
+        let matches = |name: &str| {
+            observation
+                .nodes
+                .iter()
+                .filter(|n| n.role == "button" && n.name == name && n.enabled)
+                .count()
+        };
+        let back = matches("Back");
+        let dismiss = matches("Dismiss");
+        if back == 1 || dismiss == 1 {
+            return Ok(());
+        }
+        if back > 1 || dismiss > 1 {
+            return Err(
+                "Assisted recovery requires a unique enabled Back or Dismiss button; use manual human controls instead."
+                    .into(),
+            );
+        }
+        Err(
+            "Assisted recovery requires an enabled Back or Dismiss button in the fresh capture; use manual human controls instead."
+                .into(),
+        )
+    }
 }
 
 #[derive(Clone)]

@@ -91,6 +91,7 @@ pub struct Workbench {
     selected_record: Option<usize>,
     next_poll: Instant,
     control_pending: Option<(u64, u64, String)>,
+    assist_pending: bool,
     selected_node: String,
     human_kind: String,
     human_text: String,
@@ -161,6 +162,7 @@ impl Workbench {
             selected_record: None,
             next_poll: Instant::now(),
             control_pending: None,
+            assist_pending: false,
             selected_node: String::new(),
             human_kind: "press".into(),
             human_text: String::new(),
@@ -376,11 +378,11 @@ impl Workbench {
             if pending.op == "jarvis.run.get" {
                 self.snapshot_valid = false;
             }
-            if matches!(
-                pending.op.as_str(),
-                "jarvis.run.control" | "jarvis.run.assist"
-            ) {
+            if pending.op == "jarvis.run.control" {
                 self.control_pending = None;
+            }
+            if pending.op == "jarvis.run.assist" {
+                self.assist_pending = false;
             }
             let message = if pending.op == "jarvis.key.set" {
                 "Credential configuration was refused. The credential was cleared from the editor."
@@ -400,6 +402,12 @@ impl Workbench {
         let Some(value) = response.result else {
             if pending.op == "jarvis.run.get" {
                 self.snapshot_valid = false;
+            }
+            if pending.op == "jarvis.run.control" {
+                self.control_pending = None;
+            }
+            if pending.op == "jarvis.run.assist" {
+                self.assist_pending = false;
             }
             self.error = "Backend success omitted its result.".into();
             return;
@@ -746,13 +754,15 @@ impl Workbench {
                 {
                     return Err("Run snapshot regressed; stale controls remain disabled.".into());
                 }
-                if self
-                    .run
-                    .as_ref()
-                    .is_some_and(|previous| previous.assistance != snapshot.assistance)
-                    && snapshot.assistance != "running"
+                if snapshot.finished
+                    || (snapshot.assistance != "running"
+                        && (!snapshot.assistance.is_empty()
+                            || self
+                                .run
+                                .as_ref()
+                                .is_some_and(|previous| previous.assistance != snapshot.assistance)))
                 {
-                    self.control_pending = None;
+                    self.assist_pending = false;
                 }
                 if pending.cursor != self.records.len() {
                     return Err("Timeline cursor no longer matches local history.".into());
@@ -820,6 +830,7 @@ impl Workbench {
             }
             "jarvis.run.assist" => {
                 if value.get("admitted") != Some(&Value::Bool(true)) {
+                    self.assist_pending = false;
                     return Err("Assisted recovery was not admitted.".into());
                 }
                 self.notice =
@@ -1151,7 +1162,7 @@ impl Workbench {
             "Allow assisted recovery for this invocation",
         );
         ui.label(
-            "Assisted recovery is requested explicitly while paused and leaves resumption to you.",
+            "Permits one assisted recovery attempt per run while paused, limited to pressing a unique enabled Back or Dismiss button from a fresh observation in the current epoch, and leaves resumption to you.",
         );
         let can_start = self.current_compilation()
             && self.run_list.desktop_owner.is_empty()
@@ -1399,20 +1410,25 @@ impl Workbench {
                     frame_id = Some(reconciliation.observation_id.clone());
                 }
             }
-            let idle = self.ready
+            let assist_active =
+                self.assist_pending || assist_busy || run.assistance == "running";
+            let control_idle = self.ready
                 && self.snapshot_valid
                 && !self.busy("jarvis.run.control")
                 && self.control_pending.is_none();
+            let idle = control_idle && !assist_active;
             ui.horizontal(|ui| {
                 for (kind, label) in [
                     ("pause", "Pause / take over"),
                     ("resume", "Resume automation"),
                     ("cancel", "Cancel run"),
                 ] {
-                    if ui
-                        .add_enabled(idle && run.control(kind).is_ok(), egui::Button::new(label))
-                        .clicked()
-                    {
+                    let enabled = if kind == "cancel" {
+                        control_idle && run.control(kind).is_ok()
+                    } else {
+                        idle && run.control(kind).is_ok()
+                    };
+                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
                         control = Some(run.control(kind));
                     }
                 }
@@ -1488,8 +1504,35 @@ impl Workbench {
                 ui.group(|ui| {
                     ui.heading("Human control of this session");
                     ui.label("Each press sends one broker action, bound to this session and fresh observation.");
-                    if ui.add_enabled(idle && self.run_assisted && !assist_busy && run.assistance.is_empty(), egui::Button::new("Request one assisted recovery")).clicked() { assist = true; }
-                    ui.label("After assisted recovery, inspect the new capture and resume manually.");
+                    let assist_precondition = run.assist_recovery_ready();
+                    let can_assist = idle
+                        && self.run_assisted
+                        && run.assistance.is_empty()
+                        && assist_precondition.is_ok();
+                    if ui
+                        .add_enabled(
+                            can_assist,
+                            egui::Button::new("Request one assisted recovery"),
+                        )
+                        .clicked()
+                    {
+                        assist = true;
+                    }
+                    if !can_assist {
+                        let reason = if !self.run_assisted {
+                            "Assisted recovery was not enabled when this invocation started."
+                        } else if assist_active {
+                            "Assisted recovery is currently running; you can still cancel the run above."
+                        } else if !run.assistance.is_empty() {
+                            "The single assisted recovery attempt for this run has already been used."
+                        } else if let Err(reason) = &assist_precondition {
+                            reason.as_str()
+                        } else {
+                            "Wait for the current control request to finish before requesting assisted recovery."
+                        };
+                        ui.label(reason);
+                    }
+                    ui.label("One attempt per run, limited to pressing a unique enabled Back or Dismiss button from a fresh observation in the current epoch. After assisted recovery, inspect the new capture and resume manually.");
                     ui.horizontal(|ui| {
                         for (kind,label) in [("focus","Focus attached window"),("refresh","Capture current state")] {
                             if ui.add_enabled(idle, egui::Button::new(label)).clicked() { control = Some(run.control(kind)); }
@@ -1558,10 +1601,7 @@ impl Workbench {
                 &self.run_id.clone(),
             )
         {
-            self.control_pending = self
-                .run
-                .as_ref()
-                .map(|r| (r.state.epoch, r.state.sequence, r.capture_id().into()));
+            self.assist_pending = true;
         }
         ui.separator();
         ui.heading("Before · action · after timeline");
@@ -1688,6 +1728,7 @@ impl Workbench {
         self.displayed_observation = None;
         self.evidence = Value::Null;
         self.control_pending = None;
+        self.assist_pending = false;
         self.selected_node.clear();
         self.human_text.clear();
         self.run_assisted = false;
@@ -2157,7 +2198,7 @@ impl eframe::App for Workbench {
 #[cfg(test)]
 mod tests {
     use super::{Pending, Tab, Workbench};
-    use crate::model::{Capability, Input, Parameter, RunSnapshot};
+    use crate::model::{Capability, Input, Observation, Parameter, RunSnapshot};
     use crate::transport::{ApiError, Backend, Message, Response};
     use eframe::egui::{self, accesskit::Role};
     use egui_kittest::{
@@ -2863,6 +2904,18 @@ mod tests {
         assert!(input.try_recv().is_err());
     }
 
+    fn paused_observation(epoch: u64, complete: bool, nodes: Value) -> Observation {
+        serde_json::from_value(json!({
+            "observation_id": format!("obs-e{epoch}"),
+            "epoch": epoch,
+            "complete": complete,
+            "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+            "nodes": nodes,
+            "screenshot": {"mime_type": "image/png", "base64": "", "width": 1, "height": 1}
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn assisted_recovery_requires_opt_in_and_one_explicit_request() {
         let (mut app, input, _output) = app();
@@ -2870,6 +2923,11 @@ mod tests {
         app.run_id = "run-1".into();
         let mut run = snapshot();
         run.state.phase = "paused".into();
+        run.observation = Some(paused_observation(
+            3,
+            true,
+            json!([{"id": "b1", "role": "button", "name": "Back", "enabled": true, "editable": false}]),
+        ));
         app.run = Some(run);
         let mut harness = harness(app);
         assert!(
@@ -2888,10 +2946,240 @@ mod tests {
         let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
         assert_eq!(request["op"], "jarvis.run.assist");
         assert_eq!(request["params"], json!({"run_id":"run-1"}));
+        assert!(harness.state().assist_pending);
+        assert!(harness.state().control_pending.is_none());
         assert!(
             input.try_recv().is_err(),
             "assistance must not automatically resume"
         );
+    }
+
+    #[test]
+    fn cancel_stays_enabled_during_assisted_recovery_while_other_controls_lock() {
+        let (mut app, input, _output) = app();
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.run_assisted = true;
+        let mut run = snapshot();
+        run.state.phase = "paused".into();
+        run.observation = Some(paused_observation(
+            3,
+            true,
+            json!([{"id": "b1", "role": "button", "name": "Back", "enabled": true, "editable": false}]),
+        ));
+        app.run = Some(run);
+        let mut harness = harness(app);
+        harness
+            .get_by_role_and_label(Role::Button, "Request one assisted recovery")
+            .click();
+        harness.run_steps(3);
+        let assist_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(assist_req["op"], "jarvis.run.assist");
+        assert!(harness.state().assist_pending);
+        assert!(harness.state().control_pending.is_none());
+
+        // Immediately after requesting recovery, non-cancel controls lock while Cancel stays enabled.
+        for label in [
+            "Pause / take over",
+            "Resume automation",
+            "Request one assisted recovery",
+            "Focus attached window",
+            "Capture current state",
+        ] {
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, label)
+                    .accesskit_node()
+                    .is_disabled(),
+                "{label} must be disabled while assist_pending is active"
+            );
+        }
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Cancel run")
+                .accesskit_node()
+                .is_disabled(),
+            "Cancel run must stay enabled immediately after requesting assisted recovery"
+        );
+
+        // Simulate backend reporting snapshot.assistance == "running" even if assist_pending were false.
+        harness.state_mut().assist_pending = false;
+        harness.state_mut().pending.clear();
+        harness.state_mut().run.as_mut().unwrap().assistance = "running".into();
+        harness.run_steps(3);
+        for label in [
+            "Pause / take over",
+            "Resume automation",
+            "Request one assisted recovery",
+            "Focus attached window",
+            "Capture current state",
+        ] {
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, label)
+                    .accesskit_node()
+                    .is_disabled(),
+                "{label} must stay disabled while snapshot.assistance == running"
+            );
+        }
+        harness
+            .get_by_role_and_label(Role::Button, "Cancel run")
+            .click();
+        harness.run_steps(3);
+        let cancel_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(cancel_req["op"], "jarvis.run.control");
+        assert_eq!(cancel_req["params"]["run_id"], "run-1");
+        assert_eq!(cancel_req["params"]["control"]["kind"], "cancel");
+    }
+
+    #[test]
+    fn assisted_recovery_precondition_guard_blocks_missing_stale_or_non_allowlisted_observations() {
+        let cases: Vec<(Option<Observation>, &str)> = vec![
+            (None, "Capture a fresh state in this epoch"),
+            (
+                Some(paused_observation(
+                    3,
+                    false,
+                    json!([{"id": "b1", "role": "button", "name": "Back", "enabled": true, "editable": false}]),
+                )),
+                "Capture a fresh state in this epoch",
+            ),
+            (
+                Some(paused_observation(
+                    2,
+                    true,
+                    json!([{"id": "b1", "role": "button", "name": "Back", "enabled": true, "editable": false}]),
+                )),
+                "Capture a fresh state in this epoch",
+            ),
+            (
+                Some(paused_observation(
+                    3,
+                    true,
+                    json!([
+                        {"id": "b1", "role": "button", "name": "Continue", "enabled": true, "editable": false},
+                        {"id": "b2", "role": "button", "name": "Back", "enabled": false, "editable": false},
+                        {"id": "b3", "role": "link", "name": "Dismiss", "enabled": true, "editable": false}
+                    ]),
+                )),
+                "enabled Back or Dismiss button",
+            ),
+            (
+                Some(paused_observation(
+                    3,
+                    true,
+                    json!([
+                        {"id": "b1", "role": "button", "name": "Back", "enabled": true, "editable": false},
+                        {"id": "b2", "role": "button", "name": "Back", "enabled": true, "editable": false}
+                    ]),
+                )),
+                "unique enabled Back or Dismiss button",
+            ),
+        ];
+
+        for (index, (obs, expected_text)) in cases.into_iter().enumerate() {
+            let (mut app, input, _output) = app();
+            app.tab = Tab::Run;
+            app.run_id = "run-1".into();
+            app.run_assisted = true;
+            let mut run = snapshot();
+            run.state.phase = "paused".into();
+            run.observation = obs;
+            let err = run
+                .assist_recovery_ready()
+                .expect_err(&format!("case {index} must fail precondition"));
+            assert!(
+                err.contains(expected_text),
+                "case {index} error {err:?} did not contain {expected_text:?}"
+            );
+            app.run = Some(run);
+            let mut harness = harness(app);
+            harness.run_steps(2);
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, "Request one assisted recovery")
+                    .accesskit_node()
+                    .is_disabled(),
+                "case {index} must disable assisted recovery button"
+            );
+            assert!(
+                harness.query_by_label(err.as_str()).is_some(),
+                "case {index} must show explanatory label {err:?}"
+            );
+            harness
+                .get_by_role_and_label(Role::Button, "Request one assisted recovery")
+                .click();
+            harness.run_steps(2);
+            assert!(
+                input.try_recv().is_err(),
+                "case {index} must not emit jarvis.run.assist"
+            );
+        }
+
+        // Unique enabled Dismiss button (and coexisting unique Back + Dismiss) must pass.
+        for nodes in [
+            json!([{"id": "d1", "role": "button", "name": "Dismiss", "enabled": true, "editable": false}]),
+            json!([
+                {"id": "b1", "role": "button", "name": "Back", "enabled": true, "editable": false},
+                {"id": "d1", "role": "button", "name": "Dismiss", "enabled": true, "editable": false}
+            ]),
+        ] {
+            let (mut app, _input, _output) = app();
+            app.tab = Tab::Run;
+            app.run_id = "run-1".into();
+            app.run_assisted = true;
+            let mut run = snapshot();
+            run.state.phase = "paused".into();
+            run.observation = Some(paused_observation(3, true, nodes));
+            assert!(run.assist_recovery_ready().is_ok());
+            app.run = Some(run);
+            let harness = harness(app);
+            assert!(
+                !harness
+                    .get_by_role_and_label(Role::Button, "Request one assisted recovery")
+                    .accesskit_node()
+                    .is_disabled()
+            );
+        }
+    }
+
+    #[test]
+    fn assist_pending_clears_independently_of_control_pending() {
+        let (mut app, _, _) = app();
+        app.run_id = "run-1".into();
+        let mut run = snapshot();
+        run.state.phase = "paused".into();
+        run.assistance = "running".into();
+        app.run = Some(run);
+        app.assist_pending = true;
+        app.control_pending = Some((3, 14, "obs-14".into()));
+
+        // Assistance finishing clears assist_pending without prematurely clearing control_pending.
+        let value = json!({
+            "run_id": "run-1",
+            "state": {
+                "run_id": "run-1",
+                "session_id": "desktop-1",
+                "epoch": 3,
+                "sequence": 14,
+                "phase": "paused",
+                "observation": {"id": "obs-14", "target_id": "node-7", "matches": 1, "complete": true, "actionable": true}
+            },
+            "finished": false,
+            "assistance": "failed: model did not admit a safe recovery action",
+            "records": [],
+            "total_records": 0
+        });
+        app.apply_result(&pending("jarvis.run.get", "run-1"), value)
+            .unwrap();
+        assert!(!app.assist_pending);
+        assert!(app.control_pending.is_some());
+
+        // Switching sessions clears both.
+        app.assist_pending = true;
+        app.select_run("run-2".into());
+        assert!(!app.assist_pending);
+        assert!(app.control_pending.is_none());
     }
 
     #[test]
