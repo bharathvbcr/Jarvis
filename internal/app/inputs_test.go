@@ -381,3 +381,49 @@ func TestInputsAuditLineNamesTheAgent(t *testing.T) {
 		t.Fatalf("audit line %q does not name the agent", got)
 	}
 }
+
+func TestInputsMissingStoreHandling(t *testing.T) {
+	root := t.TempDir()
+	installVaniInputs(t, root)
+	bank := filepath.Join(root, "bank-placeholder")
+	if err := os.WriteFile(bank, []byte("not executed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(context.Background(), Config{Root: root, Bank: bank})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	ctx := context.Background()
+	value, err := a.inputsGet(ctx, InputsApplication, "email")
+	if err == nil || err.Error() != "inputs value is not stored" {
+		t.Fatalf("inputsGet on missing store = (%+v, %v), want error %q", value, err, "inputs value is not stored")
+	}
+	if value != (workflow.Value{}) {
+		t.Fatalf("inputsGet on missing store returned non-zero value: %+v", value)
+	}
+
+	keys, err := a.inputsList(ctx, InputsApplication)
+	if err != nil {
+		t.Fatalf("inputsList on missing store failed: %v", err)
+	}
+	if keys == nil || len(keys) != 0 {
+		t.Fatalf("inputsList on missing store = %#v, want empty non-nil slice", keys)
+	}
+
+	logPath := filepath.Join(root, ".local", "inputs", "serve.log")
+	if _, err = os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no serve.log on missing store reads, stat err = %v", err)
+	}
+
+	// Verify key membership is checked before requireBankExecutable in inputsGet.
+	noBankApp, err := New(ctx, Config{Root: root, Bank: filepath.Join(root, "missing-bank")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noBankApp.Close()
+	if _, err = noBankApp.inputsGet(ctx, InputsApplication, "not_in_catalog"); err == nil || err.Error() != "unknown inputs parameter" {
+		t.Fatalf("inputsGet with unknown key and missing bank = %v, want %q", err, "unknown inputs parameter")
+	}
+}

@@ -210,7 +210,13 @@ func sensitiveInputs(profile Profile, inputs map[string]workflow.Value) ([]workf
 	return out, nil
 }
 
-func (a *App) inputsPut(ctx context.Context, application, key string, value workflow.Value) error {
+func (a *App) withInputsStore(
+	ctx context.Context,
+	application string,
+	requireBank bool,
+	validate func(inputsBinding) error,
+	fn func(doc inputsDocument, missing bool) error,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -218,15 +224,18 @@ func (a *App) inputsPut(ctx context.Context, application, key string, value work
 	if err != nil {
 		return err
 	}
-	param, ok := parameterByName(binding.Profile.Parameters, key)
-	if !ok || value.Type != param.Type || !param.Sensitive {
-		return errors.New("unknown inputs parameter")
+	if validate != nil {
+		if err = validate(binding); err != nil {
+			return err
+		}
 	}
-	if strings.TrimSpace(value.Text) == "" {
-		return errors.New("inputs value is empty")
-	}
-	if err = value.Validate(); err != nil {
-		return err
+	if requireBank {
+		// A missing bank executable is not an empty catalog. Fail the read before
+		// looking at the store so the caller cannot mistake "the binary is absent"
+		// for "this key has no value".
+		if err = a.requireBankExecutable(); err != nil {
+			return err
+		}
 	}
 	a.inputsMu.Lock()
 	defer a.inputsMu.Unlock()
@@ -234,101 +243,91 @@ func (a *App) inputsPut(ctx context.Context, application, key string, value work
 		return err
 	}
 	doc, err := a.readInputsStore(application)
-	if errors.Is(err, os.ErrNotExist) {
-		doc = inputsDocument{SchemaVersion: 1, Application: application, Values: map[string]workflow.Value{}}
+	missing := errors.Is(err, os.ErrNotExist)
+	if missing {
 		err = nil
 	}
 	if err != nil {
 		return err
 	}
-	if err = doc.matches(application, binding.Profile.Parameters); err != nil {
-		return err
+	if !missing {
+		if err = doc.matches(application, binding.Profile.Parameters); err != nil {
+			return err
+		}
 	}
-	line := inputsLogLine("put", application, key, a.actor())
-	if doc.Values == nil {
-		doc.Values = map[string]workflow.Value{}
+	return fn(doc, missing)
+}
+
+func (a *App) inputsPut(ctx context.Context, application, key string, value workflow.Value) error {
+	validate := func(binding inputsBinding) error {
+		param, ok := parameterByName(binding.Profile.Parameters, key)
+		if !ok || value.Type != param.Type || !param.Sensitive {
+			return errors.New("unknown inputs parameter")
+		}
+		if strings.TrimSpace(value.Text) == "" {
+			return errors.New("inputs value is empty")
+		}
+		return value.Validate()
 	}
-	doc.Values[key] = value
-	if err = a.writeInputsStore(application, doc); err != nil {
-		return err
-	}
-	return a.appendInputsLog(line)
+	return a.withInputsStore(ctx, application, false, validate, func(doc inputsDocument, missing bool) error {
+		if missing {
+			doc = inputsDocument{SchemaVersion: 1, Application: application, Values: map[string]workflow.Value{}}
+		}
+		line := inputsLogLine("put", application, key, a.actor())
+		if doc.Values == nil {
+			doc.Values = map[string]workflow.Value{}
+		}
+		doc.Values[key] = value
+		if err := a.writeInputsStore(application, doc); err != nil {
+			return err
+		}
+		return a.appendInputsLog(line)
+	})
 }
 
 func (a *App) inputsGet(ctx context.Context, application, key string) (workflow.Value, error) {
-	if err := ctx.Err(); err != nil {
-		return workflow.Value{}, err
+	var out workflow.Value
+	validate := func(binding inputsBinding) error {
+		if _, ok := parameterByName(binding.Profile.Parameters, key); !ok {
+			return errors.New("unknown inputs parameter")
+		}
+		return nil
 	}
-	binding, err := a.inputsProfile(application)
+	err := a.withInputsStore(ctx, application, true, validate, func(doc inputsDocument, missing bool) error {
+		if missing {
+			return errors.New("inputs value is not stored")
+		}
+		value, ok := doc.Values[key]
+		if !ok || value.Text == "" {
+			return errors.New("inputs value is not stored")
+		}
+		if err := a.appendInputsLog(inputsLogLine("get", application, key, a.actor())); err != nil {
+			return err
+		}
+		out = value
+		return nil
+	})
 	if err != nil {
 		return workflow.Value{}, err
 	}
-	if _, ok := parameterByName(binding.Profile.Parameters, key); !ok {
-		return workflow.Value{}, errors.New("unknown inputs parameter")
-	}
-	// A missing bank executable is not an empty catalog. Fail the read before
-	// looking at the store so the caller cannot mistake "the binary is absent"
-	// for "this key has no value".
-	if err = a.requireBankExecutable(); err != nil {
-		return workflow.Value{}, err
-	}
-	a.inputsMu.Lock()
-	defer a.inputsMu.Unlock()
-	if err = ctx.Err(); err != nil {
-		return workflow.Value{}, err
-	}
-	doc, err := a.readInputsStore(application)
-	if errors.Is(err, os.ErrNotExist) {
-		return workflow.Value{}, errors.New("inputs value is not stored")
-	}
-	if err != nil {
-		return workflow.Value{}, err
-	}
-	if err = doc.matches(application, binding.Profile.Parameters); err != nil {
-		return workflow.Value{}, err
-	}
-	value, ok := doc.Values[key]
-	if !ok || value.Text == "" {
-		return workflow.Value{}, errors.New("inputs value is not stored")
-	}
-	if err = a.appendInputsLog(inputsLogLine("get", application, key, a.actor())); err != nil {
-		return workflow.Value{}, err
-	}
-	return value, nil
+	return out, nil
 }
 
 func (a *App) inputsList(ctx context.Context, application string) ([]string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	binding, err := a.inputsProfile(application)
+	var keys []string
+	err := a.withInputsStore(ctx, application, true, nil, func(doc inputsDocument, missing bool) error {
+		if missing {
+			keys = []string{}
+			return nil
+		}
+		keys = make([]string, 0, len(doc.Values))
+		for name := range doc.Values {
+			keys = append(keys, name)
+		}
+		sort.Strings(keys)
+		return a.appendInputsLog(inputsLogLine("list-keys", application, "", a.actor()))
+	})
 	if err != nil {
-		return nil, err
-	}
-	if err = a.requireBankExecutable(); err != nil {
-		return nil, err
-	}
-	a.inputsMu.Lock()
-	defer a.inputsMu.Unlock()
-	if err = ctx.Err(); err != nil {
-		return nil, err
-	}
-	doc, err := a.readInputsStore(application)
-	if errors.Is(err, os.ErrNotExist) {
-		return []string{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if err = doc.matches(application, binding.Profile.Parameters); err != nil {
-		return nil, err
-	}
-	keys := make([]string, 0, len(doc.Values))
-	for name := range doc.Values {
-		keys = append(keys, name)
-	}
-	sort.Strings(keys)
-	if err = a.appendInputsLog(inputsLogLine("list-keys", application, "", a.actor())); err != nil {
 		return nil, err
 	}
 	return keys, nil
