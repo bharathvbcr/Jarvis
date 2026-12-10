@@ -3,17 +3,47 @@ use crate::model::{
     Action, Capability, Control, Entry, Input, Observation, Record, RunList, RunSnapshot,
     revision_diff,
 };
-use crate::transport::{Backend, Frame, MAX_PENDING, Message, Request, Response};
+use crate::transport::{Backend, Frame, MAX_PENDING, Message, Request, Response, ServerEvent};
 use eframe::egui;
 use jarvis_desktop_ui::editable_text;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 const MAX_RECORDS: usize = 4096;
+const MAX_DIAGNOSTIC_LOGS: usize = 256;
+const MAX_CANCELLED_REQUESTS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiagnosticLogEntry {
+    timestamp: String,
+    level: String,
+    message: String,
+}
+
+fn is_read_only_op(op: &str) -> bool {
+    matches!(
+        op,
+        "jarvis.catalog.list"
+            | "jarvis.capability.read"
+            | "jarvis.catalog.history"
+            | "jarvis.run.list"
+            | "jarvis.run.get"
+            | "jarvis.intervention.list"
+            | "jarvis.job.get"
+            | "jarvis.codegen"
+            | "jarvis.trace.load"
+            | "jarvis.trace.replay"
+            | "jarvis.discovery.get"
+            | "jarvis.doctor"
+            | "jarvis.frame.get"
+            | "jarvis.evidence.verify"
+            | "jarvis.anchor.create"
+    )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -53,11 +83,15 @@ pub struct Workbench {
     backend: Backend,
     backend_path: PathBuf,
     root: PathBuf,
+    session_generation: u64,
+    protocol_version: u32,
     ready: bool,
     ops: BTreeSet<String>,
     next: u64,
     pending: BTreeMap<String, Pending>,
+    cancelled_requests: VecDeque<String>,
     jobs: BTreeMap<String, Job>,
+    diagnostic_logs: VecDeque<DiagnosticLogEntry>,
     tab: Tab,
     notice: String,
     error: String,
@@ -120,14 +154,18 @@ pub struct Workbench {
 impl Workbench {
     pub fn new(backend: Backend, backend_path: PathBuf, root: PathBuf) -> Self {
         let mut app = Self {
-            backend,
+            backend: backend.with_generation(1),
             backend_path,
             root,
+            session_generation: 1,
+            protocol_version: 1,
             ready: false,
             ops: BTreeSet::new(),
             next: 0,
             pending: BTreeMap::new(),
+            cancelled_requests: VecDeque::new(),
             jobs: BTreeMap::new(),
+            diagnostic_logs: VecDeque::new(),
             tab: Tab::Catalog,
             notice: "Connecting to the local backend…".into(),
             error: String::new(),
@@ -196,8 +234,91 @@ impl Workbench {
             discovery: Value::Null,
             discovery_finished: true,
         };
-        app.request("hello", json!({"protocol":1,"host":"jarvis-workbench"}), "");
+        app.request(
+            "hello",
+            json!({"protocol":1,"max_protocol":2,"host":"jarvis-workbench"}),
+            "",
+        );
         app
+    }
+
+    fn record_cancelled_request(&mut self, id: String) {
+        if self.cancelled_requests.len() >= MAX_CANCELLED_REQUESTS {
+            self.cancelled_requests.pop_front();
+        }
+        self.cancelled_requests.push_back(id);
+    }
+
+    fn push_diagnostic_log(&mut self, entry: DiagnosticLogEntry) {
+        if self.diagnostic_logs.len() >= MAX_DIAGNOSTIC_LOGS {
+            self.diagnostic_logs.pop_front();
+        }
+        self.diagnostic_logs.push_back(entry);
+    }
+
+    fn formatted_diagnostic_logs(&self) -> String {
+        self.diagnostic_logs
+            .iter()
+            .map(|entry| {
+                let ts = if entry.timestamp.is_empty() {
+                    "-"
+                } else {
+                    entry.timestamp.as_str()
+                };
+                let lvl = if entry.level.is_empty() {
+                    "INFO".to_owned()
+                } else {
+                    entry.level.to_ascii_uppercase()
+                };
+                format!("[{ts}] [{lvl}] {}", entry.message)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn cancel_job(&mut self, job_id: &str) {
+        if let Some(job) = self.jobs.get_mut(job_id) {
+            job.status = "cancelling".into();
+        }
+        if self.ready && self.ops.contains("jarvis.job.cancel") {
+            self.request("jarvis.job.cancel", json!({"id": job_id}), job_id);
+        }
+    }
+
+    fn reconnect_with(&mut self, backend: Backend) {
+        self.session_generation += 1;
+        self.backend = backend.with_generation(self.session_generation);
+        self.ready = false;
+        self.protocol_version = 1;
+        self.ops.clear();
+        self.pending.clear();
+        self.cancelled_requests.clear();
+        self.jobs.clear();
+        self.run_id.clear();
+        self.run = None;
+        self.run_list = RunList::default();
+        self.run_list_updated = None;
+        self.snapshot_valid = false;
+        self.records.clear();
+        self.total_records = 0;
+        self.selected_record = None;
+        self.control_pending = None;
+        self.run_assisted = false;
+        self.displayed_observation = None;
+        self.texture = None;
+        self.image_error.clear();
+        self.discovery_id.clear();
+        self.discovery = Value::Null;
+        self.discovery_finished = true;
+        self.doctor = Value::Null;
+        self.evidence = Value::Null;
+        self.error.clear();
+        self.notice = "Reconnecting to the local backend…".into();
+        self.request(
+            "hello",
+            json!({"protocol":1,"max_protocol":2,"host":"jarvis-workbench"}),
+            "",
+        );
     }
 
     fn busy(&self, op: &str) -> bool {
@@ -257,20 +378,113 @@ impl Workbench {
         }
     }
 
-    fn poll(&mut self, context: &egui::Context) {
-        for _ in 0..MAX_PENDING {
-            match self.backend.poll() {
-                Ok(Message::Reply {
-                    response,
-                    frame,
-                    image_error,
-                }) => self.reply(context, response, frame, image_error),
-                Ok(Message::Disconnected(error)) => {
-                    self.ready = false;
-                    self.pending.clear();
-                    self.jobs.clear();
-                    self.error = error;
+    fn deliver_message(
+        &mut self,
+        generation: u64,
+        context: &egui::Context,
+        message: Message,
+    ) {
+        if generation != self.session_generation {
+            // Discard any buffered message belonging to a prior backend generation.
+            return;
+        }
+        match message {
+            Message::Reply {
+                response,
+                frame,
+                image_error,
+            } => self.reply(context, response, frame, image_error),
+            Message::Event {
+                event,
+                frame,
+                image_error,
+            } => self.handle_event(context, event, frame, image_error),
+            Message::Disconnected(error) => {
+                self.ready = false;
+                self.pending.clear();
+                self.jobs.clear();
+                self.error = error;
+            }
+        }
+    }
+
+    fn handle_event(
+        &mut self,
+        context: &egui::Context,
+        event: ServerEvent,
+        frame: Option<Frame>,
+        image_error: Option<String>,
+    ) {
+        match event.event.as_str() {
+            "diagnostic.log" => {
+                self.push_diagnostic_log(DiagnosticLogEntry {
+                    timestamp: event.timestamp,
+                    level: event.level,
+                    message: event.message,
+                });
+            }
+            "job.status" => {
+                let Some(data) = event.data else {
+                    return;
+                };
+                let Ok(reply) = decode::<JobReply>(data) else {
+                    return;
+                };
+                let Some(job) = self.jobs.remove(&reply.job_id) else {
+                    return;
+                };
+                if reply.operation != job.original.op {
+                    self.error = "Asynchronous job identity or operation mismatch.".into();
+                    return;
                 }
+                match reply.status.as_str() {
+                    "pending" | "running" if reply.result.is_none() && reply.error.is_none() => {
+                        self.jobs.insert(
+                            reply.job_id,
+                            Job {
+                                status: reply.status,
+                                ..job
+                            },
+                        );
+                    }
+                    "succeeded" if reply.error.is_none() => {
+                        let Some(result) = reply.result else {
+                            self.error = "Completed job omitted its result.".into();
+                            return;
+                        };
+                        self.notice = format!("{} completed.", job.original.op);
+                        if let Err(error) = self.apply_result(&job.original, result) {
+                            self.error = error;
+                            return;
+                        }
+                        self.apply_frame(context, &job.original.op, frame, image_error);
+                    }
+                    "failed" if reply.result.is_none() => {
+                        self.error = format!(
+                            "{} failed: {}",
+                            job.original.op,
+                            reply
+                                .error
+                                .unwrap_or_else(|| "No successful result was produced.".into())
+                        );
+                    }
+                    "cancelled" if reply.result.is_none() => {
+                        self.notice = format!("{} cancelled.", job.original.op);
+                    }
+                    _ => {
+                        self.error = "Asynchronous job status and result are inconsistent.".into();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn poll(&mut self, context: &egui::Context) {
+        let generation = self.backend.generation();
+        for _ in 0..(MAX_PENDING * 4) {
+            match self.backend.poll() {
+                Ok(message) => self.deliver_message(generation, context, message),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if self.ready {
@@ -283,22 +497,59 @@ impl Workbench {
                 }
             }
         }
-        if self
+
+        let timed_out_pending: Vec<(String, bool)> = self
             .pending
-            .values()
-            .any(|p| p.sent.elapsed() > Duration::from_secs(30))
-            || self
-                .jobs
-                .values()
-                .any(|job| job.original.sent.elapsed() > Duration::from_secs(45))
-        {
+            .iter()
+            .filter(|(_, p)| p.sent.elapsed() > Duration::from_secs(30))
+            .map(|(id, p)| (id.clone(), self.protocol_version >= 2 && is_read_only_op(&p.op)))
+            .collect();
+        let has_uncertain_pending = timed_out_pending.iter().any(|(_, cancellable)| !cancellable);
+
+        let timed_out_jobs: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.original.sent.elapsed() > Duration::from_secs(45))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let can_cancel_jobs =
+            self.ready && (self.protocol_version >= 2 || self.ops.contains("jarvis.job.cancel"));
+        let has_uncancellable_job = !timed_out_jobs.is_empty() && !can_cancel_jobs;
+
+        if has_uncertain_pending || has_uncancellable_job {
             self.backend.stop();
             self.ready = false;
             self.pending.clear();
             self.jobs.clear();
             self.error = "Backend request or job exceeded its deadline. Connection stopped; no operation was retried. Reconcile the run before starting another.".into();
+        } else {
+            for (id, _) in timed_out_pending {
+                if let Some(pending) = self.pending.remove(&id) {
+                    if pending.op == "jarvis.run.get" {
+                        self.snapshot_valid = false;
+                    }
+                    self.record_cancelled_request(id.clone());
+                    let _ = self.backend.cancel(&id);
+                    self.error = format!(
+                        "{} exceeded its deadline and was cancelled; no operation was retried.",
+                        pending.op
+                    );
+                }
+            }
+            for job_id in timed_out_jobs {
+                if let Some(job) = self.jobs.remove(&job_id) {
+                    if self.ops.contains("jarvis.job.cancel") {
+                        self.request("jarvis.job.cancel", json!({"id": job_id}), &job_id);
+                    }
+                    self.error = format!(
+                        "{} job exceeded its deadline and was cancelled; no operation was retried.",
+                        job.original.op
+                    );
+                }
+            }
         }
-        if self.ready && !self.busy("jarvis.job.get") {
+
+        if self.ready && self.protocol_version < 2 && !self.busy("jarvis.job.get") {
             let due = self
                 .jobs
                 .iter()
@@ -354,6 +605,14 @@ impl Workbench {
         image_error: Option<String>,
     ) {
         let Some(pending) = self.pending.remove(&response.id) else {
+            if let Some(pos) = self
+                .cancelled_requests
+                .iter()
+                .position(|id| id == &response.id)
+            {
+                self.cancelled_requests.remove(pos);
+                return;
+            }
             self.error = "Received an uncorrelated backend response; connection stopped.".into();
             self.backend.stop();
             self.ready = false;
@@ -421,11 +680,21 @@ impl Workbench {
             self.error = error;
             return;
         }
+        self.apply_frame(context, &pending.op, frame, image_error);
+    }
+
+    fn apply_frame(
+        &mut self,
+        context: &egui::Context,
+        op: &str,
+        frame: Option<Frame>,
+        image_error: Option<String>,
+    ) {
         if let Some(error) = image_error {
             self.image_error = error;
         }
         if let Some(frame) = frame {
-            let accept = match pending.op.as_str() {
+            let accept = match op {
                 "jarvis.frame.get" => self
                     .displayed_observation
                     .as_ref()
@@ -551,9 +820,12 @@ impl Workbench {
                     ops: Vec<String>,
                 }
                 let hello: Hello = decode(value)?;
-                if hello.protocol != 1 {
-                    return Err("Backend protocol is incompatible; version 1 is required.".into());
+                if hello.protocol != 1 && hello.protocol != 2 {
+                    return Err(
+                        "Backend protocol is incompatible; version 1 or 2 is required.".into(),
+                    );
                 }
+                self.protocol_version = hello.protocol;
                 self.ops = hello.ops.into_iter().collect();
                 self.ready = true;
                 self.notice =
@@ -906,6 +1178,10 @@ impl Workbench {
                     self.request("jarvis.catalog.list", json!({}), "");
                 }
             }
+            "jarvis.job.cancel" => {
+                self.jobs.remove(&pending.subject);
+                self.notice = format!("Cancelled job {}.", pending.subject);
+            }
             _ => return Err("Unhandled backend operation response.".into()),
         }
         Ok(())
@@ -930,27 +1206,42 @@ impl Workbench {
                 ));
                 if !self.ready && ui.button("Reconnect backend").clicked() {
                     match Backend::spawn(&self.backend_path, &self.root) {
-                        Ok(backend) => {
-                            self.backend = backend;
-                            self.pending.clear();
-                            self.jobs.clear();
-                            self.request(
-                                "hello",
-                                json!({"protocol":1,"host":"jarvis-workbench"}),
-                                "",
-                            );
-                        }
+                        Ok(backend) => self.reconnect_with(backend),
                         Err(error) => self.error = error,
                     }
                 }
             });
             if !self.error.is_empty() {
-                ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &self.error);
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &self.error);
+                    if ui.small_button("Copy error").clicked() {
+                        ui.ctx().copy_text(self.error.clone());
+                        self.notice = "Error copied to clipboard.".into();
+                    }
+                    if ui.small_button("Dismiss").clicked() {
+                        self.error.clear();
+                    }
+                });
             } else {
                 ui.label(&self.notice);
             }
-            for job in self.jobs.values() {
-                ui.small(format!("{} · {}", job.original.op, job.status));
+            let mut cancel_job_id = None;
+            for (job_id, job) in &self.jobs {
+                ui.push_id(job_id, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.small(format!("{} · {}", job.original.op, job.status));
+                        if self.ready
+                            && self.ops.contains("jarvis.job.cancel")
+                            && job.status != "cancelling"
+                            && ui.small_button("Cancel").clicked()
+                        {
+                            cancel_job_id = Some(job_id.clone());
+                        }
+                    });
+                });
+            }
+            if let Some(job_id) = cancel_job_id {
+                self.cancel_job(&job_id);
             }
         });
         egui::Panel::left("navigation")
@@ -2022,6 +2313,56 @@ impl Workbench {
         {
             self.send_key();
         }
+        ui.separator();
+        ui.heading("Structured diagnostic logs");
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.diagnostic_logs.is_empty(),
+                    egui::Button::new("Copy diagnostic logs"),
+                )
+                .clicked()
+            {
+                ui.ctx().copy_text(self.formatted_diagnostic_logs());
+                self.notice = "Diagnostic logs copied to clipboard.".into();
+            }
+            if ui
+                .add_enabled(
+                    !self.diagnostic_logs.is_empty(),
+                    egui::Button::new("Clear logs"),
+                )
+                .clicked()
+            {
+                self.diagnostic_logs.clear();
+            }
+        });
+        if self.diagnostic_logs.is_empty() {
+            ui.small("No structured diagnostic events received yet.");
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("diagnostic-logs-scroll")
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for entry in &self.diagnostic_logs {
+                        let color = match entry.level.as_str() {
+                            "error" => egui::Color32::from_rgb(180, 40, 35),
+                            "warn" => egui::Color32::from_rgb(180, 120, 20),
+                            _ => ui.visuals().text_color(),
+                        };
+                        let ts = if entry.timestamp.is_empty() {
+                            "-"
+                        } else {
+                            entry.timestamp.as_str()
+                        };
+                        let lvl = if entry.level.is_empty() {
+                            "INFO".to_owned()
+                        } else {
+                            entry.level.to_ascii_uppercase()
+                        };
+                        ui.colored_label(color, format!("[{ts}] [{lvl}] {}", entry.message));
+                    }
+                });
+        }
     }
 
     fn send_key(&mut self) {
@@ -2943,5 +3284,237 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn read_only_timeout_in_v2_sends_cancel_frame_and_keeps_session_alive() {
+        let (mut app, input, output) = app();
+        app.protocol_version = 2;
+        let mut request = pending("jarvis.catalog.list", "");
+        request.sent = Instant::now() - Duration::from_secs(31);
+        app.pending.insert("slow-read".into(), request);
+
+        app.poll(&egui::Context::default());
+        assert!(app.ready, "read-only timeout must not tear down backend");
+        assert!(app.pending.is_empty());
+        assert!(app.error.contains("cancelled"));
+        assert!(app.error.contains("no operation was retried"));
+
+        let sent: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(sent["type"], "cancel");
+        assert_eq!(sent["id"], "slow-read");
+
+        // Late E_CANCELLED reply must be absorbed cleanly without stopping the backend.
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: "slow-read".into(),
+                    ok: false,
+                    result: None,
+                    error: Some(ApiError {
+                        code: "E_CANCELLED".into(),
+                        message: "request cancelled".into(),
+                    }),
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        app.poll(&egui::Context::default());
+        assert!(app.ready, "late E_CANCELLED reply must not stop backend");
+    }
+
+    #[test]
+    fn push_job_status_completes_job_without_polling_and_cancel_button_sends_job_cancel() {
+        let (mut app, input, output) = app();
+        app.protocol_version = 2;
+        app.ops.insert("jarvis.job.cancel".into());
+        app.resolve_job(
+            pending("jarvis.doctor", ""),
+            json!({"job_id":"job-push-1","status":"pending"}),
+        )
+        .unwrap();
+        // Even with next_poll in the past, protocol v2 does not poll jarvis.job.get.
+        app.jobs.get_mut("job-push-1").unwrap().next_poll =
+            Instant::now() - Duration::from_secs(5);
+        app.poll(&egui::Context::default());
+        assert!(
+            input.try_recv().is_err(),
+            "protocol v2 must rely on push job.status events instead of 600ms polling"
+        );
+
+        // Push a running update, then click the Cancel button in the UI.
+        output
+            .send(Message::Event {
+                event: crate::transport::ServerEvent {
+                    event: "job.status".into(),
+                    timestamp: "2026-12-09T00:00:00Z".into(),
+                    level: String::new(),
+                    message: String::new(),
+                    data: Some(json!({
+                        "job_id": "job-push-1",
+                        "operation": "jarvis.doctor",
+                        "status": "running"
+                    })),
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state().jobs.get("job-push-1").unwrap().status,
+            "running"
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Cancel")
+            .click();
+        harness.run_steps(3);
+        let cancel_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(cancel_req["op"], "jarvis.job.cancel");
+        assert_eq!(cancel_req["params"]["id"], "job-push-1");
+
+        // Push terminal cancelled status.
+        output
+            .send(Message::Event {
+                event: crate::transport::ServerEvent {
+                    event: "job.status".into(),
+                    timestamp: "2026-12-09T00:00:01Z".into(),
+                    level: String::new(),
+                    message: String::new(),
+                    data: Some(json!({
+                        "job_id": "job-push-1",
+                        "operation": "jarvis.doctor",
+                        "status": "cancelled",
+                        "error": "context canceled"
+                    })),
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        assert!(harness.state().jobs.is_empty());
+        assert!(harness.state().ready);
+    }
+
+    #[test]
+    fn timed_out_job_cancels_individually_when_job_cancel_is_supported() {
+        let (mut app, input, _output) = app();
+        app.protocol_version = 2;
+        app.ops.insert("jarvis.job.cancel".into());
+        let mut original = pending("jarvis.doctor", "");
+        original.sent = Instant::now() - Duration::from_secs(46);
+        app.resolve_job(original, json!({"job_id":"job-slow","status":"pending"}))
+            .unwrap();
+        app.poll(&egui::Context::default());
+        assert!(app.ready, "timed-out job with cancel support must keep session alive");
+        assert!(app.jobs.is_empty());
+        let sent: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(sent["op"], "jarvis.job.cancel");
+        assert_eq!(sent["params"]["id"], "job-slow");
+    }
+
+    #[test]
+    fn reconnect_increments_generation_clears_stale_state_and_ignores_old_messages() {
+        let (mut app, _input, _output) = app();
+        let old_gen = app.session_generation;
+        app.run_id = "stale-run".into();
+        app.run = Some(snapshot());
+        app.total_records = 5;
+        app.records.push(
+            serde_json::from_value(json!({
+                "kind": "step",
+                "action_id": "a1",
+                "actor": "coordinator",
+                "epoch": 1,
+                "reason": "old"
+            }))
+            .unwrap(),
+        );
+        app.doctor = json!({"qualification":"old"});
+        app.error = "stale error".into();
+        app.ready = false;
+
+        let (new_backend, new_input, _new_output) = Backend::test_pair();
+        app.reconnect_with(new_backend);
+
+        assert_eq!(app.session_generation, old_gen + 1);
+        assert_eq!(app.backend.generation(), app.session_generation);
+        assert!(app.run_id.is_empty());
+        assert!(app.run.is_none());
+        assert!(app.records.is_empty());
+        assert_eq!(app.total_records, 0);
+        assert!(app.doctor.is_null());
+        assert!(app.error.is_empty());
+
+        let hello: Value = serde_json::from_slice(&new_input.try_recv().unwrap()).unwrap();
+        assert_eq!(hello["op"], "hello");
+        assert_eq!(hello["params"]["max_protocol"], 2);
+
+        // A buffered message from the prior generation must be ignored completely.
+        app.deliver_message(
+            old_gen,
+            &egui::Context::default(),
+            Message::Disconnected("stale disconnect".into()),
+        );
+        assert!(app.error.is_empty());
+    }
+
+    #[test]
+    fn error_banner_copy_and_dismiss_and_diagnostic_log_viewer_work() {
+        let (mut app, _input, output) = app();
+        app.tab = Tab::Diagnostics;
+        app.error = "Simulated backend error".into();
+        output
+            .send(Message::Event {
+                event: crate::transport::ServerEvent {
+                    event: "diagnostic.log".into(),
+                    timestamp: "2026-12-09T12:00:00Z".into(),
+                    level: "warn".into(),
+                    message: "job cancelled with [redacted]".into(),
+                    data: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert_eq!(harness.state().diagnostic_logs.len(), 1);
+        assert!(
+            harness
+                .state()
+                .formatted_diagnostic_logs()
+                .contains("[WARN] job cancelled with [redacted]")
+        );
+
+        harness
+            .get_by_role_and_label(Role::Button, "Copy error")
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().notice, "Error copied to clipboard.");
+
+        harness
+            .get_by_role_and_label(Role::Button, "Dismiss")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().error.is_empty());
+
+        harness
+            .get_by_role_and_label(Role::Button, "Copy diagnostic logs")
+            .click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().notice,
+            "Diagnostic logs copied to clipboard."
+        );
+
+        harness
+            .get_by_role_and_label(Role::Button, "Clear logs")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().diagnostic_logs.is_empty());
     }
 }

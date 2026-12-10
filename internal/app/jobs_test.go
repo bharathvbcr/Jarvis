@@ -339,3 +339,254 @@ func TestSlowDoctorDoesNotBlockHostStatusOrCancellation(t *testing.T) {
 		}
 	}
 }
+
+func TestJobCancelStopsOnlyTargetJobAndEmitsNotifications(t *testing.T) {
+	a, _ := diagnosticApp(t, "Diagnostic bank")
+	var (
+		mu     sync.Mutex
+		events []Event
+	)
+	a.SetEventSink(func(ev Event) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	})
+	defer a.SetEventSink(nil)
+
+	startedA := make(chan struct{})
+	releaseB := make(chan struct{})
+	var closeOnce sync.Once
+	releaseJobB := func() { closeOnce.Do(func() { close(releaseB) }) }
+	defer releaseJobB()
+
+	jobA, err := a.jobs.start(a.ctx, "jarvis.slow.a", 5*time.Second, func(ctx context.Context) (json.RawMessage, error) {
+		close(startedA)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobB, err := a.jobs.start(a.ctx, "jarvis.slow.b", 5*time.Second, func(ctx context.Context) (json.RawMessage, error) {
+		<-releaseB
+		return json.RawMessage(`{"ok":true}`), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-startedA
+
+	cancelledView, err := a.jobs.cancel(jobA.JobID)
+	if err != nil {
+		t.Fatalf("cancel jobA: %v", err)
+	}
+	if cancelledView.Status != "cancelled" {
+		t.Fatalf("expected cancelled view, got %+v", cancelledView)
+	}
+	finalA := awaitJob(t, &a.jobs, jobA.JobID)
+	if finalA.Status != "cancelled" {
+		t.Fatalf("expected jobA cancelled, got %+v", finalA)
+	}
+
+	// jobB must remain unaffected and finish cleanly once released.
+	releaseJobB()
+	finalB := awaitJob(t, &a.jobs, jobB.JobID)
+	if finalB.Status != "succeeded" || string(finalB.Result) != `{"ok":true}` {
+		t.Fatalf("expected jobB succeeded, got %+v", finalB)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var sawACancelled, sawBSucceeded, sawDiag bool
+	for _, ev := range events {
+		if ev.Event == EventJobStatus {
+			var v JobView
+			if err := json.Unmarshal(ev.Data, &v); err != nil {
+				t.Fatalf("invalid job.status data: %v", err)
+			}
+			if v.JobID == jobA.JobID && v.Status == "cancelled" {
+				sawACancelled = true
+			}
+			if v.JobID == jobB.JobID && v.Status == "succeeded" {
+				sawBSucceeded = true
+			}
+		}
+		if ev.Event == EventDiagnosticLog && strings.Contains(ev.Message, jobA.JobID) {
+			sawDiag = true
+		}
+	}
+	if !sawACancelled || !sawBSucceeded || !sawDiag {
+		t.Fatalf("missing push events: aCancelled=%v bSucceeded=%v diag=%v", sawACancelled, sawBSucceeded, sawDiag)
+	}
+}
+
+func TestDiagnosticEventsRedactWatchedValues(t *testing.T) {
+	a, _ := diagnosticApp(t, "Diagnostic bank")
+	a.mu.Lock()
+	a.runs["secret-run"] = &runEntry{view: RunView{Finished: true}}
+	a.runs["secret-run"].privacy.Watched = []string{"super-secret-token-12345", "account-998877"}
+	a.mu.Unlock()
+
+	var (
+		mu       sync.Mutex
+		captured []Event
+	)
+	a.SetEventSink(func(ev Event) {
+		mu.Lock()
+		captured = append(captured, ev)
+		mu.Unlock()
+	})
+	defer a.SetEventSink(nil)
+
+	a.EmitDiagnostic("error", "failed with super-secret-token-12345 for account-998877")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 1 {
+		t.Fatalf("expected 1 diagnostic event, got %d", len(captured))
+	}
+	msg := captured[0].Message
+	if strings.Contains(msg, "super-secret-token-12345") || strings.Contains(msg, "account-998877") {
+		t.Fatalf("sensitive value leaked in diagnostic event: %q", msg)
+	}
+	if !strings.Contains(msg, "[redacted]") {
+		t.Fatalf("expected [redacted] marker in diagnostic event: %q", msg)
+	}
+	if captured[0].Event != EventDiagnosticLog || captured[0].Level != "error" || captured[0].Timestamp == "" {
+		t.Fatalf("unexpected event metadata: %+v", captured[0])
+	}
+}
+
+func TestHostServerCancelsSingleRequestWithoutClosingTransportAndStreamsV2Events(t *testing.T) {
+	a, _ := diagnosticApp(t, "Diagnostic bank")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	input, send := io.Pipe()
+	output, receive := io.Pipe()
+	defer input.Close()
+	defer send.Close()
+	defer output.Close()
+	defer receive.Close()
+
+	started := make(chan struct{})
+	handlerCancelled := make(chan struct{})
+	server := NewHostServer(receive, a, serve.Options{HardRules: true})
+	server.RegisterTestHandler("jarvis.test.slow", func(reqCtx context.Context, _ json.RawMessage) (any, *serve.Error) {
+		close(started)
+		<-reqCtx.Done()
+		close(handlerCancelled)
+		return nil, &serve.Error{Code: ErrCancelled, Message: reqCtx.Err().Error()}
+	})
+
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(ctx, input) }()
+
+	type wireLine struct {
+		ID      string          `json:"id"`
+		OK      bool            `json:"ok"`
+		Result  json.RawMessage `json:"result"`
+		Error   *serve.Error    `json:"error"`
+		Event   string          `json:"event"`
+		Level   string          `json:"level"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	lines := make(chan wireLine, 32)
+	go func() {
+		dec := json.NewDecoder(output)
+		for {
+			var wl wireLine
+			if dec.Decode(&wl) != nil {
+				return
+			}
+			lines <- wl
+		}
+	}()
+
+	enc := json.NewEncoder(send)
+	// Negotiate protocol v2 via max_protocol: 2.
+	if err := enc.Encode(map[string]any{
+		"id":     "h1",
+		"op":     "hello",
+		"params": map[string]any{"protocol": 1, "max_protocol": 2, "host": "test-v2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var helloResp wireLine
+	select {
+	case helloResp = <-lines:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hello timed out")
+	}
+	if !helloResp.OK || helloResp.ID != "h1" {
+		t.Fatalf("hello failed: %+v", helloResp)
+	}
+	var hr serve.HelloResult
+	if err := json.Unmarshal(helloResp.Result, &hr); err != nil {
+		t.Fatal(err)
+	}
+	if hr.Protocol != ProtocolVersionV2 {
+		t.Fatalf("expected protocol v2, got %d", hr.Protocol)
+	}
+	var hasJobCancel bool
+	for _, op := range hr.Ops {
+		if op == "jarvis.job.cancel" {
+			hasJobCancel = true
+		}
+	}
+	if !hasJobCancel {
+		t.Fatalf("hello ops missing jarvis.job.cancel: %v", hr.Ops)
+	}
+
+	// Start slow request, wait until it is running, then send protocol cancel frame.
+	if err := enc.Encode(map[string]any{"id": "slow-1", "op": "jarvis.test.slow", "params": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow handler did not start")
+	}
+	if err := enc.Encode(map[string]any{"type": "cancel", "id": "slow-1"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-handlerCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow handler context was not cancelled")
+	}
+
+	// Immediately follow up with a normal request on the same transport.
+	if err := enc.Encode(map[string]any{"id": "list-1", "op": "jarvis.run.list", "params": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	// Also emit a redacted diagnostic event over the v2 stream.
+	a.EmitDiagnostic("info", "transport still healthy")
+
+	var sawSlowCancelled, sawListOK, sawDiagEvent bool
+	deadline := time.After(3 * time.Second)
+	for !(sawSlowCancelled && sawListOK && sawDiagEvent) {
+		select {
+		case wl := <-lines:
+			if wl.Event == EventDiagnosticLog && wl.Message == "transport still healthy" {
+				sawDiagEvent = true
+			}
+			if wl.ID == "slow-1" {
+				if wl.OK || wl.Error == nil || wl.Error.Code != ErrCancelled {
+					t.Fatalf("expected E_CANCELLED for slow-1, got %+v", wl)
+				}
+				sawSlowCancelled = true
+			}
+			if wl.ID == "list-1" {
+				if !wl.OK {
+					t.Fatalf("expected list-1 ok, got %+v", wl)
+				}
+				sawListOK = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for responses/events: slowCancelled=%v listOK=%v diagEvent=%v", sawSlowCancelled, sawListOK, sawDiagEvent)
+		}
+	}
+}
+

@@ -27,13 +27,35 @@ type JobView struct {
 type backgroundJob struct {
 	view     JobView
 	ctx      context.Context
+	cancel   context.CancelFunc
 	finished time.Time
 	running  bool
 }
 type jobRegistry struct {
-	mu       sync.Mutex
-	jobs     map[string]*backgroundJob
-	retained int
+	mu           sync.Mutex
+	jobs         map[string]*backgroundJob
+	retained     int
+	onStatus     func(JobView)
+	onDiagnostic func(level, message string)
+}
+
+func (j *jobRegistry) emitStatus(view JobView) {
+	j.mu.Lock()
+	cb := j.onStatus
+	j.mu.Unlock()
+	if cb != nil {
+		view.Result = bytes.Clone(view.Result)
+		cb(view)
+	}
+}
+
+func (j *jobRegistry) emitDiagnostic(level, message string) {
+	j.mu.Lock()
+	cb := j.onDiagnostic
+	j.mu.Unlock()
+	if cb != nil {
+		cb(level, message)
+	}
 }
 
 func (j *jobRegistry) prune(now time.Time) {
@@ -87,13 +109,15 @@ func (j *jobRegistry) start(parent context.Context, operation string, limit time
 	}
 	ctx, cancel := context.WithTimeout(parent, limit)
 	initial := JobView{JobID: id, Operation: operation, Status: "pending"}
-	job := &backgroundJob{view: initial, ctx: ctx, running: true}
+	job := &backgroundJob{view: initial, ctx: ctx, cancel: cancel, running: true}
 	j.jobs[id] = job
 	go func() {
 		defer cancel()
 		j.mu.Lock()
 		job.view.Status = "running"
+		runningView := job.view
 		j.mu.Unlock()
+		j.emitStatus(runningView)
 		var result json.RawMessage
 		var failure error
 		func() {
@@ -108,8 +132,9 @@ func (j *jobRegistry) start(parent context.Context, operation string, limit time
 			}
 			result, failure = work(ctx)
 		}()
+		var finalView JobView
+		var diagLevel, diagMsg string
 		j.mu.Lock()
-		defer j.mu.Unlock()
 		job.running = false
 		job.finished = time.Now()
 		if err := ctx.Err(); err != nil {
@@ -120,24 +145,63 @@ func (j *jobRegistry) start(parent context.Context, operation string, limit time
 		}
 		if failure != nil {
 			job.view.Status = "failed"
+			diagLevel = "error"
 			if errors.Is(failure, context.Canceled) {
 				job.view.Status = "cancelled"
+				diagLevel = "warn"
 			}
 			job.view.Error = failure.Error()
+			finalView = job.view
+			diagMsg = fmt.Sprintf("job %s (%s) %s: %s", id, operation, job.view.Status, job.view.Error)
+			j.mu.Unlock()
+			j.emitStatus(finalView)
+			j.emitDiagnostic(diagLevel, diagMsg)
 			return
 		}
 		for j.retained+len(result) > maxRetainedJobBytes {
 			if !j.evictOldest(id) {
 				job.view.Status = "failed"
 				job.view.Error = "background result retention limit reached"
+				finalView = job.view
+				j.mu.Unlock()
+				j.emitStatus(finalView)
+				j.emitDiagnostic("error", fmt.Sprintf("job %s (%s) failed: %s", id, operation, finalView.Error))
 				return
 			}
 		}
 		job.view.Status = "succeeded"
 		job.view.Result = bytes.Clone(result)
 		j.retained += len(result)
+		finalView = job.view
+		j.mu.Unlock()
+		j.emitStatus(finalView)
 	}()
 	return initial, nil
+}
+func (j *jobRegistry) cancel(id string) (JobView, error) {
+	if len(id) != 32 {
+		return JobView{}, errors.New("invalid job ID")
+	}
+	j.mu.Lock()
+	j.prune(time.Now())
+	job := j.jobs[id]
+	if job == nil {
+		j.mu.Unlock()
+		return JobView{}, errors.New("unknown or expired job")
+	}
+	cancelFn := job.cancel
+	wasRunning := job.running
+	view := job.view
+	if wasRunning {
+		view.Status = "cancelled"
+		view.Error = context.Canceled.Error()
+	}
+	view.Result = bytes.Clone(view.Result)
+	j.mu.Unlock()
+	if wasRunning && cancelFn != nil {
+		cancelFn()
+	}
+	return view, nil
 }
 func (j *jobRegistry) get(id string) (JobView, error) {
 	if len(id) != 32 {

@@ -17,7 +17,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
-	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -36,7 +35,7 @@ type DiscoveryRequest struct {
 	Fixture       string                    `json:"fixture,omitempty"`
 }
 
-func (a *App) configureDiscovery(r *serve.Router) error {
+func (a *App) configureDiscovery(r handlerRegistrar) error {
 	if err := r.Register("jarvis.discovery.start", handler(func(_ context.Context, p DiscoveryRequest) (runID, error) {
 		id, err := a.Discover(p)
 		return runID{id}, err

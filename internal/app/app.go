@@ -35,6 +35,8 @@ type App struct {
 	cancel      context.CancelFunc
 	mu          sync.Mutex
 	inputsMu    sync.Mutex
+	eventMu     sync.Mutex
+	eventSink   func(Event)
 	active      string
 	runs        map[string]*runEntry
 	client      *computer.Client
@@ -117,7 +119,10 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}, nil
+	a := &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}
+	a.jobs.onStatus = a.emitJobStatus
+	a.jobs.onDiagnostic = a.EmitDiagnostic
+	return a, nil
 }
 func (a *App) Close() error {
 	a.cancel()

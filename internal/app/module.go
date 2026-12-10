@@ -69,7 +69,15 @@ type promotion struct {
 	PromotedBy string `json:"promoted_by,omitempty"`
 }
 
+type handlerRegistrar interface {
+	Register(string, serve.Handler) error
+}
+
 func (a *App) Configure(r *serve.Router) error {
+	return a.registerAll(r)
+}
+
+func (a *App) registerAll(r handlerRegistrar) error {
 	ops := map[string]serve.Handler{
 		"jarvis.catalog.list": handler(func(_ context.Context, _ empty) (struct {
 			Entries []catalog.Entry `json:"entries"`
@@ -185,6 +193,11 @@ func (a *App) Configure(r *serve.Router) error {
 			ID string `json:"id"`
 		}) (JobView, error) {
 			return a.jobs.get(p.ID)
+		}),
+		"jarvis.job.cancel": handler(func(_ context.Context, p struct {
+			ID string `json:"id"`
+		}) (JobView, error) {
+			return a.jobs.cancel(p.ID)
 		}),
 		"jarvis.key.set": handler(func(_ context.Context, p struct {
 			Key string `json:"key"`

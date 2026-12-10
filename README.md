@@ -41,6 +41,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.frame.get` | process-scoped | background job (`jarvis.job.get`) |
 | `jarvis.evidence.verify` | process-scoped | background job (`jarvis.job.get`) |
 | `jarvis.job.get` | process-scoped | - |
+| `jarvis.job.cancel` | process-scoped | cancels an active background job by `id` |
 | `jarvis.discovery.start` | process-scoped | - |
 | `jarvis.discovery.get` | process-scoped | - |
 | `jarvis.catalog.promote` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |

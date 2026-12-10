@@ -243,7 +243,7 @@ func run() (err error) {
 	defer a.Close()
 	switch command {
 	case "serve":
-		err := serve.New(os.Stdout, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(ctx, os.Stdin)
+		err := app.NewHostServer(os.Stdout, a, serve.Options{HardRules: true}).Serve(ctx, os.Stdin)
 		// The policy plane's engine handle, when this build links one. Bounded,
 		// so a stuck engine is reported rather than hanging exit.
 		err = errors.Join(err, gussetcheck.Shutdown(2*time.Second))
