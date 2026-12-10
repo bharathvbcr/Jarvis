@@ -6,8 +6,12 @@ Thank you for your interest in contributing to Jarvis!
 
 - Read [AGENTS.md](AGENTS.md) and [README.md](README.md) for architecture and
   qualification invariants.
-- Run the Go tests (`go test ./...`) and desktop Rust checks
-  (`cargo test --manifest-path desktop/Cargo.toml`) before opening a PR.
+- Run `go run ./cmd/dev lint` for fast Go (`gofmt`, `go vet`) and desktop Rust
+  (`cargo fmt --check`, `cargo clippy -- -D warnings`) formatting and static
+  analysis checks.
+- Run `go run ./cmd/dev test` (the same shared check plan CI runs in
+  `.github/workflows/ci.yml`, including all lint steps alongside the Go and
+  Rust test suites) before opening a PR.
 - Keep commits scoped and describe the verification you ran in your PR description.
 
 ## Licensing & Developer Certificate of Origin (DCO 1.1)

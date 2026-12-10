@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -81,5 +82,103 @@ func TestDevCouncilHostBuildsUnderAnEnclosingWorkspace(t *testing.T) {
 	}
 	if info, err := os.Stat(host); err != nil || !info.Mode().IsRegular() {
 		t.Fatalf("host not built at %s: %v", host, err)
+	}
+}
+
+func TestLintStepsIncludeAllFourChecksAndValidateWithoutCycles(t *testing.T) {
+	root := "/j"
+	steps := lintSteps(root)
+	for _, serial := range []bool{false, true} {
+		if err := validateSteps(steps, serial); err != nil {
+			t.Fatalf("lintSteps validateSteps(serial=%v): %v", serial, err)
+		}
+	}
+
+	byID := make(map[string]testStep, len(steps))
+	for _, s := range steps {
+		byID[s.id] = s
+		if s.name != "go" && s.name != "cargo" {
+			t.Fatalf("step %q uses unexpected lane %q", s.id, s.name)
+		}
+	}
+
+	desktopDir := filepath.Join(root, "desktop")
+	desktopManifest := filepath.Join(desktopDir, "Cargo.toml")
+
+	goFmt, ok := byID["go-fmt"]
+	if !ok || goFmt.name != "go" || goFmt.dir != root || goFmt.run == nil {
+		t.Fatalf("go-fmt step = %+v", goFmt)
+	}
+	goVet, ok := byID["go-vet"]
+	if !ok || goVet.name != "go" || goVet.dir != root || !slices.Equal(goVet.args, []string{"vet", "./..."}) {
+		t.Fatalf("go-vet step = %+v", goVet)
+	}
+	cargoFmt, ok := byID["cargo-desktop-fmt"]
+	if !ok || cargoFmt.name != "cargo" || cargoFmt.dir != desktopDir || !slices.Equal(cargoFmt.args, []string{"fmt", "--manifest-path", desktopManifest, "--check"}) {
+		t.Fatalf("cargo-desktop-fmt step = %+v", cargoFmt)
+	}
+	cargoClippy, ok := byID["cargo-desktop-clippy"]
+	if !ok || cargoClippy.name != "cargo" || cargoClippy.dir != desktopDir || !slices.Equal(cargoClippy.args, []string{"clippy", "--manifest-path", desktopManifest, "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"}) {
+		t.Fatalf("cargo-desktop-clippy step = %+v", cargoClippy)
+	}
+}
+
+func TestTestStepsIncludeAllLintChecksAndOrderClippyAfterGoJarvis(t *testing.T) {
+	root, manvi, dc := "/j", "/j/.local/upstream/Manvi", "/j/.local/upstream/DevCouncil"
+	steps := testSteps(root, manvi, dc, "/tmp/h/devcouncil", nil)
+	for _, serial := range []bool{false, true} {
+		if err := validateSteps(steps, serial); err != nil {
+			t.Fatalf("testSteps validateSteps(serial=%v): %v", serial, err)
+		}
+	}
+
+	byID := make(map[string]testStep, len(steps))
+	for _, s := range steps {
+		byID[s.id] = s
+		if s.name != "go" && s.name != "cargo" {
+			t.Fatalf("step %q uses unexpected lane %q", s.id, s.name)
+		}
+	}
+
+	for _, id := range []string{"go-fmt", "go-vet", "cargo-desktop-fmt", "cargo-desktop-clippy"} {
+		if _, ok := byID[id]; !ok {
+			t.Fatalf("testSteps missing lint step %q", id)
+		}
+	}
+
+	clippy := byID["cargo-desktop-clippy"]
+	if clippy.name != "cargo" || !slices.Contains(clippy.needs, "go-jarvis") {
+		t.Fatalf("cargo-desktop-clippy must run in cargo lane after go-jarvis: %+v", clippy)
+	}
+}
+
+func TestCheckGofmtFailsOnUnformattedFiles(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, "cmd/sample/main.go", []byte("package main\n\nfunc main() {}\n"))
+	writeFixture(t, dir, "internal/sample/sample.go", []byte("package sample\n\nfunc Ok() int { return 1 }\n"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var log bytes.Buffer
+	steps := lintSteps(dir)
+	i := slices.IndexFunc(steps, func(s testStep) bool { return s.id == "go-fmt" })
+	if i < 0 {
+		t.Fatal("lintSteps missing go-fmt")
+	}
+	if err := runSteps(ctx, []testStep{steps[i]}, true, &log, execTestStep); err != nil {
+		t.Fatalf("formatted files failed go-fmt: %v\n%s", err, log.String())
+	}
+
+	badRel := filepath.Join("internal", "sample", "sample.go")
+	writeFixture(t, dir, badRel, []byte("package sample\nfunc   Bad(  )int{return 1}\n"))
+
+	log.Reset()
+	err := runSteps(ctx, []testStep{steps[i]}, true, &log, execTestStep)
+	if err == nil {
+		t.Fatalf("unformatted file passed go-fmt:\n%s", log.String())
+	}
+	if !strings.Contains(err.Error(), "sample.go") || !strings.Contains(log.String(), "sample.go") {
+		t.Fatalf("go-fmt failure did not name %s: err=%v\n%s", badRel, err, log.String())
 	}
 }

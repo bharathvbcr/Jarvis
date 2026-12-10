@@ -30,6 +30,13 @@ Important surfaces:
 5. `cmd/dev/` — cmd/dev: 5 files, go (3 entry, 2 tests)
 6. `desktop/crates/bank-demo/src/` — desktop/crates/bank-demo/src: 4 files, rust (1 entry)
 
+## Local verification
+
+Run the same checks locally that CI executes in `.github/workflows/ci.yml`:
+
+- `go run ./cmd/dev lint` — runs Go formatting (`gofmt -l cmd internal`), Go static analysis (`go vet ./...`), desktop Rust formatting (`cargo fmt --manifest-path desktop/Cargo.toml --check`), and desktop Rust Clippy (`cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --all-targets -- -D warnings`).
+- `go run ./cmd/dev test` — runs the full CI gate plan, including the `dev lint` checks alongside the Go and Rust test suites.
+
 ## Repository hygiene
 
 - Keep generated output in ignored, producer-owned directories. Use per-workspace Cargo targets and the native Go build cache; reuse valid caches instead of clearing them after every build.
