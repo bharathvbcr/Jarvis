@@ -26,6 +26,12 @@ import (
 const DiscoveryModel = "gemini-3.8-flash"
 const DiscoveryPromptRevision = "jarvis-desktop-v2"
 
+const (
+	discoveryMaxModelSteps = 40
+	discoveryMaxActions    = 40
+	discoveryBudgetTimeout = 250 * time.Millisecond
+)
+
 type DiscoveryRequest struct {
 	Tenant        string                    `json:"tenant"`
 	Task          string                    `json:"task"`
@@ -83,7 +89,12 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 		return "", err
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Minute)
-	e := &runEntry{startedAt: time.Now().UTC(), cancel: cancel, done: make(chan struct{}), view: RunView{RunID: id, State: workflow.State{Phase: "discovering"}, EvidenceDir: filepath.Join(a.cfg.Root, "evidence", "private", id), Records: []computer.Record{}, Operator: a.cfg.Operator}}
+	initialProgress := &DiscoveryProgress{
+		MaxModelSteps: discoveryMaxModelSteps,
+		MaxActions:    discoveryMaxActions,
+		Budget:        discoveryBudgetSummary(budget.Snapshot{}),
+	}
+	e := &runEntry{startedAt: time.Now().UTC(), cancel: cancel, done: make(chan struct{}), view: RunView{RunID: id, State: workflow.State{Phase: "discovering"}, EvidenceDir: filepath.Join(a.cfg.Root, "evidence", "private", id), Records: []computer.Record{}, Operator: a.cfg.Operator, DiscoveryProgress: initialProgress}}
 	if admitGate != nil {
 		admitGate()
 	}
@@ -153,6 +164,14 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	if err != nil {
 		failure = err
 		return
+	}
+	if summary, ok := refreshDiscoveryBudget(ctx, ledger); ok {
+		e.mu.Lock()
+		if e.view.DiscoveryProgress != nil {
+			e.view.DiscoveryProgress.Budget = summary
+			e.view.DiscoveryProgress.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+		}
+		e.mu.Unlock()
 	}
 	client, err := a.broker()
 	if err != nil {
@@ -245,6 +264,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	}
 	log.SetSensitiveScrubber(clean)
 	b := bus.New()
+	if err = attachDiscoveryTelemetry(b, log, ledger, e); err != nil {
+		failure = err
+		return
+	}
 	registry := tools.NewRegistry(b)
 	registry.SetScrubber(clean)
 	targets := map[string]workflow.Selector{}
@@ -312,10 +335,16 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		if published {
 			return tools.Result{Text: "capability already frozen", IsError: true}
 		}
-		if actions >= 40 {
+		if actions >= discoveryMaxActions {
 			return tools.Result{Text: "40 action limit reached", IsError: true}
 		}
 		actions++
+		e.mu.Lock()
+		if e.view.DiscoveryProgress != nil {
+			e.view.DiscoveryProgress.DesktopActions = actions
+			e.view.DiscoveryProgress.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+		}
+		e.mu.Unlock()
 		ladder, err := discoveryTargetSelector(args)
 		if err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
@@ -434,7 +463,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		return
 	}
 	system := discoverySystemPrompt(DiscoveryPromptRevision)
-	loop, err := agent.NewLoop(agent.Config{Provider: provider, Model: DiscoveryModel, SystemPrompt: system, MaxSteps: 40, MaxTokens: 8192, AssertInvariant: true}, b, log, registry)
+	loop, err := agent.NewLoop(agent.Config{Provider: provider, Model: DiscoveryModel, SystemPrompt: system, MaxSteps: discoveryMaxModelSteps, MaxTokens: 8192, AssertInvariant: true}, b, log, registry)
 	if err != nil {
 		failure = err
 		return
@@ -457,6 +486,19 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	if err != nil && failure == nil {
 		failure = err
 	}
+	e.mu.Lock()
+	if p := e.view.DiscoveryProgress; p != nil {
+		if outcome.Steps > p.ModelSteps {
+			p.ModelSteps = outcome.Steps
+		}
+		p.ActiveTool = ""
+		p.Usage = discoveryUsageFromLLM(outcome.Usage)
+		p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+		if err == nil {
+			p.Budget = discoveryBudgetSummary(snapshot)
+		}
+	}
+	e.mu.Unlock()
 	metadata := struct {
 		Model          string          `json:"model"`
 		PromptRevision string          `json:"prompt_revision"`
@@ -505,6 +547,106 @@ func finishDiscoveryView(view *RunView, failure error) {
 			view.State.Phase = workflow.Completed
 		}
 	}
+}
+
+func discoveryUsageFromLLM(u llm.Usage) DiscoveryUsage {
+	return DiscoveryUsage{
+		InputTokens:      u.InputTokens,
+		OutputTokens:     u.OutputTokens,
+		CacheReadTokens:  u.CacheReadTokens,
+		CacheWriteTokens: u.CacheWriteTokens,
+		ReasoningTokens:  u.ReasoningTokens,
+	}
+}
+
+func refreshDiscoveryBudget(ctx context.Context, ledger *budget.Ledger) (DiscoveryBudgetSummary, bool) {
+	if ledger == nil {
+		return DiscoveryBudgetSummary{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bctx, cancel := context.WithTimeout(ctx, discoveryBudgetTimeout)
+	defer cancel()
+	snap, err := ledger.Snapshot(bctx)
+	if err != nil {
+		return DiscoveryBudgetSummary{}, false
+	}
+	return discoveryBudgetSummary(snap), true
+}
+
+func attachDiscoveryTelemetry(b *bus.Bus, log *session.Log, ledger *budget.Ledger, e *runEntry) error {
+	if _, err := bus.OnWaterfall(b, func(ev agent.PreStep, next bus.Next[agent.PreStep]) agent.PreStep {
+		summary, hasBudget := refreshDiscoveryBudget(ev.Ctx, ledger)
+		e.mu.Lock()
+		if p := e.view.DiscoveryProgress; p != nil {
+			p.ModelSteps = ev.Step
+			p.ActiveTool = ""
+			p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+			if hasBudget {
+				p.Budget = summary
+			}
+		}
+		e.mu.Unlock()
+		return next(ev)
+	}); err != nil {
+		return err
+	}
+	if _, err := bus.OnWaterfall(b, func(ev tools.PreExecute, next bus.Next[tools.PreExecute]) tools.PreExecute {
+		summary, hasBudget := refreshDiscoveryBudget(ev.Ctx, ledger)
+		e.mu.Lock()
+		if p := e.view.DiscoveryProgress; p != nil {
+			p.ActiveTool = ev.Call.Name
+			p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+			if hasBudget {
+				p.Budget = summary
+			}
+		}
+		e.mu.Unlock()
+		return next(ev)
+	}); err != nil {
+		return err
+	}
+	if _, err := bus.OnWaterfall(b, func(ev tools.PostExecute, next bus.Next[tools.PostExecute]) tools.PostExecute {
+		ev = next(ev)
+		status := "ok"
+		if ev.Result.IsError {
+			status = "error"
+		}
+		e.mu.Lock()
+		if p := e.view.DiscoveryProgress; p != nil {
+			p.ActiveTool = ""
+			p.LastTool = ev.Call.Name
+			p.LastToolStatus = status
+			p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+		}
+		e.mu.Unlock()
+		return ev
+	}); err != nil {
+		return err
+	}
+	if log != nil {
+		log.Observe(func(ev session.Event) {
+			if ev.Type != session.StepEnd || len(ev.Data) == 0 {
+				return
+			}
+			var data session.StepEndData
+			if err := json.Unmarshal(ev.Data, &data); err != nil {
+				return
+			}
+			e.mu.Lock()
+			if p := e.view.DiscoveryProgress; p != nil {
+				p.Usage.InputTokens += data.Usage.InputTokens
+				p.Usage.OutputTokens += data.Usage.OutputTokens
+				p.Usage.CacheReadTokens += data.Usage.CacheReadTokens
+				p.Usage.CacheWriteTokens += data.Usage.CacheWriteTokens
+				p.Usage.ReasoningTokens += data.Usage.ReasoningTokens
+				p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+			}
+			e.mu.Unlock()
+		})
+	}
+	return nil
 }
 func stopDiscoveryAfterStep(cancel context.CancelFunc, result computer.RunResult, runErr error) error {
 	if runErr == nil && result.State.Phase == workflow.Completed {

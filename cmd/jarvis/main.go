@@ -50,7 +50,7 @@ func isTerminal(f *os.File) bool {
 }
 func run() (err error) {
 	if len(os.Args) < 2 {
-		return errors.New("commands: doctor, discover, compile, replay, drift, trace replay, verify, catalog, codegen, serve, gusset-check, ops, call, logs")
+		return errors.New("commands: doctor, discover, budget, compile, replay, drift, trace replay, verify, catalog, codegen, serve, gusset-check, ops, call, logs")
 	}
 	command := os.Args[1]
 	args := os.Args[2:]
@@ -153,6 +153,14 @@ func run() (err error) {
 	// The engine check needs no product host, broker, or bank either.
 	if command == "gusset-check" {
 		return gussetCheck(ctx, os.Stdout)
+	}
+	// Budget inspection reads the campaign ledger without starting the product host, broker, or bank.
+	if command == "budget" {
+		report, err := app.InspectCampaignBudget(ctx, absRoot)
+		if err != nil {
+			return err
+		}
+		return output(report)
 	}
 	// Offline reconstruction never creates the product host, broker, or provider.
 	if command == "trace-replay" {

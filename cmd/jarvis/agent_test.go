@@ -200,6 +200,7 @@ func TestOpsClassifiesTheServedOps(t *testing.T) {
 		classes[op.Op] = op.Class
 	}
 	for op, want := range map[string]app.OpClass{
+		"jarvis.budget.get":    app.OpAgent,
 		"jarvis.catalog.list":  app.OpAgent,
 		"jarvis.doctor":        app.OpAgent,
 		"jarvis.key.set":       app.OpHumanOnly,
@@ -209,6 +210,25 @@ func TestOpsClassifiesTheServedOps(t *testing.T) {
 		if classes[op] != want {
 			t.Errorf("%s classified %q, want %q", op, classes[op], want)
 		}
+	}
+}
+
+func TestCallBudgetGetReturnsCampaignBudget(t *testing.T) {
+	root := t.TempDir()
+	got, code := call(t, "", "call", "jarvis.budget.get", "--root", root)
+	if code != 0 {
+		t.Fatalf("jarvis call jarvis.budget.get exited %d: %s", code, got)
+	}
+	r := envelopeOf(t, got)
+	if !r.OK {
+		t.Fatalf("jarvis.budget.get not ok: %s", got)
+	}
+	var report app.CampaignBudget
+	if err := json.Unmarshal(r.Result, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.SoftCapNanoUSD != 25_000_000_000 || report.RemainingNanoUSD != 25_000_000_000 || report.CommittedNanoUSD != 0 || report.InFlightNanoUSD != 0 {
+		t.Fatalf("unexpected budget report: %+v", report)
 	}
 }
 

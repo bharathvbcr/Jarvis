@@ -14,6 +14,7 @@ import (
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
@@ -59,8 +60,9 @@ type runEvent struct {
 	Controller    string       `json:"controller,omitempty"`
 	Reason        string       `json:"reason,omitempty"`
 	Answer        string       `json:"answer,omitempty"`
-	Path          string       `json:"path,omitempty"`
-	Run           *app.RunView `json:"run,omitempty"`
+	Path          string                 `json:"path,omitempty"`
+	Progress      *app.DiscoveryProgress `json:"progress,omitempty"`
+	Run           *app.RunView           `json:"run,omitempty"`
 }
 
 // controlEvent acknowledges one answer line. Sent means the control reached
@@ -137,6 +139,8 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 	ticker := time.NewTicker(o.poll)
 	defer ticker.Stop()
 	var prompted, lastPhase string
+	var haveProgress bool
+	var lastProgress discoveryProgressKey
 	var gate *runEvent
 	var gateDeadline, cancelDeadline <-chan time.Time
 	answering, stdinClosed, cancelledAtGate := o.answers != nil, false, false
@@ -149,6 +153,21 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 			return nil
 		}
 		return writeLine(o.stdout, v)
+	}
+	emitProgress := func(phase workflow.Phase, p *app.DiscoveryProgress) error {
+		if p == nil {
+			return nil
+		}
+		key := progressKey(*p)
+		if haveProgress && key == lastProgress {
+			return nil
+		}
+		haveProgress, lastProgress = true, key
+		if o.events {
+			return writeLine(o.stdout, runEvent{Event: "progress", RunID: id, Phase: string(phase), Progress: p})
+		}
+		_, err := fmt.Fprintln(o.stderr, formatDiscoveryProgress(*p))
+		return err
 	}
 	cancelAtGate := func(epoch uint64) error {
 		gateDeadline = nil
@@ -228,6 +247,9 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 				if v, err = h.Get(id); err != nil {
 					return err
 				}
+				if err := emitProgress(v.State.Phase, v.DiscoveryProgress); err != nil {
+					return err
+				}
 				if o.events {
 					err = writeLine(o.stdout, runEvent{Event: "finished", RunID: id, Phase: string(v.State.Phase), Run: &v})
 				} else {
@@ -252,6 +274,9 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 				if err := emit(runEvent{Event: "phase", RunID: id, Phase: lastPhase, Epoch: v.State.Epoch, Controller: v.Controller, Reason: v.State.Reason}); err != nil {
 					return err
 				}
+			}
+			if err := emitProgress(v.State.Phase, v.DiscoveryProgress); err != nil {
+				return err
 			}
 			if !atHumanGate(v.State.Phase) {
 				// The gate was answered; its timer no longer applies.
@@ -403,4 +428,53 @@ func operatorLine(ctx context.Context, h runHost, id, text string, o watchOption
 // would leave the second gate unprompted and without a deadline.
 func gateKey(v app.RunView) string {
 	return strings.Join([]string{string(v.State.Phase), v.PendingActionID, v.State.Observation.ID, strconv.FormatUint(v.State.Epoch, 10)}, "\x00")
+}
+
+type discoveryProgressKey struct {
+	modelSteps     int
+	desktopActions int
+	activeTool     string
+	lastTool       string
+	lastToolStatus string
+	usage          app.DiscoveryUsage
+	budget         app.DiscoveryBudgetSummary
+}
+
+func progressKey(p app.DiscoveryProgress) discoveryProgressKey {
+	return discoveryProgressKey{
+		modelSteps:     p.ModelSteps,
+		desktopActions: p.DesktopActions,
+		activeTool:     p.ActiveTool,
+		lastTool:       p.LastTool,
+		lastToolStatus: p.LastToolStatus,
+		usage:          p.Usage,
+		budget:         p.Budget,
+	}
+}
+
+func formatDiscoveryProgress(p app.DiscoveryProgress) string {
+	tool := ""
+	switch {
+	case p.ActiveTool != "":
+		tool = " tool=" + p.ActiveTool
+	case p.LastTool != "":
+		if p.LastToolStatus != "" {
+			tool = fmt.Sprintf(" last=%s(%s)", p.LastTool, p.LastToolStatus)
+		} else {
+			tool = " last=" + p.LastTool
+		}
+	}
+	return fmt.Sprintf(
+		"discovery: step %d/%d actions %d/%d%s tokens=%din/%dout budget=%s/%s (%s left)",
+		p.ModelSteps,
+		p.MaxModelSteps,
+		p.DesktopActions,
+		p.MaxActions,
+		tool,
+		p.Usage.InputTokens,
+		p.Usage.OutputTokens,
+		budget.USD(p.Budget.CommittedNanoUSD),
+		budget.USD(p.Budget.SoftCapNanoUSD),
+		budget.USD(p.Budget.RemainingNanoUSD),
+	)
 }
