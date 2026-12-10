@@ -79,6 +79,9 @@ func (a *App) Configure(r *serve.Router) error {
 				Entries []catalog.Entry `json:"entries"`
 			}{v}, err
 		}),
+		"jarvis.budget.get": handler(func(ctx context.Context, _ empty) (CampaignBudget, error) {
+			return a.BudgetSnapshot(ctx)
+		}),
 		"jarvis.capability.read": handler(func(_ context.Context, p pathRequest) (compileResponse, error) {
 			v, err := a.Compile(p.Path)
 			if err != nil {

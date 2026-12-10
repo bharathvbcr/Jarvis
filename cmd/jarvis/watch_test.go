@@ -224,3 +224,157 @@ func TestGateKeysOfDifferentGatesDiffer(t *testing.T) {
 		t.Fatalf("two gates share the key %q", gateKey(a))
 	}
 }
+
+func TestWatchRunDiscoveryHeartbeatOnPhaseGenAndInterval(t *testing.T) {
+	v0 := view(workflow.Observing, 1, "", "o-0")
+	v1 := view(workflow.Observing, 1, "", "o-0")
+	v1.ProgramGeneration = 1
+	v2 := view(workflow.Observing, 1, "", "o-0")
+	v2.ProgramGeneration = 1 // unchanged: should only emit once 10s interval passes
+	v3 := view(workflow.Observing, 1, "", "o-0")
+	v3.ProgramGeneration = 1 // unchanged after 10s: triggers periodic heartbeat
+	v4 := view(workflow.Acting, 1, "", "o-1")
+	v4.ProgramGeneration = 2
+
+	h := &fakeHost{
+		finishAfter: 5,
+		views:       []app.RunView{v0, v1, v2, v3, v4},
+	}
+
+	var mu sync.Mutex
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	// Timestamps returned by now():
+	// call 0: startedAt (0s)
+	// call 1: v0 (1s) -> first tick emits (phase=observing, actions=0/40)
+	// call 2: v1 (2s) -> ProgramGeneration 0->1 emits (actions=1/40)
+	// call 3: v2 (5s) -> unchanged & <10s since 2s -> suppressed
+	// call 4: v3 (13s) -> unchanged & >=10s since 2s -> interval heartbeat emits
+	// call 5: v4 (14s) -> phase & gen changed -> emits (phase=acting, actions=2/40)
+	// call 6: finished (15s) -> phase changed to completed -> emits final line
+	offsets := []time.Duration{
+		0,
+		1 * time.Second,
+		2 * time.Second,
+		5 * time.Second,
+		13 * time.Second,
+		14 * time.Second,
+		15 * time.Second,
+	}
+	nowIdx := 0
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		if nowIdx >= len(offsets) {
+			return base.Add(offsets[len(offsets)-1])
+		}
+		d := offsets[nowIdx]
+		nowIdx++
+		return base.Add(d)
+	}
+
+	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := watchRun(ctx, h, "run-1", watchOptions{
+		stdout:    &stdout,
+		stderr:    &stderr,
+		poll:      time.Millisecond,
+		discovery: true,
+		heartbeat: 10 * time.Second,
+		now:       clock,
+		budgetSnapshot: func(context.Context) (app.CampaignBudget, error) {
+			return app.CampaignBudget{
+				CommittedUSD: "$0.42",
+				SoftCapUSD:   "$25.00",
+				RemainingUSD: "$24.58",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("watchRun failed: %v", err)
+	}
+
+	// Stdout must remain strictly the final RunView JSON document.
+	var finalView app.RunView
+	if err := json.Unmarshal(stdout.Bytes(), &finalView); err != nil {
+		t.Fatalf("stdout is not a single valid RunView JSON: %v\n%s", err, stdout.String())
+	}
+	if !finalView.Finished {
+		t.Fatalf("expected finished RunView on stdout, got %+v", finalView)
+	}
+
+	lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("got %d stderr heartbeat lines, want 5:\n%s", len(lines), stderr.String())
+	}
+	wantSubstrings := []string{
+		"elapsed=1s phase=observing actions=0/40 spend=$0.42/$25.00 remaining=$24.58",
+		"elapsed=2s phase=observing actions=1/40 spend=$0.42/$25.00 remaining=$24.58",
+		"elapsed=13s phase=observing actions=1/40 spend=$0.42/$25.00 remaining=$24.58",
+		"elapsed=14s phase=acting actions=2/40 spend=$0.42/$25.00 remaining=$24.58",
+		"elapsed=15s phase=completed actions=0/40 spend=$0.42/$25.00 remaining=$24.58",
+	}
+	for i, want := range wantSubstrings {
+		if !strings.Contains(lines[i], want) {
+			t.Errorf("line %d = %q, want substring %q", i, lines[i], want)
+		}
+	}
+}
+
+func TestWatchRunDiscoveryHeartbeatEmitsOnFastFinish(t *testing.T) {
+	done := view(workflow.Completed, 1, "", "o-1")
+	done.Finished = true
+	done.ProgramGeneration = 3
+	h := &fakeHost{views: []app.RunView{done}}
+
+	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := watchRun(ctx, h, "run-1", watchOptions{
+		stdout:    &stdout,
+		stderr:    &stderr,
+		poll:      time.Millisecond,
+		discovery: true,
+		budgetSnapshot: func(context.Context) (app.CampaignBudget, error) {
+			return app.CampaignBudget{
+				CommittedUSD: "$0.00",
+				SoftCapUSD:   "$25.00",
+				RemainingUSD: "$25.00",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("watchRun failed: %v", err)
+	}
+	out := stderr.String()
+	if !strings.Contains(out, "discover:") || !strings.Contains(out, "actions=3/40") || !strings.Contains(out, "spend=$0.00/$25.00") {
+		t.Fatalf("expected stderr heartbeat on fast finish, got %q", out)
+	}
+	var finalView app.RunView
+	if err := json.Unmarshal(stdout.Bytes(), &finalView); err != nil || !finalView.Finished {
+		t.Fatalf("stdout is not valid finished RunView JSON: err=%v out=%s", err, stdout.String())
+	}
+}
+
+func TestWatchRunDiscoveryHeartbeatSurvivesBudgetError(t *testing.T) {
+	done := view(workflow.Completed, 1, "", "o-1")
+	done.Finished = true
+	h := &fakeHost{views: []app.RunView{done}}
+
+	var stdout, stderr bytes.Buffer
+	err := watchRun(context.Background(), h, "run-1", watchOptions{
+		stdout:    &stdout,
+		stderr:    &stderr,
+		poll:      time.Millisecond,
+		discovery: true,
+		budgetSnapshot: func(context.Context) (app.CampaignBudget, error) {
+			return app.CampaignBudget{}, errors.New("lock busy")
+		},
+	})
+	if err != nil {
+		t.Fatalf("watchRun should not fail when budget read errors: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "spend=unavailable") {
+		t.Fatalf("expected fallback spend=unavailable on stderr, got %q", stderr.String())
+	}
+}

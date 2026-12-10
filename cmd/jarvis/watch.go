@@ -46,6 +46,16 @@ type watchOptions struct {
 	gateTimeout time.Duration
 	// cancelGrace bounds the wait for a run cancelled at a human gate.
 	cancelGrace time.Duration
+	// discovery enables stderr progress heartbeats (elapsed time, action count,
+	// and campaign spend) during `jarvis discover`.
+	discovery bool
+	// heartbeat is the interval between periodic stderr heartbeats during
+	// discovery; defaults to 10s when discovery is true.
+	heartbeat time.Duration
+	// budgetSnapshot reads the current campaign spend for discovery heartbeats.
+	budgetSnapshot func(context.Context) (app.CampaignBudget, error)
+	// now supplies the current time; defaults to time.Now when nil.
+	now func() time.Time
 }
 
 // runEvent is one --events line.
@@ -144,6 +154,50 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 	// mode, so no answer can come and a gate is cancelled instead of waited on.
 	linesClosed := false
 	seen := 0
+	now := o.now
+	if now == nil {
+		now = time.Now
+	}
+	heartbeatInterval := o.heartbeat
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = 10 * time.Second
+	}
+	startedAt := now()
+	var lastHeartbeat time.Time
+	var heartbeatEmitted bool
+	var lastHeartbeatPhase string
+	var lastProgramGen uint64
+	emitHeartbeat := func(v app.RunView, force bool) {
+		if !o.discovery || o.stderr == nil {
+			return
+		}
+		phase := string(v.State.Phase)
+		ts := now()
+		changed := !heartbeatEmitted || phase != lastHeartbeatPhase || v.ProgramGeneration != lastProgramGen
+		due := heartbeatEmitted && ts.Sub(lastHeartbeat) >= heartbeatInterval
+		if !force && !changed && !due {
+			return
+		}
+		heartbeatEmitted = true
+		lastHeartbeat = ts
+		lastHeartbeatPhase = phase
+		lastProgramGen = v.ProgramGeneration
+		displayPhase := phase
+		if displayPhase == "" {
+			displayPhase = "starting"
+		}
+		elapsed := ts.Sub(startedAt).Truncate(time.Second)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		spend := "spend=unavailable"
+		if o.budgetSnapshot != nil {
+			if b, err := o.budgetSnapshot(ctx); err == nil {
+				spend = fmt.Sprintf("spend=%s/%s remaining=%s", b.CommittedUSD, b.SoftCapUSD, b.RemainingUSD)
+			}
+		}
+		fmt.Fprintf(o.stderr, "discover: elapsed=%s phase=%s actions=%d/40 %s\n", elapsed, displayPhase, v.ProgramGeneration, spend)
+	}
 	emit := func(v any) error {
 		if !o.events {
 			return nil
@@ -228,6 +282,7 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 				if v, err = h.Get(id); err != nil {
 					return err
 				}
+				emitHeartbeat(v, !heartbeatEmitted)
 				if o.events {
 					err = writeLine(o.stdout, runEvent{Event: "finished", RunID: id, Phase: string(v.State.Phase), Run: &v})
 				} else {
@@ -247,6 +302,7 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 				}
 				return nil
 			}
+			emitHeartbeat(v, false)
 			if string(v.State.Phase) != lastPhase {
 				lastPhase = string(v.State.Phase)
 				if err := emit(runEvent{Event: "phase", RunID: id, Phase: lastPhase, Epoch: v.State.Epoch, Controller: v.Controller, Reason: v.State.Reason}); err != nil {

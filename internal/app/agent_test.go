@@ -184,6 +184,7 @@ func TestAdmitAgentRefusesProcessScopedAndUnknownOps(t *testing.T) {
 		"policy.check.command":   ErrAgentRefused,
 		"chat.prepare":           ErrAgentRefused,
 		serve.OpHello:            "",
+		"jarvis.budget.get":      "",
 		"jarvis.catalog.list":    "",
 		"jarvis.doctor":          "",
 	} {

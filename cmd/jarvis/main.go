@@ -50,7 +50,7 @@ func isTerminal(f *os.File) bool {
 }
 func run() (err error) {
 	if len(os.Args) < 2 {
-		return errors.New("commands: doctor, discover, compile, replay, drift, trace replay, verify, catalog, codegen, serve, gusset-check, ops, call, logs")
+		return errors.New("commands: doctor, discover, compile, replay, drift, trace replay, verify, catalog, codegen, serve, gusset-check, ops, call, logs, budget")
 	}
 	command := os.Args[1]
 	args := os.Args[2:]
@@ -153,6 +153,14 @@ func run() (err error) {
 	// The engine check needs no product host, broker, or bank either.
 	if command == "gusset-check" {
 		return gussetCheck(ctx, os.Stdout)
+	}
+	// Campaign budget inspection reads the ledger directly without starting the broker or bank.
+	if command == "budget" {
+		snap, err := app.BudgetSnapshot(ctx, absRoot)
+		if err != nil {
+			return err
+		}
+		return output(snap)
 	}
 	// Offline reconstruction never creates the product host, broker, or provider.
 	if command == "trace-replay" {
@@ -316,6 +324,13 @@ func run() (err error) {
 		}
 		fmt.Fprintln(os.Stderr, "run", id)
 		o := watchOptions{events: *events, stdout: os.Stdout, stderr: os.Stderr, poll: 150 * time.Millisecond, gateTimeout: *gateTimeout, cancelGrace: 30 * time.Second}
+		if command == "discover" {
+			o.discovery = true
+			o.heartbeat = 10 * time.Second
+			o.budgetSnapshot = func(ctx context.Context) (app.CampaignBudget, error) {
+				return app.BudgetSnapshot(ctx, absRoot)
+			}
+		}
 		switch {
 		case *events:
 			if err := writeLine(os.Stdout, runEvent{Event: "started", RunID: id}); err != nil {

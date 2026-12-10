@@ -23,6 +23,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 
 | Op | Class | Notes |
 | --- | --- | --- |
+| `jarvis.budget.get` | agent | params may be inline |
 | `jarvis.catalog.list` | agent | params may be inline |
 | `jarvis.catalog.history` | agent | params may be inline |
 | `jarvis.capability.read` | agent | params may be inline; path params confined to the product root |

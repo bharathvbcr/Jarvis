@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -258,5 +259,27 @@ func TestRunVerifyEnforcesHeldOutLockComparatorFromCLI(t *testing.T) {
 	}
 	if _, err := captureStdout(t, run); err == nil || !strings.Contains(err.Error(), "verifier binary sha256") {
 		t.Fatalf("expected tampered verifier binary to be rejected by held-out lock CLI, got %v", err)
+	}
+}
+
+func TestRunBudgetPrintsJSONWithoutLedger(t *testing.T) {
+	root := t.TempDir()
+	original := os.Args
+	os.Args = []string{"jarvis", "budget", "--root", root}
+	t.Cleanup(func() { os.Args = original })
+
+	raw, err := captureStdout(t, run)
+	if err != nil {
+		t.Fatalf("jarvis budget failed: %v", err)
+	}
+	var got app.CampaignBudget
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("jarvis budget did not print valid JSON: %v\n%s", err, raw)
+	}
+	if got.CommittedNanoUSD != 0 || got.InFlightNanoUSD != 0 || got.SoftCapNanoUSD != 25_000_000_000 || got.RemainingNanoUSD != 25_000_000_000 {
+		t.Fatalf("unexpected budget values: %+v", got)
+	}
+	if got.CommittedUSD != "$0.00" || got.InFlightUSD != "$0.00" || got.SoftCapUSD != "$25.00" || got.RemainingUSD != "$25.00" {
+		t.Fatalf("unexpected budget USD strings: %+v", got)
 	}
 }
