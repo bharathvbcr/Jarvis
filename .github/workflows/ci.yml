@@ -62,12 +62,11 @@ jobs:
           # The platform the project's native qualification was recorded on.
           - os: macos-latest
             advisory: false
-          # Advisory until it has been green. Nothing here has been run on
-          # Linux: the desktop crates' system libraries and the Linux behaviour
-          # of the upstream suites are untested, so the first run is expected
-          # to say what is missing. Make it blocking by setting this to false.
+          # Blocking gate alongside macOS: Linux desktop development libraries
+          # are installed before `dev test` so Go, cgo, and desktop Rust builds
+          # fail pull requests before merge.
           - os: ubuntu-latest
-            advisory: true
+            advisory: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -128,6 +127,27 @@ jobs:
             .local/upstream/DevCouncil/rust/gusset-engine/target
           key: cargo-${{ runner.os }}-${{ hashFiles('upstream.lock.json', 'desktop/Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
+
+      # Install native X11, OpenGL, XKB, and TLS development libraries required
+      # by the desktop Rust workspace (`eframe`/`glow`/`x11`/`accesskit`) and
+      # cgo builds, matching tests/native-platform/prepare.go.
+      - name: Linux desktop libraries
+        if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libx11-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxinerama-dev \
+            libxkbcommon-dev \
+            libegl1-mesa-dev
 
       # A runner is not shared with other sessions, so the first green run's
       # duration here is the first timing of this gate that is not mostly queue

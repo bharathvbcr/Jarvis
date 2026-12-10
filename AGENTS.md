@@ -30,6 +30,32 @@ Important surfaces:
 5. `cmd/dev/` — cmd/dev: 5 files, go (3 entry, 2 tests)
 6. `desktop/crates/bank-demo/src/` — desktop/crates/bank-demo/src: 4 files, rust (1 entry)
 
+## Local verification
+
+Run the same verification plan CI executes from the repository root:
+
+```sh
+go run ./cmd/dev bootstrap
+go run ./cmd/dev test
+```
+
+On Ubuntu/Debian Linux hosts, install the native X11, OpenGL, XKB, and TLS development packages required by the desktop Rust workspace and cgo builds (matching `.github/workflows/ci.yml` and `tests/native-platform/prepare.go`) before running `go run ./cmd/dev test`:
+
+```sh
+sudo apt-get -o Acquire::Retries=3 update
+sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+  build-essential \
+  pkg-config \
+  libssl-dev \
+  libx11-dev \
+  libxi-dev \
+  libxcursor-dev \
+  libxrandr-dev \
+  libxinerama-dev \
+  libxkbcommon-dev \
+  libegl1-mesa-dev
+```
+
 ## Repository hygiene
 
 - Keep generated output in ignored, producer-owned directories. Use per-workspace Cargo targets and the native Go build cache; reuse valid caches instead of clearing them after every build.
