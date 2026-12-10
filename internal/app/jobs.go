@@ -163,7 +163,7 @@ func (j *jobRegistry) get(id string) (JobView, error) {
 	view.Result = bytes.Clone(view.Result)
 	return view, nil
 }
-func asyncHandler[P, R interface{}](a *App, operation string, limit time.Duration, fn func(context.Context, P) (R, error)) serve.Handler {
+func asyncHandler[P, R any](a *App, operation string, limit time.Duration, fn func(context.Context, P) (R, error)) serve.Handler {
 	return handler(func(_ context.Context, p P) (JobView, error) {
 		return a.jobs.start(a.ctx, operation, limit, func(ctx context.Context) (json.RawMessage, error) {
 			value, err := fn(ctx, p)

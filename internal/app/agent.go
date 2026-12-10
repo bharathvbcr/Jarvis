@@ -1,12 +1,13 @@
 package app
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/serve"
@@ -167,7 +168,7 @@ func AgentOps(served []string) []OpInfo {
 		}
 		out = append(out, info)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Op < out[j].Op })
+	slices.SortFunc(out, func(a, b OpInfo) int { return cmp.Compare(a.Op, b.Op) })
 	return out
 }
 
