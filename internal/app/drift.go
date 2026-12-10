@@ -2,9 +2,7 @@ package app
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"time"
 
@@ -99,69 +97,51 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	if err != nil {
 		return out, err
 	}
-	client, err := a.broker()
-	if err != nil {
-		return out, err
-	}
 	runID, err := identifier()
 	if err != nil {
 		return out, err
 	}
-	var bank *ownedBank
-	ownedPID := pid
-	if ownedPID == 0 {
-		bankDir := filepath.Join(a.cfg.Root, ".local", "bank", "drift-"+runID)
-		if err = os.MkdirAll(bankDir, 0700); err != nil {
-			return out, err
+	bankDir := filepath.Join(a.cfg.Root, ".local", "bank", "drift-"+runID)
+	err = a.withBankSession(ctx, bankSessionOptions{
+		RunID:           runID,
+		PID:             pid,
+		BankDir:         bankDir,
+		BankArgs:        []string{"--tenant", tenant, "--state", filepath.Join(bankDir, "state.json")},
+		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
+		ExpectedTitle:   binding.Profile.WindowTitle,
+		MismatchError: func(actualTitle string) error {
+			return fmt.Errorf("attached window %q does not match profile", actualTitle)
+		},
+		IgnoreCleanupErrors: true,
+	}, func(client *computer.Client, session computer.Session) error {
+		// A freshly launched window is usually still settling, and replay handles
+		// that with bounded re-observation. Observing once here made the diagnostic
+		// fail where execution succeeds: every campaign run needed exactly one
+		// retry, so drift reported observation_inconsistent almost every time. Reuse
+		// the engine's own definition of a transient capture failure and its budget.
+		attempts := p.Capability().Limits.ObservationAttempts
+		if attempts < 1 {
+			attempts = 1
 		}
-		bank, err = startOwnedBank(ctx, a.cfg.Bank, "--tenant", tenant, "--state", filepath.Join(bankDir, "state.json"))
-		if err != nil {
-			return out, err
+		var obs computer.Observation
+		for attempt := 1; ; attempt++ {
+			obsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			obs, err = client.Observe(obsCtx, session)
+			cancel()
+			if err == nil {
+				break
+			}
+			if _, transient := computer.TransientObservation(err); !transient || attempt >= attempts {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(250 * time.Millisecond):
+			}
 		}
-		ownedPID = uint32(bank.cmd.Process.Pid)
-		defer func() { _ = bank.stop() }()
-	}
-	// No deadline of Jarvis's own: AttachFocusedReady bounds itself (25 s) and
-	// lets an attempt in flight finish, where a shorter deadline here would cut
-	// it off and retire the broker for a slow window instead of reporting it.
-	session, _, err := client.AttachFocusedReady(ctx, runID, ownedPID, binding.Profile.ReadOnlyTargets)
-	if err != nil {
-		err = bank.admissionError(err)
-		return out, errors.Join(err, a.discardBroker(client))
-	}
-	defer func() {
-		c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_, _ = client.Control(c, session, "detach")
-	}()
-	if session.Window.Title != binding.Profile.WindowTitle {
-		return out, fmt.Errorf("attached window %q does not match profile", session.Window.Title)
-	}
-	// A freshly launched window is usually still settling, and replay handles
-	// that with bounded re-observation. Observing once here made the diagnostic
-	// fail where execution succeeds: every campaign run needed exactly one
-	// retry, so drift reported observation_inconsistent almost every time. Reuse
-	// the engine's own definition of a transient capture failure and its budget.
-	attempts := p.Capability().Limits.ObservationAttempts
-	if attempts < 1 {
-		attempts = 1
-	}
-	var obs computer.Observation
-	for attempt := 1; ; attempt++ {
-		obsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		obs, err = client.Observe(obsCtx, session)
-		cancel()
-		if err == nil {
-			break
-		}
-		if _, transient := computer.TransientObservation(err); !transient || attempt >= attempts {
-			return out, err
-		}
-		select {
-		case <-ctx.Done():
-			return out, ctx.Err()
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
-	return BuildDriftReport(p, tenant, binding.OverlayPath, binding.Profile.WindowTitle, obs), nil
+		out = BuildDriftReport(p, tenant, binding.OverlayPath, binding.Profile.WindowTitle, obs)
+		return nil
+	})
+	return out, err
 }

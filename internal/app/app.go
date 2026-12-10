@@ -319,166 +319,132 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		e.mu.Unlock()
 		close(e.done)
 	}()
-	client, err := a.broker()
-	if err != nil {
-		failure = err
-		return
+	bankDir := filepath.Join(a.cfg.Root, ".local", "bank", e.view.RunID)
+	args := []string{"--tenant", req.Tenant, "--state", filepath.Join(bankDir, "state.json")}
+	if req.Fault != "" && req.Fault != "none" {
+		args = append(args, "--fault", req.Fault)
 	}
-	pid := req.PID
-	var bank *ownedBank
-	if pid == 0 {
-		bankDir := filepath.Join(a.cfg.Root, ".local", "bank", e.view.RunID)
-		if err = os.MkdirAll(bankDir, 0700); err != nil {
-			failure = err
-			return
-		}
-		args := []string{"--tenant", req.Tenant, "--state", filepath.Join(bankDir, "state.json")}
-		if req.Fault != "" && req.Fault != "none" {
-			args = append(args, "--fault", req.Fault)
-		}
-		if req.Variant != "" && req.Variant != "none" {
-			args = append(args, "--variant", req.Variant)
-		}
-		bank, err = startOwnedBank(ctx, a.cfg.Bank, args...)
+	if req.Variant != "" && req.Variant != "none" {
+		args = append(args, "--variant", req.Variant)
+	}
+	failure = a.withBankSession(ctx, bankSessionOptions{
+		RunID:           e.view.RunID,
+		PID:             req.PID,
+		BankDir:         bankDir,
+		BankArgs:        args,
+		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
+		ExpectedTitle:   binding.Profile.WindowTitle,
+		MismatchError: func(string) error {
+			return errors.New("attached window does not match the bank profile")
+		},
+		OnAdmission: func(admission computer.AttachmentReadiness) {
+			e.mu.Lock()
+			e.view.Admission = admission
+			e.mu.Unlock()
+		},
+		DetachSession: func(attached computer.Session) computer.Session {
+			e.mu.Lock()
+			s := e.session
+			if e.run != nil {
+				s.Epoch = e.run.Snapshot().Epoch
+			}
+			e.mu.Unlock()
+			if s.ID == "" {
+				return attached
+			}
+			return s
+		},
+	}, func(client *computer.Client, session computer.Session) error {
+		recorder, err := NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
 		if err != nil {
-			failure = err
-			return
+			return err
 		}
-		pid = uint32(bank.cmd.Process.Pid)
-		defer func() {
-			failure = errors.Join(failure, bank.stop())
-		}()
-
-	}
-	// No deadline of Jarvis's own: AttachFocusedReady bounds itself (25 s) and
-	// lets an attempt in flight finish, where a shorter deadline here would cut
-	// it off and retire the broker for a slow window instead of reporting it.
-	session, admission, err := client.AttachFocusedReady(ctx, e.view.RunID, pid, binding.Profile.ReadOnlyTargets)
-	e.mu.Lock()
-	e.view.Admission = admission
-	e.mu.Unlock()
-	if err != nil {
-		err = bank.admissionError(err)
-		failure = errors.Join(err, a.discardBroker(client))
-		return
-	}
-	defer func() {
-		e.mu.Lock()
-		s := e.session
-		if e.run != nil {
-			s.Epoch = e.run.Snapshot().Epoch
-		}
-		e.mu.Unlock()
-		if s.ID == "" {
-			s = session
-		}
-		c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if _, err := client.Control(c, s, "detach"); err != nil && failure == nil {
-			failure = err
-		}
-	}()
-	if session.Window.Title != binding.Profile.WindowTitle {
-		failure = errors.New("attached window does not match the bank profile")
-		return
-	}
-	recorder, err := NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
-	if err != nil {
-		failure = err
-		return
-	}
-	// Before StartRun, so no control can reach an unmarked run.
-	if err = writeOperatorSidecar(e.view.EvidenceDir, a.cfg.Operator); err != nil {
-		recorder.file.Close()
-		failure = err
-		return
-	}
-	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "binding.json"), binding.BindingBytes); err != nil {
-		recorder.file.Close()
-		failure = err
-		return
-	}
-	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.json"), binding.PolicyBytes); err != nil {
-		recorder.file.Close()
-		failure = err
-		return
-	}
-	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.sha256"), []byte(binding.PolicySHA256+"\n")); err != nil {
-		recorder.file.Close()
-		failure = err
-		return
-	}
-	if len(binding.OverlayBytes) > 0 {
-		if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "overlay.json"), binding.OverlayBytes); err != nil {
+		// Before StartRun, so no control can reach an unmarked run.
+		if err = writeOperatorSidecar(e.view.EvidenceDir, a.cfg.Operator); err != nil {
 			recorder.file.Close()
-			failure = err
-			return
+			return err
 		}
-	}
-	e.mu.Lock()
-	e.session = session
-	e.expected = evidence.Request{Binary: a.cfg.Verifier, ContractPath: filepath.Join(e.view.EvidenceDir, "contract.json"), BundlePath: filepath.Join(e.view.EvidenceDir, "bundle.json"), ArtifactsRoot: e.view.EvidenceDir, ContractSHA256: digest(contract), CapabilitySHA256: p.Digest(), RunID: session.RunID, SessionID: session.ID, Epoch: session.Epoch}
-	e.mu.Unlock()
-	onRecord := a.replaySink(recorder, e)
-	privacy := bankPrivacy(binding.Policy, req.Inputs)
-	privacy.PID = session.Window.PID
-	privacy.WindowID = session.Window.ID
-	e.mu.Lock()
-	e.privacy = privacy
-	e.mu.Unlock()
-	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OnRecord: onRecord, Assisted: req.Assisted})
-	if err != nil {
-		failure = err
-		recorder.file.Close()
-		return
-	}
-	e.mu.Lock()
-	e.run = run
-	e.mu.Unlock()
-	result, runErr := run.Wait(context.Background())
-	if result.State.Phase == workflow.Unknown {
-		fenced := session
-		fenced.Epoch = result.State.Epoch
-		reconciliation, observation := observeUnknown(ctx, client, fenced, privacy, result.State, recorder.lastActionID())
-		if observation != nil {
-			if err = onRecord(computer.Record{Kind: "observation", Stage: "outcome_reconciliation", ActionID: reconciliation.ActionID, Actor: "coordinator", Epoch: fenced.Epoch, Observation: observation}); err != nil {
-				failure = err
+		if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "binding.json"), binding.BindingBytes); err != nil {
+			recorder.file.Close()
+			return err
+		}
+		if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.json"), binding.PolicyBytes); err != nil {
+			recorder.file.Close()
+			return err
+		}
+		if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.sha256"), []byte(binding.PolicySHA256+"\n")); err != nil {
+			recorder.file.Close()
+			return err
+		}
+		if len(binding.OverlayBytes) > 0 {
+			if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "overlay.json"), binding.OverlayBytes); err != nil {
 				recorder.file.Close()
-				return
+				return err
 			}
 		}
-		if err = recorder.RecordReconciliation(reconciliation); err != nil {
-			failure = err
+		e.mu.Lock()
+		e.session = session
+		e.expected = evidence.Request{Binary: a.cfg.Verifier, ContractPath: filepath.Join(e.view.EvidenceDir, "contract.json"), BundlePath: filepath.Join(e.view.EvidenceDir, "bundle.json"), ArtifactsRoot: e.view.EvidenceDir, ContractSHA256: digest(contract), CapabilitySHA256: p.Digest(), RunID: session.RunID, SessionID: session.ID, Epoch: session.Epoch}
+		e.mu.Unlock()
+		onRecord := a.replaySink(recorder, e)
+		privacy := bankPrivacy(binding.Policy, req.Inputs)
+		privacy.PID = session.Window.PID
+		privacy.WindowID = session.Window.ID
+		e.mu.Lock()
+		e.privacy = privacy
+		e.mu.Unlock()
+		run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OnRecord: onRecord, Assisted: req.Assisted})
+		if err != nil {
 			recorder.file.Close()
-			return
+			return err
 		}
 		e.mu.Lock()
-		e.view.Reconciliation = &reconciliation
+		e.run = run
 		e.mu.Unlock()
-	}
-	if err = recorder.Finish(result, run.Interventions()); err != nil {
-		failure = err
-		return
-	}
-	e.mu.Lock()
-	e.view.State = result.State
-	e.view.Observation = run.Observation()
-	expected := e.expected
-	e.mu.Unlock()
-	report, err := evidence.Verify(ctx, expected)
-	if err != nil {
-		failure = err
-	} else {
-		if err = writeJSON(filepath.Join(e.view.EvidenceDir, "verification.json"), report); err != nil {
-			failure = err
+		result, runErr := run.Wait(context.Background())
+		if result.State.Phase == workflow.Unknown {
+			fenced := session
+			fenced.Epoch = result.State.Epoch
+			reconciliation, observation := observeUnknown(ctx, client, fenced, privacy, result.State, recorder.lastActionID())
+			if observation != nil {
+				if err = onRecord(computer.Record{Kind: "observation", Stage: "outcome_reconciliation", ActionID: reconciliation.ActionID, Actor: "coordinator", Epoch: fenced.Epoch, Observation: observation}); err != nil {
+					recorder.file.Close()
+					return err
+				}
+			}
+			if err = recorder.RecordReconciliation(reconciliation); err != nil {
+				recorder.file.Close()
+				return err
+			}
+			e.mu.Lock()
+			e.view.Reconciliation = &reconciliation
+			e.mu.Unlock()
+		}
+		if err = recorder.Finish(result, run.Interventions()); err != nil {
+			return err
 		}
 		e.mu.Lock()
-		e.view.Report = &report
+		e.view.State = result.State
+		e.view.Observation = run.Observation()
+		expected := e.expected
 		e.mu.Unlock()
-	}
-	if runErr != nil && failure == nil {
-		failure = runErr
-	}
+		var verifyErr error
+		report, err := evidence.Verify(ctx, expected)
+		if err != nil {
+			verifyErr = err
+		} else {
+			if err = writeJSON(filepath.Join(e.view.EvidenceDir, "verification.json"), report); err != nil {
+				verifyErr = err
+			}
+			e.mu.Lock()
+			e.view.Report = &report
+			e.mu.Unlock()
+		}
+		if verifyErr != nil {
+			return verifyErr
+		}
+		return runErr
+	})
 }
 
 // An interrupted admission may have created a session whose identity never

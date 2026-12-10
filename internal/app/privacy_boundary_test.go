@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,9 +21,14 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if os.Getenv("JARVIS_OWNED_BANK_FIXTURE") == "1" && len(os.Args) > 1 && os.Args[1] == "bank-fixture" {
-		time.Sleep(time.Minute)
-		os.Exit(0)
+	if os.Getenv("JARVIS_OWNED_BANK_FIXTURE") == "1" && len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "bank-fixture":
+			time.Sleep(time.Minute)
+			os.Exit(0)
+		case "bank-fixture-exit":
+			os.Exit(1)
+		}
 	}
 	if os.Getenv("JARVIS_DIAGNOSTIC_BROKER") != "1" || len(os.Args) < 2 || os.Args[1] != "serve" {
 		os.Exit(m.Run())
@@ -39,11 +45,15 @@ func TestMain(m *testing.M) {
 	scanner := bufio.NewScanner(os.Stdin)
 	encoder := json.NewEncoder(os.Stdout)
 	attachAttempts := 0
+	var attachedPID uint32
 	for scanner.Scan() {
 		var r struct {
-			ID, Op string
-			RunID  string `json:"run_id"`
-			Epoch  uint64 `json:"epoch"`
+			ID, Op  string
+			RunID   string `json:"run_id"`
+			Epoch   uint64 `json:"epoch"`
+			Payload struct {
+				PID uint32 `json:"pid"`
+			} `json:"payload"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &r) != nil {
 			os.Exit(2)
@@ -68,6 +78,22 @@ func TestMain(m *testing.M) {
 			result = []byte(`{"qualification":"fixture"}`)
 		case "attach":
 			attachAttempts++
+			if r.Payload.PID != 0 {
+				attachedPID = r.Payload.PID
+			}
+			if os.Getenv("JARVIS_DIAGNOSTIC_FAIL_ATTACH") == "1" {
+				if os.Getenv("JARVIS_DIAGNOSTIC_ATTACH_DELAY_MS") != "" {
+					time.Sleep(50 * time.Millisecond)
+				}
+				if encoder.Encode(struct {
+					ID    string               `json:"id"`
+					OK    bool                 `json:"ok"`
+					Error computer.BrokerError `json:"error"`
+				}{r.ID, false, computer.BrokerError{Code: "attach_failed", Delivery: "not_sent", Message: "forced attach failure"}}) != nil {
+					os.Exit(3)
+				}
+				continue
+			}
 			if os.Getenv("JARVIS_DIAGNOSTIC_TRANSIENT_ATTACH") == "1" && attachAttempts == 1 {
 				if encoder.Encode(struct {
 					ID    string               `json:"id"`
@@ -78,7 +104,37 @@ func TestMain(m *testing.M) {
 				}
 				continue
 			}
-			result, encodeErr = json.Marshal(computer.Session{ID: "s", RunID: r.RunID, Epoch: 1, Window: window})
+			w := window
+			if attachedPID != 0 {
+				w.PID = attachedPID
+			}
+			result, encodeErr = json.Marshal(computer.Session{ID: "s", RunID: r.RunID, Epoch: 1, Window: w})
+		case "detach":
+			if path := os.Getenv("JARVIS_DIAGNOSTIC_DETACH_RECORD"); path != "" {
+				alive := false
+				if attachedPID != 0 {
+					alive = syscall.Kill(int(attachedPID), 0) == nil
+				}
+				rec, err := json.Marshal(struct {
+					Epoch    uint64 `json:"epoch"`
+					PID      uint32 `json:"pid"`
+					PIDAlive bool   `json:"pid_alive"`
+				}{r.Epoch, attachedPID, alive})
+				if err != nil || os.WriteFile(path, rec, 0600) != nil {
+					os.Exit(4)
+				}
+			}
+			if os.Getenv("JARVIS_DIAGNOSTIC_FAIL_DETACH") == "1" {
+				if encoder.Encode(struct {
+					ID    string               `json:"id"`
+					OK    bool                 `json:"ok"`
+					Error computer.BrokerError `json:"error"`
+				}{r.ID, false, computer.BrokerError{Code: "detach_failed", Delivery: "not_sent", Message: "forced detach failure"}}) != nil {
+					os.Exit(3)
+				}
+				continue
+			}
+			result = []byte(`{"epoch":2}`)
 		case "observe":
 			if os.Getenv("JARVIS_DIAGNOSTIC_BLOCK") == "1" {
 				time.Sleep(10 * time.Second)
