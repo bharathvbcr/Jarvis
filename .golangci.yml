@@ -1,0 +1,29 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - govet
+    - errcheck
+    - staticcheck
+    - ineffassign
+    - unused
+  settings:
+    staticcheck:
+      checks:
+        - all
+        # Retain staticcheck's default style exclusions.
+        - -ST1000
+        - -ST1003
+        # Proper nouns such as "Manvi", "Gemini", and "Ubuntu" appear at the
+        # start of domain error messages; ST1005 cannot distinguish them.
+        - -ST1005
+        - -ST1016
+        - -ST1020
+        - -ST1021
+        - -ST1022
+  exclusions:
+    presets:
+      - std-error-handling
+    paths:
+      - ^\.local/

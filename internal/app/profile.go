@@ -205,11 +205,10 @@ func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocu
 		if !policy.AllowsEffect(step.Effect) {
 			return fmt.Errorf("step %s uses effect %q outside reviewed policy", step.ID, step.Effect)
 		}
-		if step.Effect == "change" && !policy.UnattendedChange {
-			// Change-effect steps remain expressible; unattended_change=false means
-			// the host must not treat them as silently auto-approved. Admission of
-			// assisted/human control is enforced by the runner, not by deleting the kind.
-		}
+		// Change-effect steps remain expressible even when !policy.UnattendedChange;
+		// unattended_change=false means the host must not treat them as silently
+		// auto-approved. Admission of assisted/human control is enforced by the
+		// runner, not by deleting the kind.
 		selector := p.Capability().Targets[step.Target]
 		if step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait" {
 			continue

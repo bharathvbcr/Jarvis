@@ -318,7 +318,9 @@ func TestLineWriterFlushesAnUnterminatedLastLineAndBoundsLongOnes(t *testing.T) 
 	var out bytes.Buffer
 	var mu sync.Mutex
 	l := &lineWriter{mu: &mu, out: &out, prefix: "> "}
-	io.WriteString(l, "tail without newline")
+	if _, err := io.WriteString(l, "tail without newline"); err != nil {
+		t.Fatal(err)
+	}
 	if err := l.flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -326,11 +328,15 @@ func TestLineWriterFlushesAnUnterminatedLastLineAndBoundsLongOnes(t *testing.T) 
 		t.Fatalf("got %q", out.String())
 	}
 	out.Reset()
-	io.WriteString(l, strings.Repeat("x", maxLine*2+10))
+	if _, err := io.WriteString(l, strings.Repeat("x", maxLine*2+10)); err != nil {
+		t.Fatal(err)
+	}
 	if len(l.buf) >= maxLine {
 		t.Fatalf("held %d bytes of one unterminated line", len(l.buf))
 	}
-	l.flush()
+	if err := l.flush(); err != nil {
+		t.Fatal(err)
+	}
 	if got := strings.Count(out.String(), "\n"); got != 3 {
 		t.Fatalf("a %d-byte line became %d lines, want 3", maxLine*2+10, got)
 	}

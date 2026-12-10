@@ -259,7 +259,10 @@ func TestCloseCancelsBlockedRunAndRetiresAdmission(t *testing.T) {
 	select {
 	case <-ctx.Done():
 		t.Fatal("Close blocked behind active capture")
-	case <-closed:
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
 	}
 	view, err := a.Wait(ctx, id)
 	if err != nil || !view.Finished {

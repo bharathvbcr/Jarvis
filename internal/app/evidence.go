@@ -193,7 +193,7 @@ func (r *Recorder) Record(record computer.Record) error {
 			}
 		}
 	}
-	stored, artifacts, err := r.desktopJournal.append(record, r.sequence)
+	stored, artifacts, err := r.append(record, r.sequence)
 	if err != nil {
 		return err
 	}

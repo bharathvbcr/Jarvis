@@ -22,7 +22,7 @@ func TestOwnedBankSurvivesActionCancellationUntilReconciliationAndCleanup(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer b.stop()
+	defer func() { _ = b.stop() }()
 	cancel()
 	select {
 	case <-b.done:
@@ -107,7 +107,7 @@ func TestOwnedBankStopAndAdmissionRace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer b.stop()
+	defer func() { _ = b.stop() }()
 	var wg sync.WaitGroup
 	wg.Add(8)
 	for i := 0; i < 4; i++ {
@@ -144,7 +144,7 @@ func TestOwnedBankCleanupStress(t *testing.T) {
 		got := b.admissionError(errors.New("attach"))
 		if got == nil || !strings.Contains(got.Error(), "attach") {
 			cancel()
-			b.stop()
+			_ = b.stop()
 			t.Fatalf("admission %d: %v", i, got)
 		}
 		if err = b.stop(); err != nil {

@@ -30,6 +30,20 @@ Important surfaces:
 5. `cmd/dev/` — cmd/dev: 5 files, go (3 entry, 2 tests)
 6. `desktop/crates/bank-demo/src/` — desktop/crates/bank-demo/src: 4 files, rust (1 entry)
 
+## Lint and static analysis
+
+Run the same checks enforced by the CI `lint` job before pushing (after `go run ./cmd/dev bootstrap` has materialized `go.work`):
+
+```bash
+gofmt -l cmd internal
+go vet ./...
+golangci-lint run
+cargo fmt --manifest-path desktop/Cargo.toml --check
+cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --all-targets -- -D warnings
+```
+
+Repository branch protection on `main` must include the `lint` status check.
+
 ## Repository hygiene
 
 - Keep generated output in ignored, producer-owned directories. Use per-workspace Cargo targets and the native Go build cache; reuse valid caches instead of clearing them after every build.
