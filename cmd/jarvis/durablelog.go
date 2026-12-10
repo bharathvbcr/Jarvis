@@ -35,9 +35,13 @@ const (
 	stderrDrainWait = 2 * time.Second
 )
 
-// drainGussetLogs is what serve calls on exit to keep the engine's worker
-// respawns and caught panics; a variable so a cgo-off test can stand in.
-var drainGussetLogs = gussetcheck.DrainLogs
+// drainGussetLogs and shutdownGusset are what serve calls on exit to shut down
+// the engine and keep its worker respawns and caught panics; package variables
+// so tests can stand in without closing the process-wide engine handle.
+var (
+	drainGussetLogs = gussetcheck.DrainLogs
+	shutdownGusset  = gussetcheck.Shutdown
+)
 
 // durableLogOptions is Jarvis's configuration of the shared package. Only the
 // long-lived serve mode prunes.
