@@ -20,7 +20,6 @@ type Recorder struct {
 	bundle       evidence.Bundle
 	sequence     uint64
 	sideSequence uint64
-	contract     []byte
 	program      *workflow.Program
 	pendingHuman []pendingHumanAction
 	seenRecovery map[string]bool
@@ -51,7 +50,6 @@ func NewRecorder(dir string, program *workflow.Program, contract []byte, session
 	}
 	r := &Recorder{
 		desktopJournal: journal,
-		contract:       append([]byte(nil), contract...),
 		program:        program,
 		seenRecovery:   map[string]bool{},
 		bundle: evidence.Bundle{
