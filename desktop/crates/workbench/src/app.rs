@@ -3,6 +3,10 @@ use crate::model::{
     Action, Capability, Control, Entry, Input, Observation, Record, RunList, RunSnapshot,
     revision_diff,
 };
+use crate::readiness::{
+    FocusTarget, PrerequisiteItem, ReadinessChecklist, RemediationLink, RemediationTarget,
+    format_takeover_node, is_node_compatible,
+};
 use crate::transport::{Backend, Frame, MAX_PENDING, Message, Request, Response};
 use eframe::egui;
 use jarvis_desktop_ui::editable_text;
@@ -15,8 +19,8 @@ use std::time::{Duration, Instant};
 
 const MAX_RECORDS: usize = 4096;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
     Catalog,
     Editor,
     Run,
@@ -115,6 +119,7 @@ pub struct Workbench {
     discovery_id: String,
     discovery: Value,
     discovery_finished: bool,
+    pending_focus: Option<FocusTarget>,
 }
 
 impl Workbench {
@@ -195,6 +200,7 @@ impl Workbench {
             discovery_id: String::new(),
             discovery: Value::Null,
             discovery_finished: true,
+            pending_focus: None,
         };
         app.request("hello", json!({"protocol":1,"host":"jarvis-workbench"}), "");
         app
@@ -1044,7 +1050,7 @@ impl Workbench {
 
     fn editor_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Capability editor");
-        editable_text(
+        let capability_path_response = editable_text(
             ui,
             "Capability path",
             "capability-path",
@@ -1052,6 +1058,7 @@ impl Workbench {
             4096,
             false,
         );
+        self.apply_focus(FocusTarget::CapabilityPath, &capability_path_response);
         if ui.button("Load capability").clicked() {
             let path = self.capability_path.clone();
             self.request("jarvis.capability.read", json!({"path":path}), &path);
@@ -1078,7 +1085,7 @@ impl Workbench {
             ui.colored_label(egui::Color32::RED, &self.editor_error);
         }
         let label = ui.label("Capability JSON");
-        let changed = ui
+        let source_response = ui
             .add(
                 egui::TextEdit::multiline(&mut self.source)
                     .code_editor()
@@ -1086,9 +1093,9 @@ impl Workbench {
                     .desired_width(f32::INFINITY)
                     .char_limit(1024 * 1024),
             )
-            .labelled_by(label.id)
-            .changed();
-        if changed {
+            .labelled_by(label.id);
+        self.apply_focus(FocusTarget::CapabilitySource, &source_response);
+        if source_response.changed() {
             self.compiler_error.clear();
             self.editor = None;
             self.notice = "Capability source changed. Compile before invoking or promoting.".into();
@@ -1108,18 +1115,23 @@ impl Workbench {
                     "",
                 );
             }
-            if ui
-                .add_enabled(
-                    self.current_compilation() && !self.capability_path.is_empty(),
-                    egui::Button::new("Promote revision"),
-                )
-                .clicked()
-                && let Some(capability) = &self.capability
-            {
-                let params = json!({"id":capability.id,"revision":capability.revision});
-                self.request("jarvis.catalog.promote", params, "");
-            }
         });
+        let promote_checklist = self.promote_readiness();
+        if let Some(target) = promote_checklist.ui(ui) {
+            self.apply_remediation(ui.ctx(), target);
+        }
+        if ui
+            .add_enabled(
+                promote_checklist.is_ready(),
+                egui::Button::new("Promote revision"),
+            )
+            .on_disabled_hover_text(promote_checklist.disabled_tooltip())
+            .clicked()
+            && let Some(capability) = &self.capability
+        {
+            let params = json!({"id":capability.id,"revision":capability.revision});
+            self.request("jarvis.catalog.promote", params, "");
+        }
         if !self.compiler_error.is_empty() {
             ui.colored_label(egui::Color32::RED, &self.compiler_error);
         }
@@ -1137,7 +1149,7 @@ impl Workbench {
         ui.separator();
         ui.heading("Typed invocation");
         self.target_inputs_ui(ui);
-        editable_text(
+        let contract_response = editable_text(
             ui,
             "Acceptance contract path",
             "contract-path",
@@ -1145,6 +1157,7 @@ impl Workbench {
             4096,
             false,
         );
+        self.apply_focus(FocusTarget::ContractPath, &contract_response);
         self.parameters_ui(ui);
         ui.checkbox(
             &mut self.assisted,
@@ -1153,15 +1166,16 @@ impl Workbench {
         ui.label(
             "Assisted recovery is requested explicitly while paused and leaves resumption to you.",
         );
-        let can_start = self.current_compilation()
-            && self.run_list.desktop_owner.is_empty()
-            && !self.capability_path.is_empty()
-            && !self.contract_path.is_empty()
-            && !self.busy("jarvis.run.start")
-            && self.discovery_finished
-            && self.run.as_ref().is_none_or(|r| r.finished);
+        let run_checklist = self.start_run_readiness();
+        if let Some(target) = run_checklist.ui(ui) {
+            self.apply_remediation(ui.ctx(), target);
+        }
         if ui
-            .add_enabled(can_start, egui::Button::new("Start native run"))
+            .add_enabled(
+                run_checklist.is_ready(),
+                egui::Button::new("Start native run"),
+            )
+            .on_disabled_hover_text(run_checklist.disabled_tooltip())
             .clicked()
         {
             self.start_run();
@@ -1176,19 +1190,30 @@ impl Workbench {
             96,
             false,
         );
-        if ui
-            .add_enabled(
-                self.current_compilation() && !self.capability_path.is_empty(),
-                egui::Button::new("Generate Go binding"),
-            )
-            .clicked()
-        {
-            self.request(
-                "jarvis.codegen",
-                json!({"capability_path":self.capability_path,"package_name":self.package_name}),
-                "",
-            );
-        }
+        let can_codegen = self.current_compilation() && !self.capability_path.is_empty();
+        let codegen_reason = if !self.current_compilation() && self.capability_path.is_empty() {
+            "Compile and register a capability revision before generating Go bindings."
+        } else if !self.current_compilation() {
+            "Compile the current capability source before generating Go bindings."
+        } else {
+            "Register this revision in the catalog before generating Go bindings."
+        };
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(can_codegen, egui::Button::new("Generate Go binding"))
+                .on_disabled_hover_text(codegen_reason)
+                .clicked()
+            {
+                self.request(
+                    "jarvis.codegen",
+                    json!({"capability_path":self.capability_path,"package_name":self.package_name}),
+                    "",
+                );
+            }
+            if !can_codegen {
+                ui.small(codegen_reason);
+            }
+        });
         if !self.generated.is_empty() {
             if ui.button("Copy generated source").clicked() {
                 ui.ctx().copy_text(self.generated.clone());
@@ -1197,6 +1222,214 @@ impl Workbench {
                 ui.monospace(&self.generated);
             });
         }
+    }
+
+    fn apply_remediation(&mut self, ctx: &egui::Context, target: RemediationTarget) {
+        match target {
+            RemediationTarget::SwitchTab(tab) => {
+                self.tab = tab;
+            }
+            RemediationTarget::FocusField(field) => {
+                self.pending_focus = Some(field);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn apply_focus(&mut self, target: FocusTarget, response: &egui::Response) {
+        if self.pending_focus == Some(target) {
+            response.request_focus();
+            response.scroll_to_me(Some(egui::Align::Center));
+            self.pending_focus = None;
+        }
+    }
+
+    fn promote_readiness(&self) -> ReadinessChecklist {
+        ReadinessChecklist::new(
+            "Promotion readiness",
+            vec![
+                PrerequisiteItem::new(
+                    self.current_compilation(),
+                    "Current source compiled (SHA-256 verified)",
+                    "Current source needs compilation",
+                    Some(RemediationLink::focus_field(
+                        "Edit capability JSON",
+                        FocusTarget::CapabilitySource,
+                    )),
+                ),
+                PrerequisiteItem::new(
+                    !self.capability_path.is_empty(),
+                    "Revision registered in catalog",
+                    "Revision not registered in catalog",
+                    Some(RemediationLink::focus_field(
+                        "Focus path field",
+                        FocusTarget::CapabilityPath,
+                    )),
+                ),
+            ],
+        )
+    }
+
+    fn start_run_readiness(&self) -> ReadinessChecklist {
+        ReadinessChecklist::new(
+            "Run readiness",
+            vec![
+                PrerequisiteItem::new(
+                    self.current_compilation(),
+                    "Current source compiled (SHA-256 verified)",
+                    "Current source needs compilation",
+                    Some(RemediationLink::focus_field(
+                        "Focus capability JSON",
+                        FocusTarget::CapabilitySource,
+                    )),
+                ),
+                PrerequisiteItem::new(
+                    !self.capability_path.is_empty(),
+                    "Revision registered in catalog",
+                    "Revision not registered in catalog",
+                    Some(RemediationLink::focus_field(
+                        "Focus capability path",
+                        FocusTarget::CapabilityPath,
+                    )),
+                ),
+                PrerequisiteItem::new(
+                    !self.contract_path.is_empty(),
+                    "Acceptance contract path configured",
+                    "Acceptance contract path is empty",
+                    Some(RemediationLink::focus_field(
+                        "Focus field",
+                        FocusTarget::ContractPath,
+                    )),
+                ),
+                PrerequisiteItem::new(
+                    self.run_list.desktop_owner.is_empty(),
+                    "Desktop session available",
+                    "Desktop session owned by active run",
+                    Some(RemediationLink::switch_tab("Open Run tab", Tab::Run)),
+                ),
+                PrerequisiteItem::new(
+                    self.run.as_ref().is_none_or(|r| r.finished),
+                    "No active run in progress",
+                    "Active run is still in progress",
+                    Some(RemediationLink::switch_tab("Inspect active run", Tab::Run)),
+                ),
+                PrerequisiteItem::new(
+                    self.discovery_finished,
+                    "No discovery session in progress",
+                    "Discovery session is currently in progress",
+                    Some(RemediationLink::switch_tab(
+                        "Open Discovery tab",
+                        Tab::Discovery,
+                    )),
+                ),
+                PrerequisiteItem::new(
+                    !self.busy("jarvis.run.start"),
+                    "No start request in flight",
+                    "Run start request is already in flight",
+                    None,
+                ),
+            ],
+        )
+    }
+
+    fn discovery_readiness(&self) -> ReadinessChecklist {
+        ReadinessChecklist::new(
+            "Discovery readiness",
+            vec![
+                PrerequisiteItem::new(
+                    !self.discovery_task.trim().is_empty(),
+                    "Discovery task described",
+                    "Discovery task is empty",
+                    Some(RemediationLink::focus_field(
+                        "Focus task field",
+                        FocusTarget::DiscoveryTask,
+                    )),
+                ),
+                PrerequisiteItem::new(
+                    self.run_list.desktop_owner.is_empty(),
+                    "Desktop session available",
+                    "Desktop session owned by active run",
+                    Some(RemediationLink::switch_tab("Open Run tab", Tab::Run)),
+                ),
+                PrerequisiteItem::new(
+                    self.run.as_ref().is_none_or(|r| r.finished),
+                    "No active run in progress",
+                    "Active run is still in progress",
+                    Some(RemediationLink::switch_tab("Inspect active run", Tab::Run)),
+                ),
+                PrerequisiteItem::new(
+                    self.discovery_finished,
+                    "No discovery session in progress",
+                    "Discovery session is already in progress",
+                    None,
+                ),
+                PrerequisiteItem::new(
+                    !self.busy("jarvis.discovery.start"),
+                    "No discovery start request in flight",
+                    "Discovery start request is already in flight",
+                    None,
+                ),
+            ],
+        )
+    }
+
+    fn export_readiness(&self) -> ReadinessChecklist {
+        ReadinessChecklist::new(
+            "Export readiness",
+            vec![
+                PrerequisiteItem::new(
+                    !self.run_id.is_empty(),
+                    "Run selected",
+                    "No run selected",
+                    Some(RemediationLink::switch_tab("Go to Run", Tab::Run)),
+                ),
+                PrerequisiteItem::new(
+                    self.run.as_ref().is_some_and(|r| r.finished),
+                    "Selected run has finished",
+                    "Selected run must finish before exporting",
+                    (!self.run_id.is_empty())
+                        .then(|| RemediationLink::switch_tab("Inspect run status", Tab::Run)),
+                ),
+                PrerequisiteItem::new(
+                    self.export_path.ends_with(".zip"),
+                    "Export ZIP path configured",
+                    "Export path must end with .zip",
+                    Some(RemediationLink::focus_field(
+                        "Focus export path",
+                        FocusTarget::ExportPath,
+                    )),
+                ),
+            ],
+        )
+    }
+
+    fn replay_readiness(&self) -> ReadinessChecklist {
+        ReadinessChecklist::new(
+            "Replay readiness",
+            vec![
+                PrerequisiteItem::new(
+                    !self.trace_path.is_empty(),
+                    "Trace path entered",
+                    "Trace path is empty",
+                    Some(RemediationLink::focus_field(
+                        "Focus trace path",
+                        FocusTarget::TracePath,
+                    )),
+                ),
+                PrerequisiteItem::new(
+                    self.current_compilation(),
+                    "Capability source compiled",
+                    "Capability source is not compiled",
+                    Some(RemediationLink::switch_tab("Open Editor", Tab::Editor)),
+                ),
+                PrerequisiteItem::new(
+                    !self.capability_path.is_empty(),
+                    "Capability revision registered",
+                    "No registered capability revision loaded",
+                    Some(RemediationLink::switch_tab("Go to Editor", Tab::Editor)),
+                ),
+            ],
+        )
     }
 
     fn load_example(&mut self, subaccount: bool) {
@@ -1409,11 +1642,20 @@ impl Workbench {
                     ("resume", "Resume automation"),
                     ("cancel", "Cancel run"),
                 ] {
+                    let control_check = run.control(kind);
+                    let reason = if !idle {
+                        "Waiting for the backend connection and latest run snapshot.".to_string()
+                    } else {
+                        control_check.as_ref().err().cloned().unwrap_or_else(|| {
+                            "Action unavailable in the current run state.".into()
+                        })
+                    };
                     if ui
-                        .add_enabled(idle && run.control(kind).is_ok(), egui::Button::new(label))
+                        .add_enabled(idle && control_check.is_ok(), egui::Button::new(label))
+                        .on_disabled_hover_text(reason)
                         .clicked()
                     {
-                        control = Some(run.control(kind));
+                        control = Some(control_check);
                     }
                 }
             });
@@ -1463,23 +1705,48 @@ impl Workbench {
                         ui.label("The worker rechecks the exact pixels, geometry and input recipient after approval. Any uncertainty refuses dispatch.");
                     }
                     ui.horizontal(|ui| {
+                        let approve_check = run.approval("approve");
+                        let approve_reason = if !idle {
+                            "Waiting for the backend connection and latest run snapshot.".to_string()
+                        } else if !visual_frame_ready {
+                            "Show the latest decoded capture before approving this visual click."
+                                .to_string()
+                        } else {
+                            approve_check
+                                .as_ref()
+                                .err()
+                                .cloned()
+                                .unwrap_or_else(|| "Approval unavailable for this snapshot.".into())
+                        };
                         if ui
                             .add_enabled(
-                                idle && visual_frame_ready && run.approval("approve").is_ok(),
+                                idle && visual_frame_ready && approve_check.is_ok(),
                                 egui::Button::new("Approve this action"),
                             )
+                            .on_disabled_hover_text(approve_reason)
                             .clicked()
                         {
-                            control = Some(run.approval("approve"));
+                            control = Some(approve_check);
                         }
+                        let deny_check = run.approval("deny");
+                        let deny_reason = if !idle {
+                            "Waiting for the backend connection and latest run snapshot.".to_string()
+                        } else {
+                            deny_check
+                                .as_ref()
+                                .err()
+                                .cloned()
+                                .unwrap_or_else(|| "Denial unavailable for this snapshot.".into())
+                        };
                         if ui
                             .add_enabled(
-                                idle && run.approval("deny").is_ok(),
+                                idle && deny_check.is_ok(),
                                 egui::Button::new("Deny this action"),
                             )
+                            .on_disabled_hover_text(deny_reason)
                             .clicked()
                         {
-                            control = Some(run.approval("deny"));
+                            control = Some(deny_check);
                         }
                     });
                 });
@@ -1488,23 +1755,162 @@ impl Workbench {
                 ui.group(|ui| {
                     ui.heading("Human control of this session");
                     ui.label("Each press sends one broker action, bound to this session and fresh observation.");
-                    if ui.add_enabled(idle && self.run_assisted && !assist_busy && run.assistance.is_empty(), egui::Button::new("Request one assisted recovery")).clicked() { assist = true; }
-                    ui.label("After assisted recovery, inspect the new capture and resume manually.");
+                    let can_assist =
+                        idle && self.run_assisted && !assist_busy && run.assistance.is_empty();
+                    let assist_reason = if !self.run_assisted {
+                        "Enable \"Allow assisted recovery for this invocation\" on the Editor tab before starting a run."
+                    } else if !run.assistance.is_empty() {
+                        "Assisted recovery was already used for this run."
+                    } else if assist_busy {
+                        "An assisted recovery request is already in flight."
+                    } else {
+                        "Waiting for the backend connection and latest run snapshot."
+                    };
                     ui.horizontal(|ui| {
-                        for (kind,label) in [("focus","Focus attached window"),("refresh","Capture current state")] {
-                            if ui.add_enabled(idle, egui::Button::new(label)).clicked() { control = Some(run.control(kind)); }
+                        if ui
+                            .add_enabled(
+                                can_assist,
+                                egui::Button::new("Request one assisted recovery"),
+                            )
+                            .on_disabled_hover_text(assist_reason)
+                            .clicked()
+                        {
+                            assist = true;
+                        }
+                        if !can_assist {
+                            ui.small(assist_reason);
                         }
                     });
-                    let observation = run.observation.as_ref().filter(|o| o.complete && o.epoch == run.state.epoch);
+                    ui.label("After assisted recovery, inspect the new capture and resume manually.");
+                    ui.horizontal(|ui| {
+                        for (kind, label) in [
+                            ("focus", "Focus attached window"),
+                            ("refresh", "Capture current state"),
+                        ] {
+                            if ui
+                                .add_enabled(idle, egui::Button::new(label))
+                                .on_disabled_hover_text(
+                                    "Waiting for the backend connection and latest run snapshot.",
+                                )
+                                .clicked()
+                            {
+                                control = Some(run.control(kind));
+                            }
+                        }
+                    });
+                    let observation = run
+                        .observation
+                        .as_ref()
+                        .filter(|o| o.complete && o.epoch == run.state.epoch);
                     if let Some(observation) = observation {
-                        ui.label(format!("{} · PID {} · window {}", observation.window.title, observation.window.pid, observation.window.window_id));
-                        egui::ComboBox::from_label("Human action target").selected_text(if self.selected_node.is_empty() { "Choose a captured control" } else { &self.selected_node }).show_ui(ui, |ui| {
-                            for node in &observation.nodes { if node.enabled { ui.selectable_value(&mut self.selected_node, node.id.clone(), format!("{}: {} [{}]", node.role, node.name, node.id)); } }
+                        ui.label(format!(
+                            "{} · PID {} · window {}",
+                            observation.window.title,
+                            observation.window.pid,
+                            observation.window.window_id
+                        ));
+                        let press_count = observation
+                            .nodes
+                            .iter()
+                            .filter(|node| is_node_compatible(node, "press"))
+                            .count();
+                        let set_value_count = observation
+                            .nodes
+                            .iter()
+                            .filter(|node| is_node_compatible(node, "set_value"))
+                            .count();
+                        ui.strong("Step 1 · Choose action");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut self.human_kind,
+                                "press".into(),
+                                "Press control",
+                            );
+                            ui.selectable_value(
+                                &mut self.human_kind,
+                                "set_value".into(),
+                                "Set value",
+                            );
+                            ui.small(format!(
+                                "{press_count} pressable · {set_value_count} editable"
+                            ));
                         });
-                        ui.horizontal(|ui| { ui.selectable_value(&mut self.human_kind, "press".into(), "Press control"); ui.selectable_value(&mut self.human_kind, "set_value".into(), "Set value"); });
-                        if self.human_kind == "set_value" { editable_text(ui, "Human replacement text", "human-text", &mut self.human_text, 65536, false); }
-                        if ui.add_enabled(idle && !self.selected_node.is_empty(), egui::Button::new("Apply this human action")).clicked() { human = true; }
-                    } else { ui.label("Capture a fresh state in this epoch before choosing a target."); }
+                        let compatible: Vec<_> = observation
+                            .nodes
+                            .iter()
+                            .filter(|node| is_node_compatible(node, &self.human_kind))
+                            .collect();
+                        if !self.selected_node.is_empty()
+                            && !compatible.iter().any(|node| node.id == self.selected_node)
+                        {
+                            self.selected_node.clear();
+                        }
+                        ui.strong(format!(
+                            "Step 2 · Select compatible control ({} compatible)",
+                            compatible.len()
+                        ));
+                        if compatible.is_empty() {
+                            if self.human_kind == "set_value" {
+                                ui.label("No editable controls supporting Set value were found in this capture. Switch to Press control or capture a fresh state.");
+                            } else {
+                                ui.label("No enabled controls supporting Press control were found in this capture. Switch to Set value or capture a fresh state.");
+                            }
+                        } else {
+                            let selected_label = compatible
+                                .iter()
+                                .find(|node| node.id == self.selected_node)
+                                .map(|node| format_takeover_node(node))
+                                .unwrap_or_else(|| "Choose a compatible control".into());
+                            egui::ComboBox::from_label("Human action target")
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    for node in &compatible {
+                                        ui.selectable_value(
+                                            &mut self.selected_node,
+                                            node.id.clone(),
+                                            format_takeover_node(node),
+                                        );
+                                    }
+                                });
+                        }
+                        if self.human_kind == "set_value" {
+                            editable_text(
+                                ui,
+                                "Human replacement text",
+                                "human-text",
+                                &mut self.human_text,
+                                65536,
+                                false,
+                            );
+                        }
+                        let selected_compatible = !self.selected_node.is_empty()
+                            && compatible.iter().any(|node| node.id == self.selected_node);
+                        let can_apply = idle && selected_compatible;
+                        let apply_reason = if compatible.is_empty() {
+                            "No compatible controls are available for the chosen action mode."
+                        } else if !selected_compatible {
+                            "Select a compatible control in Step 2 before applying this action."
+                        } else {
+                            "Waiting for the backend connection and latest run snapshot."
+                        };
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    can_apply,
+                                    egui::Button::new("Apply this human action"),
+                                )
+                                .on_disabled_hover_text(apply_reason)
+                                .clicked()
+                            {
+                                human = true;
+                            }
+                            if !can_apply {
+                                ui.small(apply_reason);
+                            }
+                        });
+                    } else {
+                        ui.label("Capture a fresh state in this epoch before choosing a target.");
+                    }
                 });
             }
             if let Some(outputs) = &run.state.outputs {
@@ -1876,7 +2282,12 @@ impl Workbench {
                 ui.add(egui::DragValue::new(&mut self.anchor_click.y).range(0..=127)).labelled_by(label.id);
             });
             if self.editor.is_none() { ui.label("Load or compile a capability to receive this target."); }
-            if ui.add_enabled(self.editor.is_some() && !self.busy("jarvis.anchor.create"), egui::Button::new("Create and insert visual anchor")).clicked() {
+            let anchor_reason = if self.editor.is_none() {
+                "Load or compile a capability in the Editor before inserting a visual anchor."
+            } else {
+                "An anchor creation request is already in flight."
+            };
+            if ui.add_enabled(self.editor.is_some() && !self.busy("jarvis.anchor.create"), egui::Button::new("Create and insert visual anchor")).on_disabled_hover_text(anchor_reason).clicked() {
                 let key = self.anchor_key.clone();
                 self.request("jarvis.anchor.create", json!({"run_id":run_id,"observation_id":observation_id,"epoch":epoch,"crop":self.anchor_crop,"search":self.anchor_search,"click":self.anchor_click}), &key);
             }
@@ -1887,7 +2298,7 @@ impl Workbench {
         ui.heading("Discover a reusable workflow");
         ui.label("Discovery uses the configured Gemini provider and the approved native session. Review and compile its proposed capability before promotion.");
         self.target_inputs_ui(ui);
-        editable_text(
+        let discovery_task_response = editable_text(
             ui,
             "Discovery task",
             "discovery-task",
@@ -1895,6 +2306,7 @@ impl Workbench {
             65536,
             false,
         );
+        self.apply_focus(FocusTarget::DiscoveryTask, &discovery_task_response);
         editable_text(
             ui,
             "Discovery member ID",
@@ -1912,14 +2324,16 @@ impl Workbench {
             64,
             false,
         );
+        let discovery_checklist = self.discovery_readiness();
+        if let Some(target) = discovery_checklist.ui(ui) {
+            self.apply_remediation(ui.ctx(), target);
+        }
         if ui
             .add_enabled(
-                self.discovery_finished
-                    && self.run.as_ref().is_none_or(|r| r.finished)
-                    && !self.discovery_task.trim().is_empty()
-                    && !self.busy("jarvis.discovery.start"),
+                discovery_checklist.is_ready(),
                 egui::Button::new("Start discovery"),
             )
+            .on_disabled_hover_text(discovery_checklist.disabled_tooltip())
             .clicked()
         {
             match self.discovery_inputs() {
@@ -1935,6 +2349,7 @@ impl Workbench {
                 !self.discovery_finished && !self.discovery_id.is_empty(),
                 egui::Button::new("Cancel discovery"),
             )
+            .on_disabled_hover_text("No active discovery session to cancel.")
             .clicked()
         {
             let epoch = self
@@ -2013,11 +2428,17 @@ impl Workbench {
             16384,
             true,
         );
+        let key_reason = if self.key.is_empty() {
+            "Enter a Gemini API key before configuring the session credential."
+        } else {
+            "A credential configuration request is already in flight."
+        };
         if ui
             .add_enabled(
                 !self.key.is_empty() && !self.busy("jarvis.key.set"),
                 egui::Button::new("Set session credential"),
             )
+            .on_disabled_hover_text(key_reason)
             .clicked()
         {
             self.send_key();
@@ -2034,18 +2455,27 @@ impl Workbench {
         if let Some(run) = &self.run {
             ui.label(format!("Evidence directory: {}", run.evidence_dir));
         }
-        if ui
-            .add_enabled(
-                !self.run_id.is_empty() && self.run.as_ref().is_some_and(|r| r.finished),
-                egui::Button::new("Verify recorded evidence"),
-            )
-            .clicked()
-        {
-            let id = self.run_id.clone();
-            self.request("jarvis.evidence.verify", json!({"run_id":id}), &id);
-        }
+        let can_verify = !self.run_id.is_empty() && self.run.as_ref().is_some_and(|r| r.finished);
+        let verify_reason = if self.run_id.is_empty() {
+            "Select a finished run on the Run tab before verifying evidence."
+        } else {
+            "Wait for the selected run to finish before verifying evidence."
+        };
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(can_verify, egui::Button::new("Verify recorded evidence"))
+                .on_disabled_hover_text(verify_reason)
+                .clicked()
+            {
+                let id = self.run_id.clone();
+                self.request("jarvis.evidence.verify", json!({"run_id":id}), &id);
+            }
+            if !can_verify {
+                ui.small(verify_reason);
+            }
+        });
         json_view(ui, &self.evidence);
-        editable_text(
+        let export_path_response = editable_text(
             ui,
             "Export ZIP path",
             "export-path",
@@ -2053,13 +2483,17 @@ impl Workbench {
             4096,
             false,
         );
+        self.apply_focus(FocusTarget::ExportPath, &export_path_response);
+        let export_checklist = self.export_readiness();
+        if let Some(target) = export_checklist.ui(ui) {
+            self.apply_remediation(ui.ctx(), target);
+        }
         if ui
             .add_enabled(
-                !self.run_id.is_empty()
-                    && self.export_path.ends_with(".zip")
-                    && self.run.as_ref().is_some_and(|r| r.finished),
+                export_checklist.is_ready(),
                 egui::Button::new("Export evidence bundle"),
             )
+            .on_disabled_hover_text(export_checklist.disabled_tooltip())
             .clicked()
         {
             let id = self.run_id.clone();
@@ -2072,7 +2506,7 @@ impl Workbench {
         ui.separator();
         ui.heading("Offline trace inspection & replay");
         ui.label("Replay inspects recorded data without issuing native input or requesting new model output.");
-        editable_text(
+        let trace_path_response = editable_text(
             ui,
             "Trace path",
             "trace-path",
@@ -2080,16 +2514,20 @@ impl Workbench {
             4096,
             false,
         );
+        self.apply_focus(FocusTarget::TracePath, &trace_path_response);
         if ui.button("Load offline trace").clicked() {
             self.request("jarvis.trace.load", json!({"path":self.trace_path}), "");
         }
+        let replay_checklist = self.replay_readiness();
+        if let Some(target) = replay_checklist.ui(ui) {
+            self.apply_remediation(ui.ctx(), target);
+        }
         if ui
             .add_enabled(
-                self.current_compilation()
-                    && !self.capability_path.is_empty()
-                    && !self.trace_path.is_empty(),
+                replay_checklist.is_ready(),
                 egui::Button::new("Replay trace & compare final state"),
             )
+            .on_disabled_hover_text(replay_checklist.disabled_tooltip())
             .clicked()
         {
             match self.invocation() {
@@ -2942,6 +3380,439 @@ mod tests {
         assert!(!app.ready);
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
+        assert!(input.try_recv().is_err());
+    }
+
+    fn compiled_app() -> (Workbench, Receiver<Vec<u8>>, SyncSender<Message>) {
+        let (mut app, input, output) = app();
+        let source = r#"{"schema_version":1,"id":"balance","revision":"1","description":"Check balance","parameters":[],"steps":[]}"#;
+        app.source = source.into();
+        app.compiled_source = source.into();
+        app.capability_path = "examples/balance.json".into();
+        app.compiled_path = app.capability_path.clone();
+        app.digest = "a".repeat(64);
+        app.capability = Some(serde_json::from_str(source).unwrap());
+        (app, input, output)
+    }
+
+    #[test]
+    fn editor_run_readiness_checklist_transitions_and_jumps_without_dispatch() {
+        let (mut app, input, _output) = compiled_app();
+        app.tab = Tab::Editor;
+        app.capability_path.clear();
+        app.compiled_path.clear();
+        app.contract_path.clear();
+        app.run_list.desktop_owner = "run-other".into();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1400.0))
+            .build_ui_state(|ui, app| app.draw(ui), app);
+        harness.run_steps(3);
+
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Start native run")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Run readiness · 4 of 7 met")
+                .is_some()
+        );
+        assert_eq!(
+            harness
+                .query_all_by_label("Revision not registered in catalog")
+                .count(),
+            2
+        );
+        assert!(
+            harness
+                .query_by_label("Acceptance contract path is empty")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label("Desktop session owned by active run")
+                .is_some()
+        );
+
+        // One-click cross-tab remediation jumps to Run without backend dispatch.
+        harness
+            .get_by_role_and_label(Role::Button, "Open Run tab")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().tab, Tab::Run);
+        assert!(
+            input.try_recv().is_err(),
+            "remediation link must never dispatch backend requests"
+        );
+
+        // Discovery blocker jumps to Discovery tab without dispatch.
+        harness.state_mut().tab = Tab::Editor;
+        harness.state_mut().discovery_finished = false;
+        harness.run_steps(3);
+        harness
+            .get_by_role_and_label(Role::Button, "Open Discovery tab")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().tab, Tab::Discovery);
+        assert!(input.try_recv().is_err());
+
+        // Satisfying all prerequisites collapses the checklist to a single Ready summary.
+        {
+            let state = harness.state_mut();
+            state.tab = Tab::Editor;
+            state.capability_path = "examples/balance.json".into();
+            state.compiled_path = state.capability_path.clone();
+            state.contract_path = "scenarios/balance-m1001.contract.json".into();
+            state.run_list.desktop_owner.clear();
+            state.discovery_finished = true;
+        }
+        harness.run_steps(3);
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Start native run")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Run readiness · Ready (7 of 7 checks passed)")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Pre-flight verification").is_none());
+    }
+
+    #[test]
+    fn editor_promotion_readiness_and_codegen_status_label() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Editor;
+        let mut harness = harness(app);
+        harness.run_steps(3);
+
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Promote revision")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Promotion readiness · 0 of 2 met")
+                .is_some()
+        );
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Generate Go binding")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label(
+                    "Compile and register a capability revision before generating Go bindings."
+                )
+                .is_some()
+        );
+
+        let source = include_str!("../../../../examples/balance.json");
+        {
+            let state = harness.state_mut();
+            state.source = source.into();
+            state.compiled_source = source.into();
+            state.capability_path = "examples/balance.json".into();
+            state.compiled_path = state.capability_path.clone();
+            state.digest = "b".repeat(64);
+            state.capability = Some(serde_json::from_str(source).unwrap());
+        }
+        harness.run_steps(3);
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Promote revision")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Promotion readiness · Ready (2 of 2 checks passed)")
+                .is_some()
+        );
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Generate Go binding")
+                .accesskit_node()
+                .is_disabled()
+        );
+    }
+
+    #[test]
+    fn discovery_readiness_checklist_and_desktop_owner_tab_jump() {
+        let (mut app, input, _output) = app();
+        app.tab = Tab::Discovery;
+        app.run_list.desktop_owner = "run-9".into();
+        let mut harness = harness(app);
+        harness.run_steps(3);
+
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Start discovery")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Discovery readiness · 3 of 5 met")
+                .is_some()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Open Run tab")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().tab, Tab::Run);
+        assert!(input.try_recv().is_err());
+
+        {
+            let state = harness.state_mut();
+            state.tab = Tab::Discovery;
+            state.run_list.desktop_owner.clear();
+            state.discovery_task = "Check member balance".into();
+        }
+        harness.run_steps(3);
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Start discovery")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Discovery readiness · Ready (5 of 5 checks passed)")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn evidence_replay_and_export_checklists_jump_to_editor_and_run_without_dispatch() {
+        let (mut app, input, _output) = app();
+        app.tab = Tab::Evidence;
+        app.trace_path = "/tmp/recorded-trace.json".into();
+        let mut harness = harness(app);
+        harness.run_steps(3);
+
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Verify recorded evidence")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Select a finished run on the Run tab before verifying evidence.")
+                .is_some()
+        );
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Export evidence bundle")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Export readiness · 0 of 3 met")
+                .is_some()
+        );
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Replay trace & compare final state")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Replay readiness · 1 of 3 met")
+                .is_some()
+        );
+
+        // Go to Editor from Replay readiness without backend requests.
+        harness
+            .get_by_role_and_label(Role::Button, "Go to Editor")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().tab, Tab::Editor);
+        assert!(input.try_recv().is_err());
+
+        // Go to Run from Export readiness without backend requests.
+        harness.state_mut().tab = Tab::Evidence;
+        harness.run_steps(3);
+        harness
+            .get_by_role_and_label(Role::Button, "Go to Run")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().tab, Tab::Run);
+        assert!(input.try_recv().is_err());
+
+        // Satisfy both Export and Replay prerequisites.
+        let source = include_str!("../../../../examples/balance.json");
+        let mut finished_run = snapshot();
+        finished_run.finished = true;
+        {
+            let state = harness.state_mut();
+            state.tab = Tab::Evidence;
+            state.run_id = "run-1".into();
+            state.run = Some(finished_run);
+            state.export_path = "/tmp/evidence.zip".into();
+            state.source = source.into();
+            state.compiled_source = source.into();
+            state.capability_path = "examples/balance.json".into();
+            state.compiled_path = state.capability_path.clone();
+            state.digest = "c".repeat(64);
+            state.capability = Some(serde_json::from_str(source).unwrap());
+        }
+        harness.run_steps(3);
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Export evidence bundle")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Export readiness · Ready (3 of 3 checks passed)")
+                .is_some()
+        );
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Replay trace & compare final state")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Replay readiness · Ready (3 of 3 checks passed)")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn paused_takeover_filters_controls_by_action_mode_and_clears_incompatible_selection() {
+        let (mut app, input, _output) = app();
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        let mut run = snapshot();
+        run.state.phase = "paused".into();
+        run.observation = Some(
+            serde_json::from_value(json!({
+                "observation_id": "obs-paused",
+                "epoch": 3,
+                "complete": true,
+                "window": {"pid": 42, "window_id": 7, "title": "Bank", "foreground": true},
+                "nodes": [
+                    {"id": "btn-submit", "role": "button", "name": "Submit", "value": null, "enabled": true, "editable": false, "actions": ["press"]},
+                    {"id": "field-amount", "role": "text_field", "name": "Amount", "value": "10", "enabled": true, "editable": true, "actions": ["set_value"]},
+                    {"id": "label-readonly", "role": "text_field", "name": "Readonly", "value": "locked", "enabled": true, "editable": false, "actions": ["set_value"]},
+                    {"id": "btn-disabled", "role": "button", "name": "Disabled", "value": null, "enabled": false, "editable": false, "actions": ["press"]}
+                ],
+                "screenshot": {"mime_type": "image/png", "base64": "", "width": 16, "height": 16}
+            }))
+            .unwrap(),
+        );
+        app.run = Some(run);
+        let mut harness = harness(app);
+        harness.run_steps(3);
+
+        // Assisted recovery disabled status label explains opt-in.
+        assert!(
+            harness
+                .query_by_label(
+                    "Enable \"Allow assisted recovery for this invocation\" on the Editor tab before starting a run."
+                )
+                .is_some()
+        );
+        // Step 1 shows accurate compatible counts (excluding read-only and disabled controls).
+        assert!(harness.query_by_label("Step 1 · Choose action").is_some());
+        assert!(harness.query_by_label("1 pressable · 1 editable").is_some());
+        assert!(
+            harness
+                .query_by_label("Step 2 · Select compatible control (1 compatible)")
+                .is_some()
+        );
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Apply this human action")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label(
+                    "Select a compatible control in Step 2 before applying this action."
+                )
+                .is_some()
+        );
+
+        // Selecting a pressable control enables Apply; switching to Set value clears it.
+        harness.state_mut().selected_node = "btn-submit".into();
+        harness.run_steps(3);
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Apply this human action")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness.get_by_label("Set value").click();
+        harness.run_steps(3);
+        assert!(
+            harness.state().selected_node.is_empty(),
+            "switching to Set value must clear a non-editable control selection"
+        );
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Apply this human action")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        // Attempting to retain a read-only control under Set value is rejected and cleared.
+        harness.state_mut().selected_node = "label-readonly".into();
+        harness.run_steps(3);
+        assert!(harness.state().selected_node.is_empty());
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Apply this human action")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        // Empty-state guidance when zero controls match the chosen action mode.
+        harness
+            .state_mut()
+            .run
+            .as_mut()
+            .unwrap()
+            .observation
+            .as_mut()
+            .unwrap()
+            .nodes
+            .retain(|node| node.id == "label-readonly");
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("Step 2 · Select compatible control (0 compatible)")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label(
+                    "No editable controls supporting Set value were found in this capture. Switch to Press control or capture a fresh state."
+                )
+                .is_some()
+        );
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Apply this human action")
+                .accesskit_node()
+                .is_disabled()
+        );
         assert!(input.try_recv().is_err());
     }
 }
