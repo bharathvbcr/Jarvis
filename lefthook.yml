@@ -12,7 +12,7 @@ pre-commit:
     - name: gitleaks
       run: |
         if [ "${CI:-}" = "true" ]; then
-          gitleaks detect --redact --verbose
+          gitleaks detect --log-opts="HEAD" --redact --verbose
         else
           gitleaks protect --staged --redact
         fi
