@@ -61,9 +61,7 @@ fn search_labeled(harness: &mut Harness<'_, BankApp>, button: &str) {
         .get_by_role_and_label(Role::TextInput, "Member ID")
         .type_text("M-1001");
     harness.run();
-    harness
-        .get_by_role_and_label(Role::Button, button)
-        .click();
+    harness.get_by_role_and_label(Role::Button, button).click();
     if harness.state().status() == "Searching" {
         harness.run_steps(1);
     } else {

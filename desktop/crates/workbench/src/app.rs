@@ -14,6 +14,35 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 const MAX_RECORDS: usize = 4096;
+const ANCHOR_MIN_SIDE: u32 = 8;
+const ANCHOR_MAX_SIDE: u32 = 128;
+const ANCHOR_MAX_PLACEMENTS: u64 = 1_000_000;
+const ANCHOR_MAX_COMPARED_PIXELS: u64 = 64_000_000;
+const ANCHOR_DEFAULT_PADDING: u32 = 48;
+
+const AMBER_FILL: egui::Color32 = egui::Color32::from_rgb(255, 220, 195);
+const AMBER_TEXT: egui::Color32 = egui::Color32::from_rgb(110, 57, 0);
+const APPROVE_FILL: egui::Color32 = egui::Color32::from_rgb(0, 108, 74);
+const APPROVE_FILL_DISABLED: egui::Color32 = egui::Color32::from_rgb(150, 180, 170);
+const DENY_RED: egui::Color32 = egui::Color32::from_rgb(186, 26, 26);
+const PRIMARY_BLUE: egui::Color32 = egui::Color32::from_rgb(37, 99, 235);
+const PRIMARY_INDIGO: egui::Color32 = egui::Color32::from_rgb(0, 74, 198);
+const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(195, 198, 215);
+const COMPLETED_GREEN_BG: egui::Color32 = egui::Color32::from_rgb(133, 248, 196);
+const COMPLETED_GREEN_TEXT: egui::Color32 = egui::Color32::from_rgb(0, 81, 55);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnchorStep {
+    Template,
+    SearchRegion,
+    ClickAndName,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnchorDrag {
+    Crop { anchor_x: u32, anchor_y: u32 },
+    Search { anchor_x: u32, anchor_y: u32 },
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -101,6 +130,11 @@ pub struct Workbench {
     anchor_crop: PixelRect,
     anchor_search: PixelRect,
     anchor_click: PixelPoint,
+    anchor_step: AnchorStep,
+    anchor_search_dirty: bool,
+    anchor_click_dirty: bool,
+    anchor_exact_open: bool,
+    anchor_drag: Option<AnchorDrag>,
     doctor: Value,
     evidence: Value,
     export_path: String,
@@ -181,6 +215,11 @@ impl Workbench {
                 height: 256,
             },
             anchor_click: PixelPoint { x: 16, y: 16 },
+            anchor_step: AnchorStep::Template,
+            anchor_search_dirty: true,
+            anchor_click_dirty: true,
+            anchor_exact_open: false,
+            anchor_drag: None,
             doctor: Value::Null,
             evidence: Value::Null,
             export_path: String::new(),
@@ -911,8 +950,34 @@ impl Workbench {
         Ok(())
     }
 
+    fn awaiting_approval_run_ids(&self) -> Vec<String> {
+        self.run_list
+            .runs
+            .iter()
+            .filter(|r| !r.finished && r.state.phase == "awaiting_approval")
+            .map(|r| r.run_id.clone())
+            .collect()
+    }
+
+    fn review_next_approval(&mut self) {
+        let awaiting = self.awaiting_approval_run_ids();
+        let Some(first) = awaiting.first() else {
+            return;
+        };
+        let target = if self.tab == Tab::Run
+            && let Some(pos) = awaiting.iter().position(|id| id == &self.run_id)
+        {
+            awaiting[(pos + 1) % awaiting.len()].clone()
+        } else {
+            first.clone()
+        };
+        self.select_run(target);
+    }
+
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.poll(ui.ctx());
+        let awaiting_ids = self.awaiting_approval_run_ids();
+        let mut review_next = false;
         egui::Panel::top("heading").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Jarvis");
@@ -953,9 +1018,47 @@ impl Workbench {
                 ui.small(format!("{} · {}", job.original.op, job.status));
             }
         });
+        if !awaiting_ids.is_empty() {
+            egui::Panel::top("approval-triage")
+                .frame(
+                    egui::Frame::new()
+                        .fill(AMBER_FILL)
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let count = awaiting_ids.len();
+                        let noun = if count == 1 { "run" } else { "runs" };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{count} {noun} awaiting human approval · {}",
+                                awaiting_ids[0]
+                            ))
+                            .strong()
+                            .color(AMBER_TEXT),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new("Review next approval")
+                                        .fill(ui.visuals().window_fill)
+                                        .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE)),
+                                )
+                                .clicked()
+                            {
+                                review_next = true;
+                            }
+                        });
+                    });
+                });
+        }
+        if review_next {
+            self.review_next_approval();
+        }
         egui::Panel::left("navigation")
             .resizable(false)
-            .default_size(170.0)
+            .default_size(175.0)
             .show(ui, |ui| {
                 ui.add_space(16.0);
                 for (tab, label) in [
@@ -966,7 +1069,27 @@ impl Workbench {
                     (Tab::Diagnostics, "Diagnostics"),
                     (Tab::Evidence, "Evidence & replay"),
                 ] {
-                    ui.selectable_value(&mut self.tab, tab, label);
+                    if tab == Tab::Run {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.tab, tab, label);
+                            if !awaiting_ids.is_empty() {
+                                egui::Frame::new()
+                                    .fill(AMBER_FILL)
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .inner_margin(egui::Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(awaiting_ids.len().to_string())
+                                                .small()
+                                                .strong()
+                                                .color(AMBER_TEXT),
+                                        );
+                                    });
+                            }
+                        });
+                    } else {
+                        ui.selectable_value(&mut self.tab, tab, label);
+                    }
                 }
                 ui.separator();
                 ui.label("Workspace");
@@ -1418,71 +1541,183 @@ impl Workbench {
                 }
             });
             if run.state.phase == "awaiting_approval" {
-                ui.group(|ui| {
-                    ui.heading("Approval queue");
-                    ui.label(
-                        "Review the target and captured state before approving this one action.",
-                    );
-                    ui.monospace(format!(
-                        "Action {}\nObservation {}\nEpoch {}",
-                        run.pending_action_id, run.state.observation.id, run.state.epoch
-                    ));
-                    if let Some(observation) = &run.observation {
-                        ui.label(format!("Current window: {}", observation.window.title));
-                        for node in &observation.nodes {
-                            if let Some(value) = &node.value
-                                && node.role == "text_field"
-                            {
-                                ui.label(format!("{}: {}", node.name, value));
-                            }
-                        }
-                    }
-                    if let Some(capability) = &run.capability
-                        && let Some(step) = capability.steps.get(run.state.step_index)
-                    {
-                        ui.label(format!(
-                            "{} → {} · effect {}",
-                            step.kind, step.target, step.effect
-                        ));
-                    }
-                    let visual_frame_ready = run.visual_anchor().is_none() || (self.selected_record.is_none() && self.texture.as_ref().is_some_and(|(id, _)| id == &run.state.observation.id));
-                    if let Some(anchor) = run.visual_anchor() {
-                        ui.strong("Visual click · human approval required");
-                        ui.small(format!("Template SHA-256 {}", anchor.sha256));
-                        if let Some(visual) = &run.state.observation.visual {
-                            ui.label(format!("Matched crop x={} y={} width={} height={}; click offset {},{}", visual.matched.x, visual.matched.y, visual.matched.width, visual.matched.height, anchor.click.x, anchor.click.y));
-                            ui.small(format!("Reviewed sanitized frame SHA-256 {}", visual.frame_sha256));
-                            if visual_frame_ready && let Some((_, texture)) = &self.texture {
-                                let width = anchor.frame_width.max(1) as f32;
-                                let height = anchor.frame_height.max(1) as f32;
-                                let uv = egui::Rect::from_min_max(egui::pos2(visual.matched.x as f32 / width, visual.matched.y as f32 / height), egui::pos2(visual.matched.x.saturating_add(visual.matched.width) as f32 / width, visual.matched.y.saturating_add(visual.matched.height) as f32 / height));
-                                ui.add(egui::Image::new(texture).uv(uv).fit_to_exact_size(egui::vec2(anchor.width as f32 * 2.0, anchor.height as f32 * 2.0)));
-                            }
-                        }
-                        if !visual_frame_ready { ui.label("Show the latest decoded capture before approving this visual click."); }
-                        ui.label("The worker rechecks the exact pixels, geometry and input recipient after approval. Any uncertainty refuses dispatch.");
-                    }
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                idle && visual_frame_ready && run.approval("approve").is_ok(),
-                                egui::Button::new("Approve this action"),
-                            )
-                            .clicked()
-                        {
-                            control = Some(run.approval("approve"));
-                        }
-                        if ui
-                            .add_enabled(
-                                idle && run.approval("deny").is_ok(),
-                                egui::Button::new("Deny this action"),
-                            )
-                            .clicked()
-                        {
-                            control = Some(run.approval("deny"));
-                        }
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.heading("Approval queue");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let step_badge = match &run.capability {
+                                        Some(capability) if !capability.steps.is_empty() => format!(
+                                            "{} · Step {} of {}",
+                                            run.run_id,
+                                            run.state.step_index + 1,
+                                            capability.steps.len()
+                                        ),
+                                        _ => format!(
+                                            "{} · Step {}",
+                                            run.run_id,
+                                            run.state.step_index + 1
+                                        ),
+                                    };
+                                    ui.small(step_badge);
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        let visual_frame_ready = run.visual_anchor().is_none()
+                            || (self.selected_record.is_none()
+                                && self
+                                    .texture
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| id == &run.state.observation.id));
+                        let total_width = ui.available_width();
+                        let left_width = (total_width * 0.62).max(240.0);
+                        ui.horizontal_top(|ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_width, 0.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    if let Some(capability) = &run.capability
+                                        && let Some(step) =
+                                            capability.steps.get(run.state.step_index)
+                                    {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} → {} · effect {}",
+                                                step.kind, step.target, step.effect
+                                            ))
+                                            .strong(),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new("Pending action review").strong(),
+                                        );
+                                    }
+                                    ui.label(
+                                        "Review the target and captured state before approving this one action.",
+                                    );
+                                    if let Some(observation) = &run.observation {
+                                        ui.label(format!(
+                                            "Current window: {}",
+                                            observation.window.title
+                                        ));
+                                        ui.horizontal_wrapped(|ui| {
+                                            for node in &observation.nodes {
+                                                if let Some(value) = &node.value
+                                                    && node.role == "text_field"
+                                                {
+                                                    ui.label(format!("{}: {}", node.name, value));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if let Some(anchor) = run.visual_anchor() {
+                                        ui.add_space(4.0);
+                                        ui.strong("Visual click · human approval required");
+                                        if let Some(visual) = &run.state.observation.visual
+                                            && visual_frame_ready
+                                            && let Some((_, texture)) = &self.texture
+                                        {
+                                            let width = anchor.frame_width.max(1) as f32;
+                                            let height = anchor.frame_height.max(1) as f32;
+                                            let uv = egui::Rect::from_min_max(
+                                                egui::pos2(
+                                                    visual.matched.x as f32 / width,
+                                                    visual.matched.y as f32 / height,
+                                                ),
+                                                egui::pos2(
+                                                    visual.matched.x.saturating_add(
+                                                        visual.matched.width,
+                                                    ) as f32
+                                                        / width,
+                                                    visual.matched.y.saturating_add(
+                                                        visual.matched.height,
+                                                    ) as f32
+                                                        / height,
+                                                ),
+                                            );
+                                            ui.add(
+                                                egui::Image::new(texture)
+                                                    .uv(uv)
+                                                    .fit_to_exact_size(egui::vec2(
+                                                        anchor.width as f32 * 2.0,
+                                                        anchor.height as f32 * 2.0,
+                                                    )),
+                                            );
+                                            ui.small("Target crop (2.0×)");
+                                        }
+                                        if !visual_frame_ready {
+                                            ui.label("Show the latest decoded capture before approving this visual click.");
+                                        }
+                                        ui.small("The worker rechecks the exact pixels, geometry and input recipient after approval. Any uncertainty refuses dispatch.");
+                                    }
+                                },
+                            );
+                            ui.separator();
+                            ui.vertical(|ui| {
+                                let approve_enabled =
+                                    idle && visual_frame_ready && run.approval("approve").is_ok();
+                                let deny_enabled = idle && run.approval("deny").is_ok();
+                                ui.horizontal_wrapped(|ui| {
+                                    let approve_btn = egui::Button::new(
+                                        egui::RichText::new("Approve this action")
+                                            .color(egui::Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(if approve_enabled {
+                                        APPROVE_FILL
+                                    } else {
+                                        APPROVE_FILL_DISABLED
+                                    });
+                                    if ui.add_enabled(approve_enabled, approve_btn).clicked() {
+                                        control = Some(run.approval("approve"));
+                                    }
+                                    let deny_btn = egui::Button::new(
+                                        egui::RichText::new("Deny this action")
+                                            .color(DENY_RED)
+                                            .strong(),
+                                    )
+                                    .fill(ui.visuals().window_fill)
+                                    .stroke(egui::Stroke::new(1.5, DENY_RED));
+                                    if ui.add_enabled(deny_enabled, deny_btn).clicked() {
+                                        control = Some(run.approval("deny"));
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                egui::CollapsingHeader::new("Binding details")
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        ui.monospace(format!(
+                                            "Action {}\nObservation {}\nEpoch {}",
+                                            run.pending_action_id,
+                                            run.state.observation.id,
+                                            run.state.epoch
+                                        ));
+                                        if let Some(anchor) = run.visual_anchor() {
+                                            ui.small(format!("Template SHA-256 {}", anchor.sha256));
+                                            if let Some(visual) = &run.state.observation.visual {
+                                                ui.small(format!(
+                                                    "Matched crop x={} y={} width={} height={}; click offset {},{}",
+                                                    visual.matched.x,
+                                                    visual.matched.y,
+                                                    visual.matched.width,
+                                                    visual.matched.height,
+                                                    anchor.click.x,
+                                                    anchor.click.y
+                                                ));
+                                                ui.small(format!(
+                                                    "Reviewed sanitized frame SHA-256 {}",
+                                                    visual.frame_sha256
+                                                ));
+                                            }
+                                        }
+                                    });
+                            });
+                        });
                     });
-                });
             }
             if run.state.phase == "paused" {
                 ui.group(|ui| {
@@ -1691,6 +1926,10 @@ impl Workbench {
         self.selected_node.clear();
         self.human_text.clear();
         self.run_assisted = false;
+        self.anchor_step = AnchorStep::Template;
+        self.anchor_search_dirty = true;
+        self.anchor_click_dirty = true;
+        self.anchor_drag = None;
         self.next_poll = Instant::now();
         self.tab = Tab::Run;
     }
@@ -1856,31 +2095,511 @@ impl Workbench {
     }
 
     fn anchor_ui(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("Create a visual target from the latest capture").show(ui, |ui| {
-            ui.label("Coordinates are pixels in the captured image. The coordinator rejects sensitive-region overlap, invisible or uniform templates, and oversized searches. Every visual click requires a fresh human approval; no input is sent by this editor.");
-            let current = self.run.as_ref().and_then(|run| run.observation.as_ref().filter(|o| {
-                !run.finished && o.complete && o.epoch == run.state.epoch && self.snapshot_valid
-            }).map(|o| (run.run_id.clone(), o.observation_id.clone(), o.epoch, o.screenshot.width, o.screenshot.height)));
-            let Some((run_id, observation_id, epoch, width, height)) = current else {
-                ui.label("A complete current capture from an active run is required. Pause and capture the attached session before choosing an anchor.");
-                return;
-            };
-            ui.label(format!("Source {observation_id} · {width}×{height} pixels"));
-            editable_text(ui, "New visual target key", "anchor-key", &mut self.anchor_key, 96, false);
-            rect_ui(ui, "Template crop (8–128 pixels per side)", &mut self.anchor_crop, width, height);
-            rect_ui(ui, "Bounded search region", &mut self.anchor_search, width, height);
-            ui.horizontal(|ui| {
-                let label = ui.label("Click X inside template");
-                ui.add(egui::DragValue::new(&mut self.anchor_click.x).range(0..=127)).labelled_by(label.id);
-                let label = ui.label("Click Y inside template");
-                ui.add(egui::DragValue::new(&mut self.anchor_click.y).range(0..=127)).labelled_by(label.id);
-            });
-            if self.editor.is_none() { ui.label("Load or compile a capability to receive this target."); }
-            if ui.add_enabled(self.editor.is_some() && !self.busy("jarvis.anchor.create"), egui::Button::new("Create and insert visual anchor")).clicked() {
-                let key = self.anchor_key.clone();
-                self.request("jarvis.anchor.create", json!({"run_id":run_id,"observation_id":observation_id,"epoch":epoch,"crop":self.anchor_crop,"search":self.anchor_search,"click":self.anchor_click}), &key);
-            }
+        let current = self.run.as_ref().and_then(|run| {
+            run.observation
+                .as_ref()
+                .filter(|o| {
+                    !run.finished && o.complete && o.epoch == run.state.epoch && self.snapshot_valid
+                })
+                .map(|o| {
+                    (
+                        run.run_id.clone(),
+                        o.observation_id.clone(),
+                        o.epoch,
+                        o.screenshot.width,
+                        o.screenshot.height,
+                    )
+                })
         });
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Create visual target");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        anchor_stepper_ui(ui, self.anchor_step);
+                    });
+                });
+                ui.small("Coordinates are pixels in the captured image. The coordinator rejects sensitive-region overlap, invisible or uniform templates, and oversized searches. Every visual click requires a fresh human approval; no input is sent by this editor.");
+                let Some((run_id, observation_id, epoch, width, height)) = current else {
+                    ui.label("A complete current capture from an active run is required. Pause and capture the attached session before choosing an anchor.");
+                    return;
+                };
+                ui.small(format!("Source {observation_id} · {width}×{height} pixels"));
+                ui.add_space(4.0);
+                self.anchor_canvas_ui(ui, &observation_id, width, height);
+                ui.add_space(6.0);
+
+                let crop_check = validate_anchor_crop(&self.anchor_crop, width, height);
+                let search_check =
+                    validate_anchor_search(&self.anchor_crop, &self.anchor_search, width, height);
+                let click_check = validate_anchor_click(&self.anchor_crop, &self.anchor_click);
+                let key_valid =
+                    !self.anchor_key.trim().is_empty() && self.anchor_key.chars().count() <= 96;
+
+                if self.anchor_step == AnchorStep::ClickAndName {
+                    editable_text(
+                        ui,
+                        "New visual target key",
+                        "anchor-key",
+                        &mut self.anchor_key,
+                        96,
+                        false,
+                    );
+                    if self.editor.is_none() {
+                        ui.label("Load or compile a capability to receive this target.");
+                    }
+                }
+
+                let step_error = match self.anchor_step {
+                    AnchorStep::Template => crop_check.as_ref().err().cloned(),
+                    AnchorStep::SearchRegion => search_check.as_ref().err().cloned(),
+                    AnchorStep::ClickAndName => crop_check
+                        .as_ref()
+                        .err()
+                        .or_else(|| search_check.as_ref().err())
+                        .or_else(|| click_check.as_ref().err())
+                        .cloned()
+                        .or_else(|| {
+                            (!key_valid).then(|| {
+                                "Enter a target key of 1–96 characters before creating the anchor."
+                                    .to_string()
+                            })
+                        }),
+                };
+                if let Some(message) = step_error {
+                    ui.colored_label(DENY_RED, message);
+                } else if let Ok((placements, compared)) = search_check
+                    && self.anchor_step != AnchorStep::Template
+                {
+                    ui.small(format!(
+                        "Search budget: {placements} / {ANCHOR_MAX_PLACEMENTS} placements · {compared} / {ANCHOR_MAX_COMPARED_PIXELS} compared pixels"
+                    ));
+                }
+
+                ui.horizontal(|ui| {
+                    let guidance = match self.anchor_step {
+                        AnchorStep::Template => {
+                            "Drag on the capture to select the template crop (8–128 px per side)"
+                        }
+                        AnchorStep::SearchRegion => {
+                            "Drag the corners to adjust the search boundary, or keep the recommended region"
+                        }
+                        AnchorStep::ClickAndName => {
+                            "Click inside the template to confirm or move the click point, then name the target"
+                        }
+                    };
+                    ui.label(guidance);
+                    let toggle_label = if self.anchor_exact_open {
+                        "Hide exact numbers"
+                    } else {
+                        "Edit exact numbers"
+                    };
+                    if ui.button(toggle_label).clicked() {
+                        self.anchor_exact_open = !self.anchor_exact_open;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        match self.anchor_step {
+                            AnchorStep::Template => {
+                                let can_next = crop_check.is_ok();
+                                let next_btn = egui::Button::new(
+                                    egui::RichText::new("Next: Set search region")
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(PRIMARY_BLUE);
+                                if ui.add_enabled(can_next, next_btn).clicked() {
+                                    if self.anchor_search_dirty
+                                        || validate_anchor_search(
+                                            &self.anchor_crop,
+                                            &self.anchor_search,
+                                            width,
+                                            height,
+                                        )
+                                        .is_err()
+                                    {
+                                        self.anchor_search =
+                                            default_search_region(&self.anchor_crop, width, height);
+                                        self.anchor_search_dirty = false;
+                                    }
+                                    self.anchor_step = AnchorStep::SearchRegion;
+                                }
+                            }
+                            AnchorStep::SearchRegion => {
+                                let can_next = search_check.is_ok();
+                                let next_btn = egui::Button::new(
+                                    egui::RichText::new("Next: Place click")
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(PRIMARY_BLUE);
+                                if ui.add_enabled(can_next, next_btn).clicked() {
+                                    if self.anchor_click_dirty
+                                        || validate_anchor_click(
+                                            &self.anchor_crop,
+                                            &self.anchor_click,
+                                        )
+                                        .is_err()
+                                    {
+                                        self.anchor_click = default_click_point(&self.anchor_crop);
+                                        self.anchor_click_dirty = false;
+                                    }
+                                    self.anchor_step = AnchorStep::ClickAndName;
+                                }
+                                if ui.button("Back").clicked() {
+                                    self.anchor_step = AnchorStep::Template;
+                                }
+                            }
+                            AnchorStep::ClickAndName => {
+                                let can_create = self.editor.is_some()
+                                    && !self.busy("jarvis.anchor.create")
+                                    && crop_check.is_ok()
+                                    && search_check.is_ok()
+                                    && click_check.is_ok()
+                                    && key_valid;
+                                let create_btn = egui::Button::new(
+                                    egui::RichText::new("Create and insert visual anchor")
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(PRIMARY_BLUE);
+                                if ui.add_enabled(can_create, create_btn).clicked() {
+                                    let key = self.anchor_key.clone();
+                                    self.request(
+                                        "jarvis.anchor.create",
+                                        json!({
+                                            "run_id": run_id,
+                                            "observation_id": observation_id,
+                                            "epoch": epoch,
+                                            "crop": self.anchor_crop,
+                                            "search": self.anchor_search,
+                                            "click": self.anchor_click,
+                                        }),
+                                        &key,
+                                    );
+                                }
+                                if ui.button("Back").clicked() {
+                                    self.anchor_step = AnchorStep::SearchRegion;
+                                }
+                            }
+                        }
+                    });
+                });
+
+                if self.anchor_exact_open {
+                    ui.separator();
+                    match self.anchor_step {
+                        AnchorStep::Template => {
+                            let before = self.anchor_crop.clone();
+                            rect_ui(
+                                ui,
+                                "Template crop (8–128 pixels per side)",
+                                &mut self.anchor_crop,
+                                width,
+                                height,
+                            );
+                            if self.anchor_crop != before {
+                                self.anchor_search_dirty = true;
+                                self.anchor_click_dirty = true;
+                            }
+                        }
+                        AnchorStep::SearchRegion => {
+                            rect_ui(
+                                ui,
+                                "Bounded search region",
+                                &mut self.anchor_search,
+                                width,
+                                height,
+                            );
+                        }
+                        AnchorStep::ClickAndName => {
+                            let max_x = self.anchor_crop.width.saturating_sub(1);
+                            let max_y = self.anchor_crop.height.saturating_sub(1);
+                            ui.horizontal(|ui| {
+                                let label = ui.label("Click X inside template");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.anchor_click.x).range(0..=max_x),
+                                )
+                                .labelled_by(label.id);
+                                let label = ui.label("Click Y inside template");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.anchor_click.y).range(0..=max_y),
+                                )
+                                .labelled_by(label.id);
+                            });
+                        }
+                    }
+                }
+            });
+    }
+
+    fn anchor_canvas_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        observation_id: &str,
+        frame_w: u32,
+        frame_h: u32,
+    ) {
+        let fw = frame_w.max(1) as f32;
+        let fh = frame_h.max(1) as f32;
+        let max_w = ui.available_width().clamp(240.0, 680.0);
+        let scale = (max_w / fw).min(1.0);
+        let display_size = egui::vec2((fw * scale).max(64.0), (fh * scale).max(64.0));
+
+        let (rect, response) = ui.allocate_exact_size(display_size, egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+
+        if let Some((id, texture)) = &self.texture
+            && id == observation_id
+        {
+            painter.image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        } else {
+            painter.rect_filled(rect, 4.0, ui.visuals().faint_bg_color);
+            painter.rect_stroke(
+                rect,
+                4.0,
+                egui::Stroke::new(1.0, BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("Capture canvas ({frame_w}×{frame_h})"),
+                egui::FontId::proportional(13.0),
+                ui.visuals().weak_text_color(),
+            );
+        }
+
+        let to_screen = |px: u32, py: u32| -> egui::Pos2 {
+            egui::pos2(
+                rect.min.x + (px as f32 / fw) * rect.width(),
+                rect.min.y + (py as f32 / fh) * rect.height(),
+            )
+        };
+        let to_pixel = |pos: egui::Pos2| -> (u32, u32) {
+            let nx = ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            let ny = ((pos.y - rect.min.y) / rect.height().max(1.0)).clamp(0.0, 1.0);
+            (
+                (nx * frame_w as f32).round().min(frame_w as f32) as u32,
+                (ny * frame_h as f32).round().min(frame_h as f32) as u32,
+            )
+        };
+
+        // Handle pointer interaction for the active wizard step.
+        match self.anchor_step {
+            AnchorStep::Template => {
+                if response.drag_started()
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    let (px, py) = to_pixel(pos);
+                    self.anchor_drag = Some(AnchorDrag::Crop {
+                        anchor_x: px,
+                        anchor_y: py,
+                    });
+                }
+                if response.dragged()
+                    && let Some(AnchorDrag::Crop { anchor_x, anchor_y }) = self.anchor_drag
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    let (cx, cy) = to_pixel(pos);
+                    let x0 = anchor_x.min(cx).min(frame_w.saturating_sub(1));
+                    let y0 = anchor_y.min(cy).min(frame_h.saturating_sub(1));
+                    let x1 = anchor_x.max(cx).min(frame_w);
+                    let y1 = anchor_y.max(cy).min(frame_h);
+                    self.anchor_crop = PixelRect {
+                        x: x0,
+                        y: y0,
+                        width: x1.saturating_sub(x0).max(1),
+                        height: y1.saturating_sub(y0).max(1),
+                    };
+                    self.anchor_search_dirty = true;
+                    self.anchor_click_dirty = true;
+                }
+                if response.drag_stopped() {
+                    self.anchor_drag = None;
+                }
+            }
+            AnchorStep::SearchRegion => {
+                if response.drag_started()
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    let s = &self.anchor_search;
+                    let sx0 = s.x;
+                    let sy0 = s.y;
+                    let sx1 = s.x.saturating_add(s.width).min(frame_w);
+                    let sy1 = s.y.saturating_add(s.height).min(frame_h);
+                    let corners = [
+                        (to_screen(sx0, sy0), sx1, sy1),
+                        (to_screen(sx1, sy0), sx0, sy1),
+                        (to_screen(sx0, sy1), sx1, sy0),
+                        (to_screen(sx1, sy1), sx0, sy0),
+                    ];
+                    if let Some((_, opp_x, opp_y)) = corners
+                        .into_iter()
+                        .find(|(corner_pos, _, _)| corner_pos.distance(pos) <= 14.0)
+                    {
+                        self.anchor_drag = Some(AnchorDrag::Search {
+                            anchor_x: opp_x,
+                            anchor_y: opp_y,
+                        });
+                    } else {
+                        let (px, py) = to_pixel(pos);
+                        self.anchor_drag = Some(AnchorDrag::Search {
+                            anchor_x: px,
+                            anchor_y: py,
+                        });
+                    }
+                }
+                if response.dragged()
+                    && let Some(AnchorDrag::Search { anchor_x, anchor_y }) = self.anchor_drag
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    let (cx, cy) = to_pixel(pos);
+                    let x0 = anchor_x.min(cx).min(frame_w.saturating_sub(1));
+                    let y0 = anchor_y.min(cy).min(frame_h.saturating_sub(1));
+                    let x1 = anchor_x.max(cx).min(frame_w);
+                    let y1 = anchor_y.max(cy).min(frame_h);
+                    self.anchor_search = PixelRect {
+                        x: x0,
+                        y: y0,
+                        width: x1.saturating_sub(x0).max(1),
+                        height: y1.saturating_sub(y0).max(1),
+                    };
+                    self.anchor_search_dirty = false;
+                }
+                if response.drag_stopped() {
+                    self.anchor_drag = None;
+                }
+            }
+            AnchorStep::ClickAndName => {
+                if (response.clicked() || response.dragged())
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    let (px, py) = to_pixel(pos);
+                    let rel_x = px
+                        .saturating_sub(self.anchor_crop.x)
+                        .min(self.anchor_crop.width.saturating_sub(1));
+                    let rel_y = py
+                        .saturating_sub(self.anchor_crop.y)
+                        .min(self.anchor_crop.height.saturating_sub(1));
+                    self.anchor_click = PixelPoint { x: rel_x, y: rel_y };
+                    self.anchor_click_dirty = false;
+                }
+            }
+        }
+
+        // Paint search region overlay on Steps 2 and 3.
+        if self.anchor_step != AnchorStep::Template {
+            let s = &self.anchor_search;
+            let s_rect = egui::Rect::from_min_max(
+                to_screen(s.x, s.y),
+                to_screen(
+                    s.x.saturating_add(s.width).min(frame_w),
+                    s.y.saturating_add(s.height).min(frame_h),
+                ),
+            );
+            painter.rect_filled(
+                s_rect,
+                2.0,
+                egui::Color32::from_rgba_unmultiplied(0, 74, 198, 20),
+            );
+            paint_dashed_rect(&painter, s_rect, egui::Stroke::new(2.0, PRIMARY_INDIGO));
+            if self.anchor_step == AnchorStep::SearchRegion {
+                for corner in [
+                    s_rect.left_top(),
+                    s_rect.right_top(),
+                    s_rect.left_bottom(),
+                    s_rect.right_bottom(),
+                ] {
+                    let handle = egui::Rect::from_center_size(corner, egui::vec2(8.0, 8.0));
+                    painter.rect_filled(handle, 1.0, egui::Color32::WHITE);
+                    painter.rect_stroke(
+                        handle,
+                        1.0,
+                        egui::Stroke::new(1.5, PRIMARY_INDIGO),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            let badge_pos = egui::pos2(s_rect.min.x, (s_rect.min.y - 16.0).max(rect.min.y + 2.0));
+            painter.text(
+                badge_pos,
+                egui::Align2::LEFT_TOP,
+                format!("Search region ({} × {})", s.width, s.height),
+                egui::FontId::proportional(11.0),
+                PRIMARY_INDIGO,
+            );
+        }
+
+        // Paint template crop box on all steps.
+        let c = &self.anchor_crop;
+        let c_rect = egui::Rect::from_min_max(
+            to_screen(c.x, c.y),
+            to_screen(
+                c.x.saturating_add(c.width).min(frame_w),
+                c.y.saturating_add(c.height).min(frame_h),
+            ),
+        );
+        painter.rect_filled(
+            c_rect,
+            2.0,
+            egui::Color32::from_rgba_unmultiplied(37, 99, 235, 32),
+        );
+        painter.rect_stroke(
+            c_rect,
+            2.0,
+            egui::Stroke::new(2.0, PRIMARY_BLUE),
+            egui::StrokeKind::Inside,
+        );
+        if self.anchor_step == AnchorStep::Template {
+            let badge_pos = egui::pos2(c_rect.min.x, (c_rect.min.y - 16.0).max(rect.min.y + 2.0));
+            painter.text(
+                badge_pos,
+                egui::Align2::LEFT_TOP,
+                format!("Template ({} × {})", c.width, c.height),
+                egui::FontId::proportional(11.0),
+                PRIMARY_BLUE,
+            );
+        }
+
+        // Paint click crosshair on Step 3.
+        if self.anchor_step == AnchorStep::ClickAndName {
+            let click_px = c.x.saturating_add(self.anchor_click.x).min(frame_w);
+            let click_py = c.y.saturating_add(self.anchor_click.y).min(frame_h);
+            let center = to_screen(click_px, click_py);
+            let arm = 9.0;
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - arm, center.y),
+                    egui::pos2(center.x + arm, center.y),
+                ],
+                egui::Stroke::new(3.0, egui::Color32::WHITE),
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x, center.y - arm),
+                    egui::pos2(center.x, center.y + arm),
+                ],
+                egui::Stroke::new(3.0, egui::Color32::WHITE),
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - arm, center.y),
+                    egui::pos2(center.x + arm, center.y),
+                ],
+                egui::Stroke::new(1.5, DENY_RED),
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x, center.y - arm),
+                    egui::pos2(center.x, center.y + arm),
+                ],
+                egui::Stroke::new(1.5, DENY_RED),
+            );
+            painter.circle_stroke(center, 5.0, egui::Stroke::new(1.5, DENY_RED));
+        }
     }
 
     fn discovery_ui(&mut self, ui: &mut egui::Ui) {
@@ -2101,6 +2820,181 @@ impl Workbench {
         }
         json_view(ui, &self.trace);
     }
+}
+
+fn anchor_stepper_ui(ui: &mut egui::Ui, active: AnchorStep) {
+    // Rendered right-to-left inside the header's right-aligned layout, so list in reverse order.
+    let steps = [
+        (AnchorStep::ClickAndName, "3. Place click & name"),
+        (AnchorStep::SearchRegion, "2. Set search region"),
+        (AnchorStep::Template, "1. Select template"),
+    ];
+    let rank = |step: AnchorStep| match step {
+        AnchorStep::Template => 1u8,
+        AnchorStep::SearchRegion => 2u8,
+        AnchorStep::ClickAndName => 3u8,
+    };
+    let active_rank = rank(active);
+    for (idx, (step, label)) in steps.into_iter().enumerate() {
+        let step_rank = rank(step);
+        if step_rank < active_rank {
+            egui::Frame::new()
+                .fill(COMPLETED_GREEN_BG)
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("✓ {label}"))
+                            .small()
+                            .color(COMPLETED_GREEN_TEXT),
+                    );
+                });
+        } else if step_rank == active_rank {
+            egui::Frame::new()
+                .fill(PRIMARY_BLUE)
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(label)
+                            .small()
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    );
+                });
+        } else {
+            ui.label(egui::RichText::new(label).small().weak());
+        }
+        if idx + 1 < 3 {
+            ui.label(egui::RichText::new("—").small().weak());
+        }
+    }
+}
+
+fn paint_dashed_rect(painter: &egui::Painter, rect: egui::Rect, stroke: egui::Stroke) {
+    let edges = [
+        (rect.left_top(), rect.right_top()),
+        (rect.right_top(), rect.right_bottom()),
+        (rect.right_bottom(), rect.left_bottom()),
+        (rect.left_bottom(), rect.left_top()),
+    ];
+    let dash = 6.0;
+    let gap = 4.0;
+    for (a, b) in edges {
+        let delta = b - a;
+        let len = delta.length();
+        if len <= 0.0 {
+            continue;
+        }
+        let dir = delta / len;
+        let mut t = 0.0;
+        while t < len {
+            let end = (t + dash).min(len);
+            painter.line_segment([a + dir * t, a + dir * end], stroke);
+            t += dash + gap;
+        }
+    }
+}
+
+fn validate_anchor_crop(crop: &PixelRect, frame_w: u32, frame_h: u32) -> Result<(), String> {
+    if !(ANCHOR_MIN_SIDE..=ANCHOR_MAX_SIDE).contains(&crop.width)
+        || !(ANCHOR_MIN_SIDE..=ANCHOR_MAX_SIDE).contains(&crop.height)
+    {
+        return Err(format!(
+            "Template crop must be {ANCHOR_MIN_SIDE}–{ANCHOR_MAX_SIDE} pixels per side (currently {}×{}).",
+            crop.width, crop.height
+        ));
+    }
+    let right = crop.x.checked_add(crop.width);
+    let bottom = crop.y.checked_add(crop.height);
+    if right.is_none_or(|r| r > frame_w) || bottom.is_none_or(|b| b > frame_h) {
+        return Err(format!(
+            "Template crop exceeds capture bounds ({frame_w}×{frame_h})."
+        ));
+    }
+    Ok(())
+}
+
+fn default_search_region(crop: &PixelRect, frame_w: u32, frame_h: u32) -> PixelRect {
+    let crop_pixels = u64::from(crop.width.max(1)) * u64::from(crop.height.max(1));
+    let max_placements = ANCHOR_MAX_PLACEMENTS.min(ANCHOR_MAX_COMPARED_PIXELS / crop_pixels);
+    let max_span = (max_placements as f64).sqrt().floor() as u32;
+    let max_pad = max_span.saturating_sub(1) / 2;
+    let pad = ANCHOR_DEFAULT_PADDING.min(max_pad);
+
+    let x0 = crop.x.saturating_sub(pad);
+    let y0 = crop.y.saturating_sub(pad);
+    let x1 = crop
+        .x
+        .saturating_add(crop.width)
+        .saturating_add(pad)
+        .min(frame_w);
+    let y1 = crop
+        .y
+        .saturating_add(crop.height)
+        .saturating_add(pad)
+        .min(frame_h);
+    PixelRect {
+        x: x0,
+        y: y0,
+        width: x1.saturating_sub(x0).max(crop.width),
+        height: y1.saturating_sub(y0).max(crop.height),
+    }
+}
+
+fn validate_anchor_search(
+    crop: &PixelRect,
+    search: &PixelRect,
+    frame_w: u32,
+    frame_h: u32,
+) -> Result<(u64, u64), String> {
+    if search.width < crop.width || search.height < crop.height {
+        return Err("Search region must be at least as large as the template crop.".into());
+    }
+    let right = search.x.checked_add(search.width);
+    let bottom = search.y.checked_add(search.height);
+    if right.is_none_or(|r| r > frame_w) || bottom.is_none_or(|b| b > frame_h) {
+        return Err(format!(
+            "Search region exceeds capture bounds ({frame_w}×{frame_h})."
+        ));
+    }
+    let placements_x = u64::from(search.width - crop.width) + 1;
+    let placements_y = u64::from(search.height - crop.height) + 1;
+    let placements = placements_x
+        .checked_mul(placements_y)
+        .ok_or_else(|| "Search region exceeds the 1,000,000 placement limit.".to_string())?;
+    if placements > ANCHOR_MAX_PLACEMENTS {
+        return Err(format!(
+            "Search region requires {placements} placements (limit {ANCHOR_MAX_PLACEMENTS})."
+        ));
+    }
+    let template_pixels = u64::from(crop.width) * u64::from(crop.height);
+    let compared = placements
+        .checked_mul(template_pixels)
+        .ok_or_else(|| "Search region exceeds the 64,000,000 compared-pixel limit.".to_string())?;
+    if compared > ANCHOR_MAX_COMPARED_PIXELS {
+        return Err(format!(
+            "Search region requires {compared} compared pixels (limit {ANCHOR_MAX_COMPARED_PIXELS})."
+        ));
+    }
+    Ok((placements, compared))
+}
+
+fn default_click_point(crop: &PixelRect) -> PixelPoint {
+    PixelPoint {
+        x: crop.width / 2,
+        y: crop.height / 2,
+    }
+}
+
+fn validate_anchor_click(crop: &PixelRect, click: &PixelPoint) -> Result<(), String> {
+    if click.x >= crop.width || click.y >= crop.height {
+        return Err(format!(
+            "Click point ({}, {}) must lie inside the {}×{} template.",
+            click.x, click.y, crop.width, crop.height
+        ));
+    }
+    Ok(())
 }
 
 fn run_status(run: &RunSnapshot) -> String {
@@ -2943,5 +3837,279 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn triage_strip_and_sidebar_badge_appear_across_tabs_and_select_next_awaiting_run() {
+        let (mut app, input, _output) = app();
+        app.tab = Tab::Catalog;
+        app.apply_result(
+            &pending("jarvis.run.list", ""),
+            json!({
+                "runs": [
+                    {"run_id":"run-done","started_at":"2026-09-09T00:00:00Z","state":{"session_id":"s0","epoch":1,"phase":"awaiting_approval"},"finished":true,"evidence_dir":"e/0"},
+                    {"run_id":"run-042","started_at":"2026-09-09T00:01:00Z","state":{"session_id":"s1","epoch":2,"phase":"awaiting_approval"},"finished":false,"evidence_dir":"e/1"},
+                    {"run_id":"run-043","started_at":"2026-09-09T00:02:00Z","state":{"session_id":"s2","epoch":3,"phase":"awaiting_approval"},"finished":false,"evidence_dir":"e/2"}
+                ],
+                "total_runs": 3,
+                "truncated": false,
+                "desktop_owner": "run-042"
+            }),
+        )
+        .unwrap();
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label("2 runs awaiting human approval · run-042")
+                .is_some(),
+            "top triage strip must appear on Catalog tab with active awaiting count"
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Review next approval")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.state().tab == Tab::Run);
+        assert_eq!(harness.state().run_id, "run-042");
+        assert!(!harness.state().snapshot_valid);
+        let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            request["op"], "jarvis.run.get",
+            "Review next approval must fetch a fresh bound snapshot and never auto-approve"
+        );
+        assert_eq!(request["params"]["run_id"], "run-042");
+        assert!(input.try_recv().is_err());
+
+        // Clicking Review next approval while already viewing run-042 advances to run-043.
+        harness
+            .get_by_role_and_label(Role::Button, "Review next approval")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().run_id, "run-043");
+    }
+
+    #[test]
+    fn approval_card_hides_binding_details_until_expanded_and_exposes_distinct_actions() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        let mut run = snapshot();
+        run.capability = Some(
+            serde_json::from_value(json!({
+                "schema_version": 1,
+                "id": "transfer",
+                "revision": "1",
+                "description": "",
+                "parameters": [],
+                "steps": [{"id":"s1","kind":"click","target":"submit_transfer","effect":"change"}]
+            }))
+            .unwrap(),
+        );
+        app.run = Some(run);
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("click → submit_transfer · effect change")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Approve this action")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Deny this action")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label("Action run-1:confirm\nObservation obs-14\nEpoch 3")
+                .is_none(),
+            "Binding details should start collapsed"
+        );
+        harness.get_by_label("Binding details").click();
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label("Action run-1:confirm\nObservation obs-14\nEpoch 3")
+                .is_some(),
+            "Expanding Binding details should reveal bound IDs"
+        );
+    }
+
+    #[test]
+    fn anchor_wizard_geometry_and_budget_validation_enforces_workbench_bounds() {
+        use super::{
+            PixelPoint, PixelRect, default_click_point, default_search_region,
+            validate_anchor_click, validate_anchor_crop, validate_anchor_search,
+        };
+
+        let too_small = PixelRect {
+            x: 10,
+            y: 10,
+            width: 7,
+            height: 20,
+        };
+        assert!(validate_anchor_crop(&too_small, 800, 600).is_err());
+
+        let too_large = PixelRect {
+            x: 10,
+            y: 10,
+            width: 129,
+            height: 20,
+        };
+        assert!(validate_anchor_crop(&too_large, 800, 600).is_err());
+
+        // Maximum-size 128x128 crop must still auto-generate a search region within 64M compared pixels.
+        let max_crop = PixelRect {
+            x: 200,
+            y: 200,
+            width: 128,
+            height: 128,
+        };
+        assert!(validate_anchor_crop(&max_crop, 800, 600).is_ok());
+        let search = default_search_region(&max_crop, 800, 600);
+        let (placements, compared) = validate_anchor_search(&max_crop, &search, 800, 600).unwrap();
+        assert!(placements <= 1_000_000);
+        assert!(compared <= 64_000_000);
+
+        // Oversized search region for 128x128 (e.g. 500x500 -> 373*373*16384 > 64M) must be rejected.
+        let oversized = PixelRect {
+            x: 0,
+            y: 0,
+            width: 500,
+            height: 500,
+        };
+        assert!(validate_anchor_search(&max_crop, &oversized, 800, 600).is_err());
+
+        let click = default_click_point(&max_crop);
+        assert_eq!(click, PixelPoint { x: 64, y: 64 });
+        assert!(validate_anchor_click(&max_crop, &click).is_ok());
+        assert!(validate_anchor_click(&max_crop, &PixelPoint { x: 128, y: 0 }).is_err());
+    }
+
+    #[test]
+    fn anchor_wizard_guides_three_steps_auto_populates_defaults_and_preserves_back_navigation() {
+        use super::AnchorStep;
+        use crate::editor::{Document, PixelPoint, PixelRect};
+
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.anchor.create".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        let mut run = snapshot();
+        run.state.phase = "paused".into();
+        run.observation = Some(
+            serde_json::from_value(json!({
+                "observation_id": "obs-14",
+                "epoch": 3,
+                "complete": true,
+                "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                "nodes": [],
+                "screenshot": {"mime_type": "image/png", "base64": "", "width": 400, "height": 300}
+            }))
+            .unwrap(),
+        );
+        app.run = Some(run);
+        app.editor = Some(
+            Document::from_compiled_source(include_str!("../../../../examples/balance.json"))
+                .unwrap(),
+        );
+        // Invalid crop (< 8px) must block advancing from Step 1.
+        app.anchor_crop = PixelRect {
+            x: 100,
+            y: 80,
+            width: 4,
+            height: 24,
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1600.0))
+            .build_ui_state(|ui, app| app.draw(ui), app);
+        harness.run_steps(3);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Next: Set search region")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        // Set a valid crop and advance to Step 2 -> auto-populates bounded padded search region.
+        harness.state_mut().anchor_crop = PixelRect {
+            x: 100,
+            y: 80,
+            width: 40,
+            height: 24,
+        };
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Next: Set search region")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().anchor_step, AnchorStep::SearchRegion);
+        assert_eq!(
+            harness.state().anchor_search,
+            PixelRect {
+                x: 52,
+                y: 32,
+                width: 136,
+                height: 120,
+            }
+        );
+
+        // Toggle Edit exact numbers on Step 2 and customize search region.
+        harness
+            .get_by_role_and_label(Role::Button, "Edit exact numbers")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Bounded search region").is_some());
+        let custom_search = PixelRect {
+            x: 60,
+            y: 40,
+            width: 120,
+            height: 100,
+        };
+        harness.state_mut().anchor_search = custom_search.clone();
+        harness.state_mut().anchor_search_dirty = false;
+
+        // Advance to Step 3 -> auto-centers click inside crop.
+        harness
+            .get_by_role_and_label(Role::Button, "Next: Place click")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().anchor_step, AnchorStep::ClickAndName);
+        assert_eq!(harness.state().anchor_click, PixelPoint { x: 20, y: 12 });
+
+        // Step Back to Step 2 and Back to Step 1 without losing drawn regions.
+        harness.get_by_role_and_label(Role::Button, "Back").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().anchor_step, AnchorStep::SearchRegion);
+        assert_eq!(harness.state().anchor_search, custom_search);
+        harness.get_by_role_and_label(Role::Button, "Back").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().anchor_step, AnchorStep::Template);
+        assert_eq!(harness.state().anchor_search, custom_search);
+
+        // Advance forward again and submit anchor creation.
+        harness
+            .get_by_role_and_label(Role::Button, "Next: Set search region")
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().anchor_search, custom_search);
+        harness
+            .get_by_role_and_label(Role::Button, "Next: Place click")
+            .click();
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Create and insert visual anchor")
+            .click();
+        harness.run_steps(3);
+        let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(request["op"], "jarvis.anchor.create");
+        assert_eq!(request["params"]["crop"]["width"], 40);
+        assert_eq!(request["params"]["search"]["width"], 120);
+        assert_eq!(request["params"]["click"]["x"], 20);
+        assert_eq!(request["params"]["click"]["y"], 12);
     }
 }
