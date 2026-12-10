@@ -1,7 +1,7 @@
 use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor, rect_ui};
 use crate::model::{
-    Action, Capability, Control, Entry, Input, Observation, Record, RunList, RunSnapshot,
-    revision_diff,
+    Action, Capability, Control, Diagnostic, Entry, Input, Observation, Record, RunList,
+    RunSnapshot, revision_diff,
 };
 use crate::transport::{Backend, Frame, MAX_PENDING, Message, Request, Response};
 use eframe::egui;
@@ -102,6 +102,8 @@ pub struct Workbench {
     anchor_search: PixelRect,
     anchor_click: PixelPoint,
     doctor: Value,
+    diagnostic: Option<Diagnostic>,
+    doctor_refresh_needed: bool,
     evidence: Value,
     export_path: String,
     trace_path: String,
@@ -182,6 +184,8 @@ impl Workbench {
             },
             anchor_click: PixelPoint { x: 16, y: 16 },
             doctor: Value::Null,
+            diagnostic: None,
+            doctor_refresh_needed: false,
             evidence: Value::Null,
             export_path: String::new(),
             trace_path: String::new(),
@@ -523,7 +527,10 @@ impl Workbench {
                 );
             }
             match pending.op.as_str() {
-                "jarvis.doctor" => self.doctor = Value::Null,
+                "jarvis.doctor" => {
+                    self.doctor = Value::Null;
+                    self.diagnostic = None;
+                }
                 "jarvis.evidence.verify" => self.evidence = Value::Null,
                 _ => {}
             }
@@ -559,6 +566,9 @@ impl Workbench {
                 self.notice =
                     "Connected · native runs require explicit invocation and approval".into();
                 self.request("jarvis.catalog.list", json!({}), "");
+                if self.ops.contains("jarvis.doctor") {
+                    self.request("jarvis.doctor", json!({}), "");
+                }
             }
             "jarvis.catalog.list" => {
                 #[derive(Deserialize)]
@@ -854,7 +864,17 @@ impl Workbench {
                 captured.observation.screenshot.base64.clear();
                 self.displayed_observation = Some(captured.observation);
             }
-            "jarvis.doctor" => self.doctor = value,
+            "jarvis.doctor" => {
+                let diagnostic: Diagnostic = decode(value.clone())?;
+                self.diagnostic = Some(diagnostic);
+                self.doctor = value;
+                if self.doctor_refresh_needed {
+                    self.doctor_refresh_needed = false;
+                    if self.ops.contains("jarvis.doctor") && !self.busy("jarvis.doctor") {
+                        self.request("jarvis.doctor", json!({}), "");
+                    }
+                }
+            }
             "jarvis.evidence.verify" => {
                 if pending.subject != self.run_id {
                     return Err(
@@ -887,6 +907,13 @@ impl Workbench {
                     return Err("Credential was not configured.".into());
                 }
                 self.notice = "Credential configured in backend memory.".into();
+                if self.ops.contains("jarvis.doctor") {
+                    if self.busy("jarvis.doctor") {
+                        self.doctor_refresh_needed = true;
+                    } else {
+                        self.request("jarvis.doctor", json!({}), "");
+                    }
+                }
             }
             "jarvis.discovery.start" => {
                 self.discovery_id = value
@@ -934,6 +961,9 @@ impl Workbench {
                             self.backend = backend;
                             self.pending.clear();
                             self.jobs.clear();
+                            self.doctor = Value::Null;
+                            self.diagnostic = None;
+                            self.doctor_refresh_needed = false;
                             self.request(
                                 "hello",
                                 json!({"protocol":1,"host":"jarvis-workbench"}),
@@ -948,6 +978,54 @@ impl Workbench {
                 ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &self.error);
             } else {
                 ui.label(&self.notice);
+            }
+            if let Some(diagnostic) = self
+                .diagnostic
+                .as_ref()
+                .filter(|diag| diag.has_core_failures())
+            {
+                let failed_labels: Vec<String> = diagnostic
+                    .failed_core_checks()
+                    .into_iter()
+                    .map(|check| {
+                        if check.label.is_empty() {
+                            check.id.clone()
+                        } else {
+                            check.label.clone()
+                        }
+                    })
+                    .collect();
+                let summary = if failed_labels.is_empty() {
+                    "Host readiness checks failed.".to_owned()
+                } else {
+                    format!(
+                        "Host readiness: {} core check(s) failed ({})",
+                        failed_labels.len(),
+                        failed_labels.join(", ")
+                    )
+                };
+                let mut open_diagnostics = false;
+                let mut recheck = false;
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &summary);
+                        if ui.button("Open Diagnostics").clicked() {
+                            open_diagnostics = true;
+                        }
+                        if ui
+                            .add_enabled(!self.busy("jarvis.doctor"), egui::Button::new("Re-check"))
+                            .clicked()
+                        {
+                            recheck = true;
+                        }
+                    });
+                });
+                if open_diagnostics {
+                    self.tab = Tab::Diagnostics;
+                }
+                if recheck {
+                    self.request("jarvis.doctor", json!({}), "");
+                }
             }
             for job in self.jobs.values() {
                 ui.small(format!("{} · {}", job.original.op, job.status));
@@ -1886,6 +1964,48 @@ impl Workbench {
     fn discovery_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Discover a reusable workflow");
         ui.label("Discovery uses the configured Gemini provider and the approved native session. Review and compile its proposed capability before promotion.");
+        let gemini_configured = self
+            .diagnostic
+            .as_ref()
+            .is_some_and(|diag| diag.gemini_configured);
+        let gemini_detail = self
+            .diagnostic
+            .as_ref()
+            .and_then(Diagnostic::gemini_check)
+            .map(|check| check.detail.clone());
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if gemini_configured {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(30, 140, 60),
+                        "Gemini credential: configured",
+                    );
+                } else if self.diagnostic.is_some() {
+                    let msg = gemini_detail
+                        .unwrap_or_else(|| "Gemini credential is not configured.".into());
+                    ui.colored_label(
+                        egui::Color32::from_rgb(185, 115, 10),
+                        format!("Warning: {msg}"),
+                    );
+                    if ui.button("Configure Gemini key").clicked() {
+                        self.tab = Tab::Diagnostics;
+                    }
+                } else if self.busy("jarvis.doctor") {
+                    ui.label("Checking Gemini credential status…");
+                    if ui.button("Configure Gemini key").clicked() {
+                        self.tab = Tab::Diagnostics;
+                    }
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(185, 115, 10),
+                        "Warning: Gemini credential status has not been verified.",
+                    );
+                    if ui.button("Configure Gemini key").clicked() {
+                        self.tab = Tab::Diagnostics;
+                    }
+                }
+            });
+        });
         self.target_inputs_ui(ui);
         editable_text(
             ui,
@@ -1914,7 +2034,8 @@ impl Workbench {
         );
         if ui
             .add_enabled(
-                self.discovery_finished
+                gemini_configured
+                    && self.discovery_finished
                     && self.run.as_ref().is_none_or(|r| r.finished)
                     && !self.discovery_task.trim().is_empty()
                     && !self.busy("jarvis.discovery.start"),
@@ -1998,10 +2119,78 @@ impl Workbench {
 
     fn diagnostics_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Diagnostics");
-        if ui.button("Run doctor").clicked() {
+        let button_label = if self.diagnostic.is_some() {
+            "Re-check"
+        } else {
+            "Run doctor"
+        };
+        if ui
+            .add_enabled(!self.busy("jarvis.doctor"), egui::Button::new(button_label))
+            .clicked()
+        {
             self.request("jarvis.doctor", json!({}), "");
         }
-        json_view(ui, &self.doctor);
+        if let Some(diagnostic) = self.diagnostic.clone() {
+            ui.horizontal_wrapped(|ui| {
+                if diagnostic.has_core_failures() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(180, 40, 35),
+                        "Host readiness: action required",
+                    );
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(30, 140, 60),
+                        "Host readiness: ready",
+                    );
+                }
+                if !diagnostic.platform.is_empty() {
+                    ui.small(format!(
+                        "{} / {} · qualification: {}",
+                        diagnostic.platform, diagnostic.architecture, diagnostic.qualification
+                    ));
+                }
+            });
+            if diagnostic.checks.is_empty() {
+                ui.label("The backend did not return structured readiness checks. Expand Raw diagnostic JSON below.");
+            } else {
+                for check in &diagnostic.checks {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let (badge, color) = match check.status.as_str() {
+                                "pass" => ("PASS", egui::Color32::from_rgb(30, 140, 60)),
+                                "warn" => ("WARN", egui::Color32::from_rgb(185, 115, 10)),
+                                _ => ("FAIL", egui::Color32::from_rgb(180, 40, 35)),
+                            };
+                            ui.colored_label(color, format!("[{badge}]"));
+                            let title = if check.label.is_empty() {
+                                check.id.as_str()
+                            } else {
+                                check.label.as_str()
+                            };
+                            ui.strong(title);
+                            if !check.scope.is_empty() {
+                                ui.small(format!("({})", check.scope));
+                            }
+                        });
+                        if !check.detail.is_empty() {
+                            ui.label(&check.detail);
+                        }
+                        if !check.remediation.is_empty() && check.status != "pass" {
+                            ui.small(format!("Remediation: {}", check.remediation));
+                        }
+                    });
+                }
+            }
+        } else if self.busy("jarvis.doctor") {
+            ui.label("Running host readiness checks…");
+        } else {
+            ui.label("No diagnostic report yet. Click Run doctor to check host readiness.");
+        }
+        egui::CollapsingHeader::new("Raw diagnostic JSON")
+            .default_open(false)
+            .show(ui, |ui| {
+                json_view(ui, &self.doctor);
+            });
         ui.separator();
         ui.heading("Gemini credential");
         ui.label("The backend keeps this credential in memory. Sending it clears this field; request payloads and backend stderr are never logged by this workbench.");
@@ -2943,5 +3132,169 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    fn sample_diagnostic(core_ready: bool, gemini_configured: bool) -> Value {
+        json!({
+            "platform": "darwin",
+            "architecture": "arm64",
+            "gemini_configured": gemini_configured,
+            "binaries": {"broker": true, "bank": true, "verifier": true},
+            "qualification": "not_tested",
+            "gusset": "not_linked",
+            "ready": core_ready,
+            "checks": [
+                {
+                    "id": "binaries",
+                    "label": "Native binaries",
+                    "scope": "core",
+                    "status": "pass",
+                    "detail": "broker, bank, and verifier binaries are present."
+                },
+                {
+                    "id": "gusset",
+                    "label": "Policy engine (gusset)",
+                    "scope": "core",
+                    "status": "warn",
+                    "detail": "In-process policy engine is not linked in this cgo-off build.",
+                    "remediation": "This is expected for standard cgo-off builds."
+                },
+                {
+                    "id": "accessibility",
+                    "label": "Accessibility",
+                    "scope": "core",
+                    "status": if core_ready { "pass" } else { "fail" },
+                    "detail": if core_ready { "macOS Accessibility permission is granted." } else { "macOS Accessibility permission is denied." },
+                    "remediation": if core_ready { "" } else { "Open System Settings > Privacy & Security > Accessibility and enable JarvisWorkbench.app." }
+                },
+                {
+                    "id": "screen_capture",
+                    "label": "Screen capture",
+                    "scope": "core",
+                    "status": if core_ready { "pass" } else { "fail" },
+                    "detail": if core_ready { "macOS Screen Recording permission is granted." } else { "macOS Screen Recording permission is denied." },
+                    "remediation": if core_ready { "" } else { "Open System Settings > Privacy & Security > Screen & System Audio Recording and enable JarvisWorkbench.app." }
+                },
+                {
+                    "id": "gemini_credential",
+                    "label": "Gemini credential",
+                    "scope": "discovery",
+                    "status": if gemini_configured { "pass" } else { "warn" },
+                    "detail": if gemini_configured { "Gemini credential is configured." } else { "Gemini credential is not configured." },
+                    "remediation": if gemini_configured { "" } else { "Set GEMINI_API_KEY or enter a session key in Diagnostics." }
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn hello_enqueues_catalog_list_and_doctor_automatically() {
+        let (mut app, input, _output) = app();
+        app.ready = false;
+        app.ops.clear();
+        app.apply_result(
+            &pending("hello", ""),
+            json!({"protocol": 1, "ops": ["jarvis.catalog.list", "jarvis.doctor"]}),
+        )
+        .unwrap();
+        let first: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        let second: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(first["op"], "jarvis.catalog.list");
+        assert_eq!(second["op"], "jarvis.doctor");
+        assert!(app.tab == Tab::Catalog);
+    }
+
+    #[test]
+    fn readiness_banner_surfaces_core_failures_and_opens_structured_diagnostics() {
+        let (mut app, _input, _output) = app();
+        app.ops.insert("jarvis.doctor".into());
+        app.tab = Tab::Catalog;
+        app.apply_result(
+            &pending("jarvis.doctor", ""),
+            sample_diagnostic(false, false),
+        )
+        .unwrap();
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label(
+                    "Host readiness: 2 core check(s) failed (Accessibility, Screen capture)"
+                )
+                .is_some()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Open Diagnostics")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.state().tab == Tab::Diagnostics);
+        assert!(
+            harness
+                .query_by_label("Host readiness: action required")
+                .is_some()
+        );
+        assert!(harness.query_by_label("[PASS]").is_some());
+        assert_eq!(harness.query_all_by_label("[WARN]").count(), 2);
+        assert_eq!(harness.query_all_by_label("[FAIL]").count(), 2);
+        assert!(
+            harness
+                .query_by_label("Remediation: Open System Settings > Privacy & Security > Accessibility and enable JarvisWorkbench.app.")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Raw diagnostic JSON").is_some());
+    }
+
+    #[test]
+    fn discovery_gates_on_gemini_credential_and_key_set_refreshes_doctor() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.doctor".into());
+        app.tab = Tab::Discovery;
+        app.discovery_task = "Extract member balance".into();
+        app.apply_result(
+            &pending("jarvis.doctor", ""),
+            sample_diagnostic(true, false),
+        )
+        .unwrap();
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Start discovery")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Configure Gemini key")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().tab == Tab::Diagnostics);
+
+        harness
+            .state_mut()
+            .apply_result(&pending("jarvis.key.set", ""), json!({"configured": true}))
+            .unwrap();
+        let refresh: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(refresh["op"], "jarvis.doctor");
+
+        harness.state_mut().pending.clear();
+        harness
+            .state_mut()
+            .apply_result(&pending("jarvis.doctor", ""), sample_diagnostic(true, true))
+            .unwrap();
+        harness.state_mut().tab = Tab::Discovery;
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label("Gemini credential: configured")
+                .is_some()
+        );
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Start discovery")
+                .accesskit_node()
+                .is_disabled()
+        );
     }
 }

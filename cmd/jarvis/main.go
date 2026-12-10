@@ -120,6 +120,7 @@ func run() (err error) {
 	yolo := f.Bool("yolo", false, "replay/discover: agent yolo mode (also JARVIS_AGENT_MODE=yolo); with --events, answer gates with NDJSON controls on stdin; the run is recorded as agent-operated")
 	gateTimeout := f.Duration("gate-timeout", 5*time.Minute, "replay/discover --events --yolo: how long a gate waits for an answer before the run is cancelled")
 	exportPath := f.String("export", "", "replay/discover: write the finished run's evidence to this .zip")
+	requireGemini := f.Bool("require-gemini", false, "doctor: exit non-zero when Gemini credential is not configured")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -236,6 +237,9 @@ func run() (err error) {
 	} else if *yolo || *exportPath != "" {
 		return &exitError{code: exitUsage, err: errors.New("--yolo and --export apply to replay and discover; use jarvis call --yolo for operations")}
 	}
+	if *requireGemini && command != "doctor" {
+		return &exitError{code: exitUsage, err: errors.New("--require-gemini applies only to doctor")}
+	}
 	a, err := app.New(ctx, app.Config{Root: absRoot, Broker: *broker, Verifier: *verifier, Bank: *bank, Operator: operatorFor(mode)})
 	if err != nil {
 		return err
@@ -252,7 +256,14 @@ func run() (err error) {
 		_, _ = drainGussetLogs(os.Stderr)
 		return err
 	case "doctor":
-		return output(doctorReport{Diagnostic: a.Doctor(ctx), Log: currentLogStatus()})
+		diag := a.Doctor(ctx)
+		if err := output(doctorReport{Diagnostic: diag, Log: currentLogStatus()}); err != nil {
+			return err
+		}
+		if !diag.Ready || (*requireGemini && !diag.GeminiConfigured) {
+			return &exitError{code: exitFailed}
+		}
+		return nil
 	case "compile":
 		p, err := a.Compile(*capability)
 		if err != nil {

@@ -669,17 +669,19 @@ func (a *App) Wait(ctx context.Context, id string) (RunView, error) {
 }
 
 type Diagnostic struct {
-	Platform         string          `json:"platform"`
-	Architecture     string          `json:"architecture"`
-	Broker           json.RawMessage `json:"broker,omitempty"`
-	Error            string          `json:"error,omitempty"`
-	GeminiConfigured bool            `json:"gemini_configured"`
-	Binaries         map[string]bool `json:"binaries"`
-	Qualification    string          `json:"qualification"`
+	Platform         string            `json:"platform"`
+	Architecture     string            `json:"architecture"`
+	Broker           json.RawMessage   `json:"broker,omitempty"`
+	Error            string            `json:"error,omitempty"`
+	GeminiConfigured bool              `json:"gemini_configured"`
+	Binaries         map[string]bool   `json:"binaries"`
+	Qualification    string            `json:"qualification"`
 	// Gusset is the in-process Rust policy engine: "ok", "not_linked" (a
 	// cgo-off build, which is what `dev build` ships), or the failure. A
 	// not_linked engine is a fact about the build, not a fault.
-	Gusset string `json:"gusset"`
+	Gusset string            `json:"gusset"`
+	Ready  bool              `json:"ready"`
+	Checks []DiagnosticCheck `json:"checks"`
 }
 
 // gussetStatus renders the result of gussetcheck.SelfTest for the doctor report.
@@ -708,7 +710,7 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	c, err := a.broker()
 	if err != nil {
 		d.Error = err.Error()
-		return d
+		return finalizeDiagnostic(d)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -716,5 +718,5 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	if err != nil {
 		d.Error = err.Error()
 	}
-	return d
+	return finalizeDiagnostic(d)
 }
