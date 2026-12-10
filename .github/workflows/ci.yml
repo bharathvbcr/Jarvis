@@ -38,6 +38,9 @@ env:
   # DevCouncil's rust/ is different: its own rust-toolchain.toml wins there and
   # is installed in its own step below.
   RUST_TOOLCHAIN: "1.100.0"
+  # Disable incremental compilation in CI so target/ directories do not
+  # accumulate large incremental/ artifacts that bloat the cache.
+  CARGO_INCREMENTAL: "0"
 
 # Actions are pinned by commit SHA, with the tag beside each. A tag is a
 # reference its owner can move. Both halves were checked against the actions'
@@ -74,10 +77,12 @@ jobs:
           persist-credentials: false
 
       # go.mod names the release, so this file cannot drift from it.
+      # Caching is deferred until after `Pinned upstreams` clones Manvi,
+      # DevCouncil, and gusset so upstream go.sum files are included in the key.
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
-          cache-dependency-path: go.sum
+          cache: false
 
       # No marketplace action for Rust: both runner images ship rustup, and an
       # action here would be a supply-chain dependency bought for two lines.
@@ -93,6 +98,22 @@ jobs:
       # repositories are public, so no token is involved.
       - name: Pinned upstreams
         run: go run ./cmd/dev bootstrap
+
+      - name: Go cache paths
+        id: go-env
+        run: |
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "goversion=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Go build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go-env.outputs.gomodcache }}
+            ${{ steps.go-env.outputs.gocache }}
+          key: go-${{ runner.os }}-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('go.sum', 'upstream.lock.json', '.local/upstream/**/go.sum') }}
+          restore-keys: go-${{ runner.os }}-${{ steps.go-env.outputs.goversion }}-
 
       # DevCouncil's rust/ and its gusset engine build under the rust-toolchain.toml
       # at DevCouncil's root, and rustup resolves that file from the working
@@ -110,27 +131,61 @@ jobs:
       # empty, which is no checkout at all. The upstreams gitignore target/, so a
       # restore does not dirty them.
       #
-      # Keyed on the lock and desktop's lockfile. restore-keys deliberately lets
-      # a pin bump start from the previous build, so cargo recompiles what changed
-      # instead of everything. The cache's size, its hit rate and whether the
-      # three target directories fit the repository's quota beside the other leg
-      # are all unmeasured; when they do not fit, the oldest entries are evicted
-      # and a run is merely cold.
+      # Keyed on both active Rust toolchains (RUST_TOOLCHAIN and DevCouncil's
+      # rust-toolchain.toml) plus the upstream lock and desktop's lockfile.
+      # restore-keys keeps both toolchain identifiers so a toolchain bump never
+      # restores incompatible target artifacts, while lockfile or pin bumps
+      # under matching toolchains still start from the previous build.
+      #
+      # Only ~/.cargo/registry/index, ~/.cargo/registry/cache, and ~/.cargo/git/db
+      # are cached (excluding unpacked ~/.cargo/registry/src and
+      # ~/.cargo/git/checkouts trees). On cache misses, the post-test step below
+      # prunes any incremental/ or doc/ directories inside the cached target/
+      # trees and logs per-path disk usage (du -sh) before cache save.
       - name: Cache Rust build
+        id: rust-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             desktop/target
             .local/upstream/Manvi/native/target
             .local/upstream/DevCouncil/rust/target
             .local/upstream/DevCouncil/rust/gusset-engine/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('upstream.lock.json', 'desktop/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('.local/upstream/DevCouncil/rust-toolchain.toml') }}-${{ hashFiles('upstream.lock.json', 'desktop/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('.local/upstream/DevCouncil/rust-toolchain.toml') }}-
 
       # A runner is not shared with other sessions, so the first green run's
       # duration here is the first timing of this gate that is not mostly queue
       # wait. Use it to replace the job timeout above.
       - name: Test plan
         run: go run ./cmd/dev test
+
+      - name: Prune and measure Rust cache
+        if: success() && steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          for target_dir in \
+            desktop/target \
+            .local/upstream/Manvi/native/target \
+            .local/upstream/DevCouncil/rust/target \
+            .local/upstream/DevCouncil/rust/gusset-engine/target; do
+            if [ -d "$target_dir" ]; then
+              find "$target_dir" -type d \( -name incremental -o -name doc \) -prune -exec rm -rf {} +
+            fi
+          done
+          for cache_path in \
+            "$HOME/.cargo/registry/index" \
+            "$HOME/.cargo/registry/cache" \
+            "$HOME/.cargo/git/db" \
+            desktop/target \
+            .local/upstream/Manvi/native/target \
+            .local/upstream/DevCouncil/rust/target \
+            .local/upstream/DevCouncil/rust/gusset-engine/target; do
+            if [ -e "$cache_path" ]; then
+              du -sh "$cache_path"
+            else
+              printf '0\t%s (not present)\n' "$cache_path"
+            fi
+          done
