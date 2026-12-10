@@ -1,7 +1,7 @@
-use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor, rect_ui};
+use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor, rect_ui, rect_ui_bounded};
 use crate::model::{
-    Action, Capability, Control, Entry, Input, Observation, Record, RunList, RunSnapshot,
-    revision_diff,
+    Action, Bounds, Capability, Control, Entry, Input, Observation, Record, RunList, RunSnapshot,
+    Window, revision_diff,
 };
 use crate::transport::{Backend, Frame, MAX_PENDING, Message, Request, Response};
 use eframe::egui;
@@ -14,6 +14,16 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 const MAX_RECORDS: usize = 4096;
+const ANCHOR_MIN_SIDE: u32 = 8;
+const ANCHOR_MAX_SIDE: u32 = 128;
+const ANCHOR_SEARCH_PAD: u32 = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CaptureTool {
+    Crop,
+    Search,
+    Click,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -101,6 +111,11 @@ pub struct Workbench {
     anchor_crop: PixelRect,
     anchor_search: PixelRect,
     anchor_click: PixelPoint,
+    capture_tool: CaptureTool,
+    capture_drag_origin: Option<egui::Pos2>,
+    show_a11y_overlay: bool,
+    #[cfg(test)]
+    last_capture_rect: Option<egui::Rect>,
     doctor: Value,
     evidence: Value,
     export_path: String,
@@ -181,6 +196,11 @@ impl Workbench {
                 height: 256,
             },
             anchor_click: PixelPoint { x: 16, y: 16 },
+            capture_tool: CaptureTool::Crop,
+            capture_drag_origin: None,
+            show_a11y_overlay: false,
+            #[cfg(test)]
+            last_capture_rect: None,
             doctor: Value::Null,
             evidence: Value::Null,
             export_path: String::new(),
@@ -1686,6 +1706,7 @@ impl Workbench {
         self.selected_record = None;
         self.texture = None;
         self.displayed_observation = None;
+        self.capture_drag_origin = None;
         self.evidence = Value::Null;
         self.control_pending = None;
         self.selected_node.clear();
@@ -1810,54 +1831,327 @@ impl Workbench {
     }
 
     fn frame_ui(&mut self, ui: &mut egui::Ui) {
-        let observation = self.displayed_observation.as_ref().or_else(|| {
-            if self.selected_record.is_none() {
-                self.run.as_ref().and_then(|r| r.observation.as_ref())
-            } else {
-                None
-            }
-        });
-        if let Some(observation) = observation {
-            ui.heading("Sanitized native capture");
-            ui.label(format!(
-                "{} · epoch {} · {}",
-                observation.observation_id,
-                observation.epoch,
-                if observation.complete {
-                    "complete"
+        let obs_snapshot = {
+            let observation = self.displayed_observation.as_ref().or_else(|| {
+                if self.selected_record.is_none() {
+                    self.run.as_ref().and_then(|r| r.observation.as_ref())
                 } else {
-                    "incomplete"
-                }
-            ));
-            if let Some((id, texture)) = &self.texture
-                && id == &observation.observation_id
-            {
-                ui.add(egui::Image::new(texture).fit_to_exact_size(
-                    texture.size_vec2() * (ui.available_width() / texture.size_vec2().x).min(1.0),
-                ));
-            } else {
-                ui.label("No decoded screenshot is available for this observation.");
-            }
-            if !self.image_error.is_empty() {
-                ui.label(&self.image_error);
-            }
-            egui::CollapsingHeader::new("Accessibility tree").show(ui, |ui| {
-                for node in &observation.nodes {
-                    ui.label(format!(
-                        "{} · {} · {} · {}",
-                        node.id,
-                        node.role,
-                        node.name,
-                        node.value.as_deref().unwrap_or("")
-                    ));
+                    None
                 }
             });
+            observation.map(|o| {
+                let visual_match = self.run.as_ref().and_then(|run| {
+                    (run.state.observation.id == o.observation_id)
+                        .then(|| run.state.observation.visual.as_ref().map(|v| v.matched.clone()))
+                        .flatten()
+                });
+                (
+                    o.observation_id.clone(),
+                    o.epoch,
+                    o.complete,
+                    o.screenshot.width,
+                    o.screenshot.height,
+                    o.window.clone(),
+                    visual_match,
+                    o.nodes.clone(),
+                )
+            })
+        };
+        let Some((obs_id, epoch, complete, img_w, img_h, window, visual_match, nodes)) =
+            obs_snapshot
+        else {
+            return;
+        };
+        ui.heading("Sanitized native capture");
+        ui.label(format!(
+            "{obs_id} · epoch {epoch} · {}",
+            if complete { "complete" } else { "incomplete" }
+        ));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Capture tool:");
+            ui.selectable_value(&mut self.capture_tool, CaptureTool::Crop, "Template crop");
+            ui.selectable_value(
+                &mut self.capture_tool,
+                CaptureTool::Search,
+                "Search region",
+            );
+            ui.selectable_value(&mut self.capture_tool, CaptureTool::Click, "Click point");
+            ui.separator();
+            ui.checkbox(&mut self.show_a11y_overlay, "Accessibility bounds overlay");
+        });
+        let texture = self
+            .texture
+            .as_ref()
+            .filter(|(id, _)| id == &obs_id)
+            .map(|(_, t)| t.clone());
+        if let Some(texture) = texture {
+            let tex_size = texture.size_vec2();
+            let scale = if tex_size.x > 0.0 {
+                (ui.available_width().max(1.0) / tex_size.x).min(1.0)
+            } else {
+                1.0
+            };
+            let display_size = tex_size * scale;
+            let response = ui.add(
+                egui::Image::new(&texture)
+                    .fit_to_exact_size(display_size)
+                    .sense(egui::Sense::click_and_drag()),
+            );
+            let image_rect = response.rect;
+            #[cfg(test)]
+            {
+                self.last_capture_rect = Some(image_rect);
+            }
+            if img_w > 0 && img_h > 0 && image_rect.width() > 0.0 && image_rect.height() > 0.0 {
+                match self.capture_tool {
+                    CaptureTool::Crop => {
+                        if response.drag_started() {
+                            self.capture_drag_origin = ui
+                                .input(|i| i.pointer.press_origin())
+                                .or_else(|| response.interact_pointer_pos());
+                        }
+                        if (response.dragged() || response.drag_stopped())
+                            && let (Some(start), Some(current)) =
+                                (self.capture_drag_origin, response.interact_pointer_pos())
+                        {
+                            let raw = drag_to_pixel_rect(start, current, image_rect, img_w, img_h);
+                            self.anchor_crop = clamp_crop_rect(raw, img_w, img_h);
+                            self.anchor_click = clamp_click_point(
+                                PixelPoint {
+                                    x: self.anchor_crop.width / 2,
+                                    y: self.anchor_crop.height / 2,
+                                },
+                                &self.anchor_crop,
+                            );
+                            self.anchor_search = auto_pad_search(&self.anchor_crop, img_w, img_h);
+                        }
+                        if response.drag_stopped() {
+                            self.capture_drag_origin = None;
+                        }
+                    }
+                    CaptureTool::Search => {
+                        if response.drag_started() {
+                            self.capture_drag_origin = ui
+                                .input(|i| i.pointer.press_origin())
+                                .or_else(|| response.interact_pointer_pos());
+                        }
+                        if (response.dragged() || response.drag_stopped())
+                            && let (Some(start), Some(current)) =
+                                (self.capture_drag_origin, response.interact_pointer_pos())
+                        {
+                            let raw = drag_to_pixel_rect(start, current, image_rect, img_w, img_h);
+                            self.anchor_search = clamp_search_rect(raw, img_w, img_h);
+                        }
+                        if response.drag_stopped() {
+                            self.capture_drag_origin = None;
+                        }
+                    }
+                    CaptureTool::Click => {
+                        self.capture_drag_origin = None;
+                        if (response.clicked() || response.dragged())
+                            && let Some(pos) = response.interact_pointer_pos()
+                        {
+                            let (px, py) = screen_to_image_pixel(pos, image_rect, img_w, img_h);
+                            self.anchor_click = clamp_click_point(
+                                PixelPoint {
+                                    x: px.saturating_sub(self.anchor_crop.x),
+                                    y: py.saturating_sub(self.anchor_crop.y),
+                                },
+                                &self.anchor_crop,
+                            );
+                        }
+                    }
+                }
+
+                let painter = ui.painter_at(image_rect);
+                let mut hovered_node_label = None;
+                let mut a11y_geometry_missing = false;
+                if self.show_a11y_overlay {
+                    if window.valid_geometry().is_some() {
+                        let mapped_nodes: Vec<_> = nodes
+                            .iter()
+                            .filter_map(|node| {
+                                let bounds = node.bounds.as_ref()?;
+                                let img_box =
+                                    node_bounds_to_image_rect(bounds, &window, img_w, img_h)?;
+                                let screen_box = image_frect_to_screen(
+                                    img_box, image_rect, img_w, img_h,
+                                );
+                                Some((node, screen_box))
+                            })
+                            .collect();
+                        let hovered_id = response.hover_pos().and_then(|hover| {
+                            mapped_nodes
+                                .iter()
+                                .filter(|(_, rect)| rect.contains(hover))
+                                .min_by(|(_, a), (_, b)| {
+                                    a.area()
+                                        .partial_cmp(&b.area())
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .map(|(node, _)| node.id.as_str())
+                        });
+                        for (node, rect) in &mapped_nodes {
+                            let is_hovered = hovered_id == Some(node.id.as_str());
+                            let is_selected =
+                                !self.selected_node.is_empty() && self.selected_node == node.id;
+                            let (fill, stroke) = if is_selected {
+                                (
+                                    egui::Color32::from_rgba_unmultiplied(255, 196, 0, 40),
+                                    egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 196, 0)),
+                                )
+                            } else if is_hovered {
+                                hovered_node_label =
+                                    Some(format!("{}: {} [{}]", node.role, node.name, node.id));
+                                (
+                                    egui::Color32::from_rgba_unmultiplied(64, 180, 255, 45),
+                                    egui::Stroke::new(2.0, egui::Color32::from_rgb(64, 180, 255)),
+                                )
+                            } else {
+                                (
+                                    egui::Color32::TRANSPARENT,
+                                    egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgba_unmultiplied(64, 156, 255, 140),
+                                    ),
+                                )
+                            };
+                            painter.rect(
+                                *rect,
+                                0.0,
+                                fill,
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    } else {
+                        a11y_geometry_missing = true;
+                    }
+                }
+
+                // Search region overlay (amber)
+                if self.anchor_search.width > 0 && self.anchor_search.height > 0 {
+                    let search_rect =
+                        image_rect_to_screen(&self.anchor_search, image_rect, img_w, img_h);
+                    painter.rect(
+                        search_rect,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(245, 166, 35, 24),
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(245, 166, 35)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                // Template crop overlay (green)
+                if self.anchor_crop.width > 0 && self.anchor_crop.height > 0 {
+                    let crop_rect =
+                        image_rect_to_screen(&self.anchor_crop, image_rect, img_w, img_h);
+                    painter.rect(
+                        crop_rect,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(0, 190, 120, 32),
+                        egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 190, 120)),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    // Click point crosshair inside crop (red with dark halo)
+                    let clamped_click =
+                        clamp_click_point(self.anchor_click.clone(), &self.anchor_crop);
+                    let click_pos = image_point_to_screen(
+                        self.anchor_crop.x.saturating_add(clamped_click.x),
+                        self.anchor_crop.y.saturating_add(clamped_click.y),
+                        image_rect,
+                        img_w,
+                        img_h,
+                    );
+                    let arm = 7.0;
+                    let outer =
+                        egui::Stroke::new(3.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 200));
+                    let inner = egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 80, 60));
+                    for stroke in [outer, inner] {
+                        painter.line_segment(
+                            [
+                                egui::pos2(click_pos.x - arm, click_pos.y),
+                                egui::pos2(click_pos.x + arm, click_pos.y),
+                            ],
+                            stroke,
+                        );
+                        painter.line_segment(
+                            [
+                                egui::pos2(click_pos.x, click_pos.y - arm),
+                                egui::pos2(click_pos.x, click_pos.y + arm),
+                            ],
+                            stroke,
+                        );
+                    }
+                    painter.circle_stroke(click_pos, 3.5, inner);
+                }
+
+                // Active visual match overlay (magenta)
+                if let Some(matched) = &visual_match
+                    && matched.width > 0
+                    && matched.height > 0
+                {
+                    let match_rect = image_rect_to_screen(matched, image_rect, img_w, img_h);
+                    painter.rect(
+                        match_rect,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(220, 60, 220, 36),
+                        egui::Stroke::new(2.5, egui::Color32::from_rgb(220, 60, 220)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                if a11y_geometry_missing {
+                    ui.small(
+                        "Accessibility bounds overlay skipped: window bounds or scale unavailable for this capture.",
+                    );
+                }
+                if let Some(label) = hovered_node_label {
+                    ui.small(format!("Hovered node: {label}"));
+                }
+            }
+            ui.small(format!(
+                "Crop ({}, {}) {}×{} · Search ({}, {}) {}×{} · Click ({}, {})",
+                self.anchor_crop.x,
+                self.anchor_crop.y,
+                self.anchor_crop.width,
+                self.anchor_crop.height,
+                self.anchor_search.x,
+                self.anchor_search.y,
+                self.anchor_search.width,
+                self.anchor_search.height,
+                self.anchor_click.x,
+                self.anchor_click.y,
+            ));
+        } else {
+            ui.label("No decoded screenshot is available for this observation.");
         }
+        if !self.image_error.is_empty() {
+            ui.label(&self.image_error);
+        }
+        egui::CollapsingHeader::new("Accessibility tree").show(ui, |ui| {
+            for node in &nodes {
+                let text = format!(
+                    "{} · {} · {} · {}",
+                    node.id,
+                    node.role,
+                    node.name,
+                    node.value.as_deref().unwrap_or("")
+                );
+                if ui
+                    .selectable_label(self.selected_node == node.id, text)
+                    .clicked()
+                {
+                    self.selected_node = node.id.clone();
+                }
+            }
+        });
     }
 
     fn anchor_ui(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Create a visual target from the latest capture").show(ui, |ui| {
-            ui.label("Coordinates are pixels in the captured image. The coordinator rejects sensitive-region overlap, invisible or uniform templates, and oversized searches. Every visual click requires a fresh human approval; no input is sent by this editor.");
+            ui.label("Coordinates are pixels in the captured image. Drag on the capture above or refine the numeric values below. The coordinator rejects sensitive-region overlap, invisible or uniform templates, and oversized searches. Every visual click requires a fresh human approval; no input is sent by this editor.");
             let current = self.run.as_ref().and_then(|run| run.observation.as_ref().filter(|o| {
                 !run.finished && o.complete && o.epoch == run.state.epoch && self.snapshot_valid
             }).map(|o| (run.run_id.clone(), o.observation_id.clone(), o.epoch, o.screenshot.width, o.screenshot.height)));
@@ -1867,13 +2161,26 @@ impl Workbench {
             };
             ui.label(format!("Source {observation_id} · {width}×{height} pixels"));
             editable_text(ui, "New visual target key", "anchor-key", &mut self.anchor_key, 96, false);
-            rect_ui(ui, "Template crop (8–128 pixels per side)", &mut self.anchor_crop, width, height);
+            rect_ui_bounded(
+                ui,
+                "Template crop (8–128 pixels per side)",
+                &mut self.anchor_crop,
+                width,
+                height,
+                ANCHOR_MIN_SIDE,
+                ANCHOR_MAX_SIDE,
+            );
+            self.anchor_crop = clamp_crop_rect(self.anchor_crop.clone(), width, height);
             rect_ui(ui, "Bounded search region", &mut self.anchor_search, width, height);
+            self.anchor_search = clamp_search_rect(self.anchor_search.clone(), width, height);
+            let max_click_x = self.anchor_crop.width.saturating_sub(1);
+            let max_click_y = self.anchor_crop.height.saturating_sub(1);
+            self.anchor_click = clamp_click_point(self.anchor_click.clone(), &self.anchor_crop);
             ui.horizontal(|ui| {
                 let label = ui.label("Click X inside template");
-                ui.add(egui::DragValue::new(&mut self.anchor_click.x).range(0..=127)).labelled_by(label.id);
+                ui.add(egui::DragValue::new(&mut self.anchor_click.x).range(0..=max_click_x)).labelled_by(label.id);
                 let label = ui.label("Click Y inside template");
-                ui.add(egui::DragValue::new(&mut self.anchor_click.y).range(0..=127)).labelled_by(label.id);
+                ui.add(egui::DragValue::new(&mut self.anchor_click.y).range(0..=max_click_y)).labelled_by(label.id);
             });
             if self.editor.is_none() { ui.label("Load or compile a capability to receive this target."); }
             if ui.add_enabled(self.editor.is_some() && !self.busy("jarvis.anchor.create"), egui::Button::new("Create and insert visual anchor")).clicked() {
@@ -2101,6 +2408,194 @@ impl Workbench {
         }
         json_view(ui, &self.trace);
     }
+}
+
+fn screen_to_image_pos(
+    pos: egui::Pos2,
+    image_rect: egui::Rect,
+    img_w: u32,
+    img_h: u32,
+) -> (f32, f32) {
+    let u = ((pos.x - image_rect.min.x) / image_rect.width()).clamp(0.0, 1.0);
+    let v = ((pos.y - image_rect.min.y) / image_rect.height()).clamp(0.0, 1.0);
+    (u * img_w as f32, v * img_h as f32)
+}
+
+fn screen_to_image_pixel(
+    pos: egui::Pos2,
+    image_rect: egui::Rect,
+    img_w: u32,
+    img_h: u32,
+) -> (u32, u32) {
+    let (fx, fy) = screen_to_image_pos(pos, image_rect, img_w, img_h);
+    (
+        (fx.floor() as u32).min(img_w.saturating_sub(1)),
+        (fy.floor() as u32).min(img_h.saturating_sub(1)),
+    )
+}
+
+fn drag_to_pixel_rect(
+    start: egui::Pos2,
+    end: egui::Pos2,
+    image_rect: egui::Rect,
+    img_w: u32,
+    img_h: u32,
+) -> PixelRect {
+    let (x0, y0) = screen_to_image_pos(start, image_rect, img_w, img_h);
+    let (x1, y1) = screen_to_image_pos(end, image_rect, img_w, img_h);
+    let min_x = x0.min(x1).floor() as u32;
+    let min_y = y0.min(y1).floor() as u32;
+    let max_x = x0.max(x1).ceil() as u32;
+    let max_y = y0.max(y1).ceil() as u32;
+    PixelRect {
+        x: min_x,
+        y: min_y,
+        width: max_x.saturating_sub(min_x).max(1),
+        height: max_y.saturating_sub(min_y).max(1),
+    }
+}
+
+fn clamp_crop_rect(rect: PixelRect, img_w: u32, img_h: u32) -> PixelRect {
+    let min_w = ANCHOR_MIN_SIDE.min(img_w.max(1));
+    let max_w = ANCHOR_MAX_SIDE.min(img_w.max(1)).max(min_w);
+    let min_h = ANCHOR_MIN_SIDE.min(img_h.max(1));
+    let max_h = ANCHOR_MAX_SIDE.min(img_h.max(1)).max(min_h);
+    let width = rect.width.clamp(min_w, max_w);
+    let height = rect.height.clamp(min_h, max_h);
+    let x = rect.x.min(img_w.saturating_sub(width));
+    let y = rect.y.min(img_h.saturating_sub(height));
+    PixelRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn clamp_search_rect(rect: PixelRect, img_w: u32, img_h: u32) -> PixelRect {
+    let width = rect.width.clamp(1, img_w.max(1));
+    let height = rect.height.clamp(1, img_h.max(1));
+    let x = rect.x.min(img_w.saturating_sub(width));
+    let y = rect.y.min(img_h.saturating_sub(height));
+    PixelRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn auto_pad_search(crop: &PixelRect, img_w: u32, img_h: u32) -> PixelRect {
+    let x = crop.x.saturating_sub(ANCHOR_SEARCH_PAD);
+    let y = crop.y.saturating_sub(ANCHOR_SEARCH_PAD);
+    let right = crop
+        .x
+        .saturating_add(crop.width)
+        .saturating_add(ANCHOR_SEARCH_PAD)
+        .min(img_w);
+    let bottom = crop
+        .y
+        .saturating_add(crop.height)
+        .saturating_add(ANCHOR_SEARCH_PAD)
+        .min(img_h);
+    PixelRect {
+        x,
+        y,
+        width: right.saturating_sub(x).max(1),
+        height: bottom.saturating_sub(y).max(1),
+    }
+}
+
+fn clamp_click_point(click: PixelPoint, crop: &PixelRect) -> PixelPoint {
+    PixelPoint {
+        x: click.x.min(crop.width.saturating_sub(1)),
+        y: click.y.min(crop.height.saturating_sub(1)),
+    }
+}
+
+fn image_rect_to_screen(
+    rect: &PixelRect,
+    image_rect: egui::Rect,
+    img_w: u32,
+    img_h: u32,
+) -> egui::Rect {
+    let sx = image_rect.width() / img_w.max(1) as f32;
+    let sy = image_rect.height() / img_h.max(1) as f32;
+    let min = egui::pos2(
+        image_rect.min.x + rect.x as f32 * sx,
+        image_rect.min.y + rect.y as f32 * sy,
+    );
+    let max = egui::pos2(
+        image_rect.min.x + rect.x.saturating_add(rect.width) as f32 * sx,
+        image_rect.min.y + rect.y.saturating_add(rect.height) as f32 * sy,
+    );
+    egui::Rect::from_min_max(min, max)
+}
+
+fn image_frect_to_screen(
+    rect: egui::Rect,
+    image_rect: egui::Rect,
+    img_w: u32,
+    img_h: u32,
+) -> egui::Rect {
+    let sx = image_rect.width() / img_w.max(1) as f32;
+    let sy = image_rect.height() / img_h.max(1) as f32;
+    egui::Rect::from_min_max(
+        egui::pos2(
+            image_rect.min.x + rect.min.x * sx,
+            image_rect.min.y + rect.min.y * sy,
+        ),
+        egui::pos2(
+            image_rect.min.x + rect.max.x * sx,
+            image_rect.min.y + rect.max.y * sy,
+        ),
+    )
+}
+
+fn image_point_to_screen(
+    px: u32,
+    py: u32,
+    image_rect: egui::Rect,
+    img_w: u32,
+    img_h: u32,
+) -> egui::Pos2 {
+    let sx = image_rect.width() / img_w.max(1) as f32;
+    let sy = image_rect.height() / img_h.max(1) as f32;
+    egui::pos2(
+        image_rect.min.x + (px as f32 + 0.5) * sx,
+        image_rect.min.y + (py as f32 + 0.5) * sy,
+    )
+}
+
+fn node_bounds_to_image_rect(
+    node_bounds: &Bounds,
+    window: &Window,
+    img_w: u32,
+    img_h: u32,
+) -> Option<egui::Rect> {
+    let (win_bounds, scale) = window.valid_geometry()?;
+    if !node_bounds.x.is_finite()
+        || !node_bounds.y.is_finite()
+        || !node_bounds.width.is_finite()
+        || !node_bounds.height.is_finite()
+        || node_bounds.width <= 0.0
+        || node_bounds.height <= 0.0
+    {
+        return None;
+    }
+    let min_x = (((node_bounds.x - win_bounds.x) * scale) as f32).clamp(0.0, img_w as f32);
+    let min_y = (((node_bounds.y - win_bounds.y) * scale) as f32).clamp(0.0, img_h as f32);
+    let max_x = (((node_bounds.x + node_bounds.width - win_bounds.x) * scale) as f32)
+        .clamp(0.0, img_w as f32);
+    let max_y = (((node_bounds.y + node_bounds.height - win_bounds.y) * scale) as f32)
+        .clamp(0.0, img_h as f32);
+    if max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    Some(egui::Rect::from_min_max(
+        egui::pos2(min_x, min_y),
+        egui::pos2(max_x, max_y),
+    ))
 }
 
 fn run_status(run: &RunSnapshot) -> String {
@@ -2943,5 +3438,447 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn capture_coordinate_mapping_and_clamping_helpers() {
+        use super::{
+            auto_pad_search, clamp_click_point, clamp_crop_rect, clamp_search_rect,
+            drag_to_pixel_rect, image_rect_to_screen, node_bounds_to_image_rect,
+            screen_to_image_pixel,
+        };
+        use crate::editor::{PixelPoint, PixelRect};
+        use crate::model::{Bounds, Window};
+
+        let display = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(100.0, 60.0));
+        // 200x120 image scaled down to 100x60 (0.5x)
+        assert_eq!(
+            screen_to_image_pixel(egui::pos2(120.0, 65.0), display, 200, 120),
+            (40, 30)
+        );
+        // Drag from (120, 60) -> (140, 80) in screen coords = (40, 20) -> (80, 60) in image pixels
+        let dragged = drag_to_pixel_rect(
+            egui::pos2(120.0, 60.0),
+            egui::pos2(140.0, 80.0),
+            display,
+            200,
+            120,
+        );
+        assert_eq!(dragged.x, 40);
+        assert_eq!(dragged.y, 20);
+        assert_eq!(dragged.width, 40);
+        assert_eq!(dragged.height, 40);
+
+        // Crop clamping enforces 8..=128 per side and stays within image bounds
+        let too_small = clamp_crop_rect(
+            PixelRect {
+                x: 195,
+                y: 118,
+                width: 2,
+                height: 3,
+            },
+            200,
+            120,
+        );
+        assert_eq!((too_small.x, too_small.y, too_small.width, too_small.height), (192, 112, 8, 8));
+
+        let too_large = clamp_crop_rect(
+            PixelRect {
+                x: 10,
+                y: 10,
+                width: 180,
+                height: 150,
+            },
+            200,
+            120,
+        );
+        assert_eq!(too_large.width, 128);
+        assert_eq!(too_large.height, 120);
+
+        // Auto-pad search surrounds crop by 32px, clamped to image bounds
+        let padded = auto_pad_search(&dragged, 200, 120);
+        assert_eq!((padded.x, padded.y, padded.width, padded.height), (8, 0, 104, 92));
+
+        // Search clamp keeps within image bounds
+        let clamped_search = clamp_search_rect(
+            PixelRect {
+                x: 180,
+                y: 100,
+                width: 50,
+                height: 50,
+            },
+            200,
+            120,
+        );
+        assert_eq!(
+            (
+                clamped_search.x,
+                clamped_search.y,
+                clamped_search.width,
+                clamped_search.height
+            ),
+            (150, 70, 50, 50)
+        );
+
+        // Click clamp binds to crop dimensions
+        let clamped_click = clamp_click_point(PixelPoint { x: 99, y: 99 }, &too_small);
+        assert_eq!((clamped_click.x, clamped_click.y), (7, 7));
+
+        // Round-trip image_rect_to_screen
+        let screen = image_rect_to_screen(&dragged, display, 200, 120);
+        assert!((screen.min.x - 120.0).abs() < 0.01);
+        assert!((screen.min.y - 60.0).abs() < 0.01);
+        assert!((screen.max.x - 140.0).abs() < 0.01);
+        assert!((screen.max.y - 80.0).abs() < 0.01);
+
+        // Node bounds mapping with scale=2.0 and non-zero window origin
+        let window = Window {
+            pid: 1,
+            window_id: 2,
+            title: "Bank".into(),
+            foreground: true,
+            bounds: Some(Bounds {
+                x: 100.0,
+                y: 50.0,
+                width: 100.0,
+                height: 60.0,
+            }),
+            scale: Some(2.0),
+        };
+        let node_rect = node_bounds_to_image_rect(
+            &Bounds {
+                x: 110.0,
+                y: 60.0,
+                width: 20.0,
+                height: 15.0,
+            },
+            &window,
+            200,
+            120,
+        )
+        .unwrap();
+        assert_eq!(node_rect.min, egui::pos2(20.0, 20.0));
+        assert_eq!(node_rect.max, egui::pos2(60.0, 50.0));
+
+        // Missing or zero geometry skips gracefully
+        let legacy_window = Window {
+            pid: 1,
+            window_id: 2,
+            title: "Legacy".into(),
+            foreground: true,
+            bounds: None,
+            scale: None,
+        };
+        assert!(
+            node_bounds_to_image_rect(
+                &Bounds {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 20.0,
+                    height: 15.0
+                },
+                &legacy_window,
+                200,
+                120
+            )
+            .is_none()
+        );
+    }
+
+    fn paused_capture_snapshot(with_window_geometry: bool) -> RunSnapshot {
+        let window = if with_window_geometry {
+            json!({
+                "pid": 1,
+                "window_id": 2,
+                "title": "Bank",
+                "foreground": true,
+                "bounds": {"x": 100.0, "y": 50.0, "width": 200.0, "height": 120.0},
+                "scale": 1.0
+            })
+        } else {
+            json!({
+                "pid": 1,
+                "window_id": 2,
+                "title": "Bank",
+                "foreground": true
+            })
+        };
+        serde_json::from_value(json!({
+            "run_id": "run-1",
+            "state": {
+                "run_id": "run-1",
+                "session_id": "desktop-1",
+                "epoch": 3,
+                "sequence": 14,
+                "phase": "paused",
+                "step_index": 0,
+                "observation": {
+                    "id": "obs-14",
+                    "target_id": "visual-1",
+                    "matches": 1,
+                    "complete": true,
+                    "actionable": true,
+                    "visual": {
+                        "target_id": "visual-1",
+                        "anchor_sha256": "a".repeat(64),
+                        "frame_sha256": "b".repeat(64),
+                        "matched": {"x": 10, "y": 10, "width": 24, "height": 20},
+                        "screen_bounds": {"x": 110.0, "y": 60.0, "width": 24.0, "height": 20.0}
+                    }
+                }
+            },
+            "finished": false,
+            "records": [],
+            "observation": {
+                "observation_id": "obs-14",
+                "epoch": 3,
+                "complete": true,
+                "window": window,
+                "nodes": [
+                    {
+                        "id": "btn-send",
+                        "role": "button",
+                        "name": "Send",
+                        "enabled": true,
+                        "editable": false,
+                        "actions": ["press"],
+                        "native_path": [0],
+                        "bounds": {"x": 120.0, "y": 70.0, "width": 60.0, "height": 30.0}
+                    }
+                ],
+                "screenshot": {
+                    "mime_type": "image/png",
+                    "base64": "",
+                    "width": 200,
+                    "height": 120
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    fn load_test_capture_texture(harness: &mut Harness<'static, Workbench>, obs_id: &str) {
+        let image = egui::ColorImage::filled([200, 120], egui::Color32::from_rgb(40, 60, 80));
+        let handle = harness
+            .ctx
+            .load_texture("test-capture", image, egui::TextureOptions::NEAREST);
+        harness.state_mut().texture = Some((obs_id.into(), handle));
+    }
+
+    #[test]
+    fn capture_canvas_drag_updates_crop_search_and_click_without_sending_input() {
+        let (mut app, input, _output) = app();
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.run = Some(paused_capture_snapshot(true));
+        let mut harness = harness(app);
+        load_test_capture_texture(&mut harness, "obs-14");
+        harness.run_steps(3);
+
+        let rect = harness
+            .state()
+            .last_capture_rect
+            .expect("capture canvas rect must be rendered");
+        let to_screen = |px: f32, py: f32| {
+            egui::pos2(
+                rect.min.x + px / 200.0 * rect.width(),
+                rect.min.y + py / 120.0 * rect.height(),
+            )
+        };
+
+        // 1. Drag in default Template crop mode from (40, 20) to (80, 60)
+        let start = to_screen(40.0, 20.0);
+        let end = to_screen(80.0, 60.0);
+        harness.event(egui::Event::PointerMoved(start));
+        harness.event(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+        harness.event(egui::Event::PointerMoved(end));
+        harness.run_steps(2);
+        harness.event(egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+
+        let crop = harness.state().anchor_crop.clone();
+        assert_eq!((crop.x, crop.y, crop.width, crop.height), (40, 20, 40, 40));
+        assert_eq!(
+            (harness.state().anchor_click.x, harness.state().anchor_click.y),
+            (20, 20)
+        );
+        let search = harness.state().anchor_search.clone();
+        assert_eq!(
+            (search.x, search.y, search.width, search.height),
+            (8, 0, 104, 92)
+        );
+
+        // 2. Switch to Search region tool and drag (10, 10) -> (150, 100)
+        harness.get_by_label("Search region").click();
+        harness.run_steps(2);
+        let s_start = to_screen(10.0, 10.0);
+        let s_end = to_screen(150.0, 100.0);
+        harness.event(egui::Event::PointerMoved(s_start));
+        harness.event(egui::Event::PointerButton {
+            pos: s_start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+        harness.event(egui::Event::PointerMoved(s_end));
+        harness.run_steps(2);
+        harness.event(egui::Event::PointerButton {
+            pos: s_end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+
+        let search = harness.state().anchor_search.clone();
+        assert_eq!(
+            (search.x, search.y, search.width, search.height),
+            (10, 10, 140, 90)
+        );
+
+        // 3. Switch to Click point tool and click inside crop at (50, 35) => offset (10, 15)
+        harness.get_by_label("Click point").click();
+        harness.run_steps(2);
+        let click_in = to_screen(50.5, 35.5);
+        harness.event(egui::Event::PointerMoved(click_in));
+        harness.event(egui::Event::PointerButton {
+            pos: click_in,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+        harness.event(egui::Event::PointerButton {
+            pos: click_in,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+        assert_eq!(
+            (harness.state().anchor_click.x, harness.state().anchor_click.y),
+            (10, 15)
+        );
+
+        // 4. Clicking outside crop clamps to crop bounds (39, 39)
+        let click_out = to_screen(190.0, 110.0);
+        harness.event(egui::Event::PointerMoved(click_out));
+        harness.event(egui::Event::PointerButton {
+            pos: click_out,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+        harness.event(egui::Event::PointerButton {
+            pos: click_out,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+        assert_eq!(
+            (harness.state().anchor_click.x, harness.state().anchor_click.y),
+            (39, 39)
+        );
+
+        assert!(
+            input.try_recv().is_err(),
+            "canvas interactions must never send synthetic desktop input"
+        );
+    }
+
+    #[test]
+    fn anchor_ui_dynamically_clamps_click_and_submits_synchronized_anchor() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.anchor.create".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.run = Some(paused_capture_snapshot(true));
+        let source = include_str!("../../../../examples/balance.json");
+        app.source = source.into();
+        app.editor = Some(crate::editor::Document::from_compiled_source(source).unwrap());
+        app.anchor_crop = crate::editor::PixelRect {
+            x: 20,
+            y: 15,
+            width: 12,
+            height: 10,
+        };
+        app.anchor_click = crate::editor::PixelPoint { x: 100, y: 100 };
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 2200.0))
+            .build_ui_state(|ui, app| app.draw(ui), app);
+        load_test_capture_texture(&mut harness, "obs-14");
+        harness.run_steps(2);
+        harness
+            .get_by_label("Create a visual target from the latest capture")
+            .click();
+        harness.run_steps(3);
+
+        assert_eq!(harness.state().anchor_click.x, 11);
+        assert_eq!(harness.state().anchor_click.y, 9);
+
+        harness
+            .get_by_role_and_label(Role::Button, "Create and insert visual anchor")
+            .click();
+        harness.run_steps(2);
+
+        let req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req["op"], "jarvis.anchor.create");
+        assert_eq!(req["params"]["crop"], json!({"x":20,"y":15,"width":12,"height":10}));
+        assert_eq!(req["params"]["click"], json!({"x":11,"y":9}));
+    }
+
+    #[test]
+    fn a11y_overlay_toggle_handles_valid_and_missing_window_geometry() {
+        // With valid window geometry
+        let (mut valid_app, _input, _output) = app();
+        valid_app.tab = Tab::Run;
+        valid_app.run_id = "run-1".into();
+        valid_app.run = Some(paused_capture_snapshot(true));
+        let mut valid_harness = harness(valid_app);
+        load_test_capture_texture(&mut valid_harness, "obs-14");
+        valid_harness.run_steps(2);
+        valid_harness
+            .get_by_label("Accessibility bounds overlay")
+            .click();
+        valid_harness.run_steps(2);
+        assert!(valid_harness.state().show_a11y_overlay);
+        assert!(
+            valid_harness
+                .query_by_label_contains("window bounds or scale unavailable")
+                .is_none()
+        );
+
+        // Without window geometry (older recording)
+        let (mut legacy_app, _input2, _output2) = app();
+        legacy_app.tab = Tab::Run;
+        legacy_app.run_id = "run-1".into();
+        legacy_app.run = Some(paused_capture_snapshot(false));
+        let mut legacy_harness = harness(legacy_app);
+        load_test_capture_texture(&mut legacy_harness, "obs-14");
+        legacy_harness.run_steps(2);
+        legacy_harness
+            .get_by_label("Accessibility bounds overlay")
+            .click();
+        legacy_harness.run_steps(2);
+        assert!(
+            legacy_harness
+                .query_by_label_contains("window bounds or scale unavailable")
+                .is_some()
+        );
     }
 }

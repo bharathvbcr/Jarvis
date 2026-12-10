@@ -1,9 +1,16 @@
 //! Structured editing of the canonical document. These forms never certify an
 //! artifact: every change invalidates compilation and goes back to Manvi.
+use base64::{Engine, engine::general_purpose::STANDARD};
 use eframe::egui;
 use jarvis_desktop_ui::editable_text;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Cursor;
+
+pub const MAX_TEMPLATE_SIDE: u32 = 128;
+pub const MAX_TEMPLATE_BASE64_LEN: usize = 256 * 1024;
+const MAX_TEMPLATE_ALLOC: u64 = 1024 * 1024;
+const MAX_TEMPLATE_CACHE_ENTRIES: usize = 128;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +32,11 @@ pub struct Document {
     recoveries: Vec<Recovery>,
     steps: Vec<Step>,
     limits: Limits,
+    #[serde(skip)]
+    template_cache: BTreeMap<String, Result<egui::TextureHandle, String>>,
+    #[cfg(test)]
+    #[serde(skip)]
+    last_preview_rect: Option<egui::Rect>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -362,12 +374,14 @@ impl Document {
                         ui.data_mut(|data| data.insert_temp(draft_id, name.clone()));
                         if name != key && ui.button("Apply target rename and update step references").clicked() { rename = Some((key.clone(), name)); }
                         if let Some(visual) = &mut target.visual {
-                            ui.label("Visual anchor · exact pixels · human approval required");
-                            ui.small(format!("Template {} · {}×{} pixels; frame {}×{}; scale {}", visual.sha256, visual.width, visual.height, visual.frame_width, visual.frame_height, visual.scale));
-                            rect_ui(ui, "Search region", &mut visual.search, visual.frame_width, visual.frame_height);
-                            number(ui, "Click X inside template", &mut visual.click.x, 0..=visual.width.saturating_sub(1));
-                            number(ui, "Click Y inside template", &mut visual.click.y, 0..=visual.height.saturating_sub(1));
-                            ui.label("Only click steps with business effect change can use this target. Text extraction requires an accessibility target.");
+                            #[cfg(test)]
+                            let preview_rect = visual_anchor_ui(ui, &key, visual, &mut self.template_cache);
+                            #[cfg(test)]
+                            if preview_rect.is_some() {
+                                self.last_preview_rect = preview_rect;
+                            }
+                            #[cfg(not(test))]
+                            let _ = visual_anchor_ui(ui, &key, visual, &mut self.template_cache);
                         } else {
                             field(ui, "Rationale", &mut target.rationale, 512);
                             choice(ui, "Stability", &mut target.stability, &["", "semantic", "identifier", "visual"]);
@@ -801,6 +815,165 @@ fn number(ui: &mut egui::Ui, label: &str, value: &mut u32, range: std::ops::Rang
     });
 }
 
+pub fn decode_visual_anchor_png(visual: &VisualAnchor) -> Result<egui::ColorImage, String> {
+    if visual.png_base64.is_empty() {
+        return Err("Template PNG data is empty.".into());
+    }
+    if visual.png_base64.len() > MAX_TEMPLATE_BASE64_LEN {
+        return Err(format!(
+            "Template PNG base64 exceeds {} bytes.",
+            MAX_TEMPLATE_BASE64_LEN
+        ));
+    }
+    if visual.width == 0
+        || visual.height == 0
+        || visual.width > MAX_TEMPLATE_SIDE
+        || visual.height > MAX_TEMPLATE_SIDE
+    {
+        return Err(format!(
+            "Template dimensions {}×{} exceed the 1–{} pixel limit.",
+            visual.width, visual.height, MAX_TEMPLATE_SIDE
+        ));
+    }
+    let bytes = STANDARD
+        .decode(&visual.png_base64)
+        .map_err(|_| "Template base64 is invalid.".to_string())?;
+    let mut reader = image::ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(visual.width.min(MAX_TEMPLATE_SIDE));
+    limits.max_image_height = Some(visual.height.min(MAX_TEMPLATE_SIDE));
+    limits.max_alloc = Some(MAX_TEMPLATE_ALLOC);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|_| "Template PNG decode failed or exceeded bounds.".to_string())?;
+    if decoded.width() != visual.width || decoded.height() != visual.height {
+        return Err(format!(
+            "Template PNG dimensions {}×{} disagree with declared {}×{}.",
+            decoded.width(),
+            decoded.height(),
+            visual.width,
+            visual.height
+        ));
+    }
+    let pixels = decoded.into_rgba8();
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [visual.width as usize, visual.height as usize],
+        pixels.as_raw(),
+    ))
+}
+
+fn visual_anchor_ui(
+    ui: &mut egui::Ui,
+    key: &str,
+    visual: &mut VisualAnchor,
+    cache: &mut BTreeMap<String, Result<egui::TextureHandle, String>>,
+) -> Option<egui::Rect> {
+    ui.label("Visual anchor · exact pixels · human approval required");
+    ui.small(format!(
+        "Template {} · {}×{} pixels; frame {}×{}; scale {}",
+        visual.sha256, visual.width, visual.height, visual.frame_width, visual.frame_height, visual.scale
+    ));
+    let max_click_x = visual.width.saturating_sub(1);
+    let max_click_y = visual.height.saturating_sub(1);
+    visual.click.x = visual.click.x.min(max_click_x);
+    visual.click.y = visual.click.y.min(max_click_y);
+
+    let cache_key = if visual.sha256.is_empty() {
+        format!("__empty_sha256:{key}")
+    } else {
+        visual.sha256.clone()
+    };
+    if !cache.contains_key(&cache_key) {
+        if cache.len() >= MAX_TEMPLATE_CACHE_ENTRIES {
+            cache.clear();
+        }
+        let entry = decode_visual_anchor_png(visual).map(|image| {
+            ui.ctx().load_texture(
+                format!("visual-anchor-{cache_key}"),
+                image,
+                egui::TextureOptions::NEAREST,
+            )
+        });
+        cache.insert(cache_key.clone(), entry);
+    }
+
+    let mut preview_rect = None;
+    match cache.get(&cache_key) {
+        Some(Ok(texture)) => {
+            let max_side = visual.width.max(visual.height).max(1) as f32;
+            let scale = (160.0 / max_side).clamp(1.0, 4.0);
+            let natural = egui::vec2(visual.width as f32 * scale, visual.height as f32 * scale);
+            let fit_scale = if natural.x > 0.0 {
+                (ui.available_width().max(1.0) / natural.x).min(1.0)
+            } else {
+                1.0
+            };
+            let display_size = natural * fit_scale;
+            let response = ui
+                .add(
+                    egui::Image::new(texture)
+                        .fit_to_exact_size(display_size)
+                        .sense(egui::Sense::click_and_drag()),
+                )
+                .on_hover_text("Click or drag on the template preview to set the click offset.");
+            let rect = response.rect;
+            preview_rect = Some(rect);
+            if (response.clicked() || response.dragged())
+                && rect.width() > 0.0
+                && rect.height() > 0.0
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                let u = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                let v = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+                visual.click.x = ((u * visual.width as f32).floor() as u32).min(max_click_x);
+                visual.click.y = ((v * visual.height as f32).floor() as u32).min(max_click_y);
+            }
+            if visual.width > 0 && visual.height > 0 && rect.width() > 0.0 && rect.height() > 0.0 {
+                let painter = ui.painter_at(rect);
+                let cx = rect.min.x
+                    + (visual.click.x as f32 + 0.5) / visual.width as f32 * rect.width();
+                let cy = rect.min.y
+                    + (visual.click.y as f32 + 0.5) / visual.height as f32 * rect.height();
+                let center = egui::pos2(cx, cy);
+                let arm = 8.0;
+                let outer = egui::Stroke::new(3.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 200));
+                let inner = egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 80, 60));
+                for stroke in [outer, inner] {
+                    painter.line_segment(
+                        [egui::pos2(center.x - arm, center.y), egui::pos2(center.x + arm, center.y)],
+                        stroke,
+                    );
+                    painter.line_segment(
+                        [egui::pos2(center.x, center.y - arm), egui::pos2(center.x, center.y + arm)],
+                        stroke,
+                    );
+                }
+                painter.circle_stroke(center, 4.0, inner);
+            }
+        }
+        Some(Err(error)) => {
+            ui.colored_label(
+                egui::Color32::from_rgb(180, 40, 35),
+                format!("Template preview unavailable: {error}"),
+            );
+        }
+        None => {}
+    }
+
+    rect_ui(
+        ui,
+        "Search region",
+        &mut visual.search,
+        visual.frame_width,
+        visual.frame_height,
+    );
+    number(ui, "Click X inside template", &mut visual.click.x, 0..=max_click_x);
+    number(ui, "Click Y inside template", &mut visual.click.y, 0..=max_click_y);
+    ui.label("Only click steps with business effect change can use this target. Text extraction requires an accessibility target.");
+    preview_rect
+}
+
 pub fn rect_ui(ui: &mut egui::Ui, label: &str, rect: &mut PixelRect, width: u32, height: u32) {
     ui.push_id(label, |ui| {
         ui.label(label);
@@ -808,6 +981,28 @@ pub fn rect_ui(ui: &mut egui::Ui, label: &str, rect: &mut PixelRect, width: u32,
         number(ui, "Y", &mut rect.y, 0..=height.saturating_sub(1));
         number(ui, "Width", &mut rect.width, 1..=width.max(1));
         number(ui, "Height", &mut rect.height, 1..=height.max(1));
+    });
+}
+
+pub fn rect_ui_bounded(
+    ui: &mut egui::Ui,
+    label: &str,
+    rect: &mut PixelRect,
+    width: u32,
+    height: u32,
+    min_side: u32,
+    max_side: u32,
+) {
+    let min_w = min_side.min(width.max(1));
+    let max_w = max_side.min(width.max(1)).max(min_w);
+    let min_h = min_side.min(height.max(1));
+    let max_h = max_side.min(height.max(1)).max(min_h);
+    ui.push_id(label, |ui| {
+        ui.label(label);
+        number(ui, "X", &mut rect.x, 0..=width.saturating_sub(1));
+        number(ui, "Y", &mut rect.y, 0..=height.saturating_sub(1));
+        number(ui, "Width", &mut rect.width, min_w..=max_w);
+        number(ui, "Height", &mut rect.height, min_h..=max_h);
     });
 }
 
@@ -909,6 +1104,172 @@ mod tests {
                 .err()
                 .unwrap()
                 .contains("unknown field")
+        );
+    }
+
+    fn encode_test_png(width: u32, height: u32) -> String {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut img = image::RgbaImage::new(width, height);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgba([(x * 13) as u8, (y * 17) as u8, 128, 255]);
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        STANDARD.encode(buf.into_inner())
+    }
+
+    fn sample_visual(width: u32, height: u32, png_base64: String) -> super::VisualAnchor {
+        super::VisualAnchor {
+            png_base64,
+            sha256: "a".repeat(64),
+            width,
+            height,
+            frame_width: 200,
+            frame_height: 120,
+            window_width: 200.0,
+            window_height: 120.0,
+            scale: 1.0,
+            search: super::PixelRect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+            click: super::PixelPoint { x: 2, y: 2 },
+        }
+    }
+
+    #[test]
+    fn bounded_png_decode_validates_format_size_and_dimensions() {
+        let valid = sample_visual(16, 12, encode_test_png(16, 12));
+        let image = super::decode_visual_anchor_png(&valid).unwrap();
+        assert_eq!(image.size, [16, 12]);
+
+        let empty = sample_visual(16, 12, String::new());
+        assert!(super::decode_visual_anchor_png(&empty).is_err());
+
+        let bad_b64 = sample_visual(16, 12, "!!!not-base64!!!".into());
+        assert!(super::decode_visual_anchor_png(&bad_b64).is_err());
+
+        let non_png = sample_visual(16, 12, "aGVsbG8gd29ybGQ=".into());
+        assert!(super::decode_visual_anchor_png(&non_png).is_err());
+
+        let oversized_b64 = sample_visual(16, 12, "A".repeat(super::MAX_TEMPLATE_BASE64_LEN + 1));
+        assert!(super::decode_visual_anchor_png(&oversized_b64).is_err());
+
+        let oversized_dims = sample_visual(129, 16, encode_test_png(129, 16));
+        assert!(super::decode_visual_anchor_png(&oversized_dims).is_err());
+
+        let zero_dims = sample_visual(0, 16, encode_test_png(16, 16));
+        assert!(super::decode_visual_anchor_png(&zero_dims).is_err());
+
+        let mismatched_dims = sample_visual(12, 12, encode_test_png(16, 12));
+        assert!(super::decode_visual_anchor_png(&mismatched_dims).is_err());
+    }
+
+    #[test]
+    fn document_ui_decodes_caches_and_clicks_visual_anchor_preview() {
+        use eframe::egui;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let source = include_str!("../../../../examples/balance.json");
+        let mut doc = Document::from_compiled_source(source).unwrap();
+        doc.insert_visual("icon_btn", sample_visual(16, 16, encode_test_png(16, 16)))
+            .unwrap();
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(800.0, 1800.0))
+            .build_ui_state(
+                |ui, (doc, changed): &mut (Document, bool)| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            if doc.ui(ui) {
+                                *changed = true;
+                            }
+                        });
+                    });
+                },
+                (doc, false),
+            );
+        harness.run_steps(2);
+        harness.get_by_label("Targets").click();
+        harness.run_steps(3);
+
+        let sha = "a".repeat(64);
+        assert!(
+            matches!(harness.state().0.template_cache.get(&sha), Some(Ok(_))),
+            "valid visual anchor texture must be cached by sha256"
+        );
+        let rect = harness
+            .state()
+            .0
+            .last_preview_rect
+            .expect("template preview rect should be rendered");
+        // Click near 75% across, 25% down of the 16x16 template => pixel (12, 4)
+        let click_pos = egui::pos2(
+            rect.min.x + rect.width() * 0.75,
+            rect.min.y + rect.height() * 0.25,
+        );
+        harness.event(egui::Event::PointerMoved(click_pos));
+        harness.event(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+        harness.event(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+
+        let visual = harness.state().0.targets["icon_btn"]
+            .visual
+            .as_ref()
+            .unwrap();
+        assert_eq!(visual.click.x, 12);
+        assert_eq!(visual.click.y, 4);
+        assert!(harness.state().1, "clicking template preview must mark document changed");
+    }
+
+    #[test]
+    fn document_ui_shows_inline_error_for_malformed_visual_anchor_png() {
+        use eframe::egui;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let source = include_str!("../../../../examples/balance.json");
+        let mut doc = Document::from_compiled_source(source).unwrap();
+        doc.insert_visual("broken_btn", sample_visual(16, 16, "not-valid-base64!!!".into()))
+            .unwrap();
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(800.0, 900.0))
+            .build_ui_state(
+                |ui, doc: &mut Document| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            doc.ui(ui);
+                        });
+                    });
+                },
+                doc,
+            );
+        harness.run_steps(2);
+        harness.get_by_label("Targets").click();
+        harness.run_steps(3);
+
+        let sha = "a".repeat(64);
+        assert!(matches!(
+            harness.state().template_cache.get(&sha),
+            Some(Err(_))
+        ));
+        assert!(
+            harness
+                .query_by_label_contains("Template preview unavailable:")
+                .is_some()
         );
     }
 }

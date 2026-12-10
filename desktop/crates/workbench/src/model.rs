@@ -219,6 +219,29 @@ pub struct Window {
     pub window_id: u64,
     pub title: String,
     pub foreground: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Bounds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+}
+
+impl Window {
+    pub fn valid_geometry(&self) -> Option<(&Bounds, f64)> {
+        let bounds = self.bounds.as_ref()?;
+        let scale = self.scale?;
+        if !scale.is_finite()
+            || scale <= 0.0
+            || !bounds.x.is_finite()
+            || !bounds.y.is_finite()
+            || !bounds.width.is_finite()
+            || !bounds.height.is_finite()
+            || bounds.width <= 0.0
+            || bounds.height <= 0.0
+        {
+            return None;
+        }
+        Some((bounds, scale))
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -534,4 +557,53 @@ pub fn revision_diff(before: &str, after: &str) -> Vec<String> {
         out.push("Comparison truncated after 4096 lines per revision.".into());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Window;
+    use serde_json::json;
+
+    #[test]
+    fn window_deserializes_optional_bounds_and_scale_gracefully() {
+        let legacy: Window = serde_json::from_value(json!({
+            "pid": 1,
+            "window_id": 2,
+            "title": "Legacy",
+            "foreground": true
+        }))
+        .unwrap();
+        assert!(legacy.bounds.is_none());
+        assert!(legacy.scale.is_none());
+        assert!(legacy.valid_geometry().is_none());
+
+        let zero_bounds: Window = serde_json::from_value(json!({
+            "pid": 7,
+            "window_id": 9,
+            "title": "Bank",
+            "bounds": {"x": 0, "y": 0, "width": 0, "height": 0},
+            "foreground": true,
+            "scale": 2
+        }))
+        .unwrap();
+        assert!(zero_bounds.bounds.is_some());
+        assert_eq!(zero_bounds.scale, Some(2.0));
+        assert!(zero_bounds.valid_geometry().is_none());
+
+        let valid: Window = serde_json::from_value(json!({
+            "pid": 7,
+            "window_id": 9,
+            "title": "Bank",
+            "bounds": {"x": 100.0, "y": 50.0, "width": 400.0, "height": 300.0},
+            "foreground": true,
+            "scale": 2.0
+        }))
+        .unwrap();
+        let (bounds, scale) = valid.valid_geometry().expect("valid window geometry");
+        assert_eq!(bounds.x, 100.0);
+        assert_eq!(bounds.y, 50.0);
+        assert_eq!(bounds.width, 400.0);
+        assert_eq!(bounds.height, 300.0);
+        assert_eq!(scale, 2.0);
+    }
 }
