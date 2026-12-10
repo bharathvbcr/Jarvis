@@ -104,6 +104,7 @@ var agentOps = map[string]opPolicy{
 	"jarvis.doctor":             {class: OpAgent, async: true, inline: true},
 	"jarvis.catalog.promote":    {class: OpHumanOnly, yolo: true, inline: true},
 	"jarvis.inputs.put":         {class: OpHumanOnly, yolo: true},
+	"jarvis.inputs.delete":      {class: OpHumanOnly, yolo: true},
 	"jarvis.run.assist":         {class: OpHumanOnly, live: true},
 	"jarvis.run.takeover":       {class: OpHumanOnly, live: true},
 	"jarvis.run.handback":       {class: OpHumanOnly, live: true},

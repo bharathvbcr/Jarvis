@@ -14,6 +14,18 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 const MAX_RECORDS: usize = 4096;
+const VANI_APPLICATION: &str = "vani";
+const VANI_PARAMETERS: &[&str] = &[
+    "given_name",
+    "family_name",
+    "email",
+    "phone",
+    "city",
+    "country",
+    "linkedin",
+    "github",
+    "website",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -109,6 +121,10 @@ pub struct Workbench {
     generated: String,
     package_name: String,
     key: String,
+    vani_keys: Vec<String>,
+    vani_keys_loaded: bool,
+    vani_input_key: String,
+    vani_input_value: String,
     discovery_task: String,
     discovery_member: String,
     discovery_subaccount: String,
@@ -189,6 +205,10 @@ impl Workbench {
             generated: String::new(),
             package_name: "capability".into(),
             key: String::new(),
+            vani_keys: Vec::new(),
+            vani_keys_loaded: false,
+            vani_input_key: VANI_PARAMETERS[0].into(),
+            vani_input_value: String::new(),
             discovery_task: String::new(),
             discovery_member: "M-1001".into(),
             discovery_subaccount: String::new(),
@@ -385,6 +405,10 @@ impl Workbench {
             let message = if pending.op == "jarvis.key.set" {
                 "Credential configuration was refused. The credential was cleared from the editor."
                     .into()
+            } else if pending.op == "jarvis.inputs.put" {
+                "Stored input update was refused. The value was cleared from the editor.".into()
+            } else if pending.op == "jarvis.inputs.delete" {
+                "Stored input deletion was refused.".into()
             } else {
                 response.error.map_or_else(
                     || "Backend failed without a structured reason.".into(),
@@ -888,6 +912,40 @@ impl Workbench {
                 }
                 self.notice = "Credential configured in backend memory.".into();
             }
+            "jarvis.inputs.list-keys" => {
+                #[derive(Deserialize)]
+                struct ListedKeys {
+                    keys: Vec<String>,
+                }
+                let listed: ListedKeys = decode(value)?;
+                if listed.keys.len() > 256 {
+                    return Err("Stored inputs list exceeds 256 keys.".into());
+                }
+                self.vani_keys = listed.keys;
+                self.vani_keys_loaded = true;
+            }
+            "jarvis.inputs.put" => {
+                if value.get("stored") != Some(&Value::Bool(true)) {
+                    return Err("Stored input was not saved.".into());
+                }
+                self.notice = format!("Stored Vani input '{}'.", pending.subject);
+                if self.ops.contains("jarvis.inputs.list-keys")
+                    && !self.busy("jarvis.inputs.list-keys")
+                {
+                    self.refresh_vani_keys();
+                }
+            }
+            "jarvis.inputs.delete" => {
+                if value.get("deleted").and_then(Value::as_bool).is_none() {
+                    return Err("Stored input delete response omitted status.".into());
+                }
+                self.notice = format!("Deleted Vani input '{}'.", pending.subject);
+                if self.ops.contains("jarvis.inputs.list-keys")
+                    && !self.busy("jarvis.inputs.list-keys")
+                {
+                    self.refresh_vani_keys();
+                }
+            }
             "jarvis.discovery.start" => {
                 self.discovery_id = value
                     .get("run_id")
@@ -934,6 +992,8 @@ impl Workbench {
                             self.backend = backend;
                             self.pending.clear();
                             self.jobs.clear();
+                            self.vani_keys.clear();
+                            self.vani_keys_loaded = false;
                             self.request(
                                 "hello",
                                 json!({"protocol":1,"host":"jarvis-workbench"}),
@@ -1997,6 +2057,13 @@ impl Workbench {
     }
 
     fn diagnostics_ui(&mut self, ui: &mut egui::Ui) {
+        if self.ready
+            && self.ops.contains("jarvis.inputs.list-keys")
+            && !self.vani_keys_loaded
+            && !self.busy("jarvis.inputs.list-keys")
+        {
+            self.refresh_vani_keys();
+        }
         ui.heading("Diagnostics");
         if ui.button("Run doctor").clicked() {
             self.request("jarvis.doctor", json!({}), "");
@@ -2022,11 +2089,108 @@ impl Workbench {
         {
             self.send_key();
         }
+        ui.separator();
+        egui::CollapsingHeader::new("Stored inputs (Vani)")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label("Manage human-only Vani inputs stored in .local/inputs/vani.json. Values are masked on entry, cleared on submission, and never read back in plaintext by this workbench.");
+                if ui
+                    .add_enabled(
+                        !self.busy("jarvis.inputs.list-keys"),
+                        egui::Button::new("Refresh stored keys"),
+                    )
+                    .clicked()
+                {
+                    self.refresh_vani_keys();
+                }
+                if self.vani_keys.is_empty() {
+                    ui.label("No stored keys.");
+                } else {
+                    let mut to_delete = None;
+                    for key in &self.vani_keys {
+                        ui.push_id(key, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.monospace(key);
+                                if ui
+                                    .add_enabled(
+                                        !self.busy("jarvis.inputs.delete"),
+                                        egui::Button::new("Delete"),
+                                    )
+                                    .clicked()
+                                {
+                                    to_delete = Some(key.clone());
+                                }
+                            });
+                        });
+                    }
+                    if let Some(key) = to_delete {
+                        self.delete_vani_input(&key);
+                    }
+                }
+                ui.separator();
+                egui::ComboBox::from_label("Vani input key")
+                    .selected_text(&self.vani_input_key)
+                    .show_ui(ui, |ui| {
+                        for &param in VANI_PARAMETERS {
+                            ui.selectable_value(&mut self.vani_input_key, param.into(), param);
+                        }
+                    });
+                editable_text(
+                    ui,
+                    "Vani input value",
+                    "vani-input-value",
+                    &mut self.vani_input_value,
+                    16384,
+                    true,
+                );
+                if ui
+                    .add_enabled(
+                        !self.vani_input_key.is_empty()
+                            && !self.vani_input_value.trim().is_empty()
+                            && !self.busy("jarvis.inputs.put"),
+                        egui::Button::new("Save stored input"),
+                    )
+                    .clicked()
+                {
+                    self.save_vani_input();
+                }
+            });
     }
 
     fn send_key(&mut self) {
         let key = std::mem::take(&mut self.key);
         self.request("jarvis.key.set", json!({"key":key}), "");
+    }
+
+    fn refresh_vani_keys(&mut self) {
+        self.vani_keys_loaded = true;
+        self.request(
+            "jarvis.inputs.list-keys",
+            json!({"application": VANI_APPLICATION}),
+            VANI_APPLICATION,
+        );
+    }
+
+    fn save_vani_input(&mut self) {
+        let key = self.vani_input_key.clone();
+        let value = std::mem::take(&mut self.vani_input_value);
+        self.request(
+            "jarvis.inputs.put",
+            json!({
+                "application": VANI_APPLICATION,
+                "key": key,
+                "value": {"type": "string", "text": value},
+            }),
+            &key,
+        );
+    }
+
+    fn delete_vani_input(&mut self, key: &str) {
+        self.request(
+            "jarvis.inputs.delete",
+            json!({"application": VANI_APPLICATION, "key": key}),
+            key,
+        );
     }
 
     fn evidence_ui(&mut self, ui: &mut egui::Ui) {
@@ -2943,5 +3107,174 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn diagnostics_vani_inputs_lists_saves_deletes_and_redacts_errors() {
+        let (mut app, input, output) = app();
+        for op in [
+            "jarvis.inputs.list-keys",
+            "jarvis.inputs.put",
+            "jarvis.inputs.delete",
+        ] {
+            app.ops.insert(op.into());
+        }
+        app.tab = Tab::Diagnostics;
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        let list_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(list_req["op"], "jarvis.inputs.list-keys");
+        assert_eq!(list_req["params"]["application"], "vani");
+        assert!(input.try_recv().is_err());
+
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: list_req["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({"keys": ["email"]})),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        assert_eq!(harness.state().vani_keys, vec!["email".to_string()]);
+        assert!(harness.query_by_label("Stored inputs (Vani)").is_some());
+
+        harness.state_mut().vani_input_key = "phone".into();
+        harness.state_mut().vani_input_value = "secret-phone-555".into();
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Save stored input")
+            .click();
+        harness.run_steps(3);
+        assert!(
+            harness.state().vani_input_value.is_empty(),
+            "masked input value must be cleared immediately on submission"
+        );
+        let put_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(put_req["op"], "jarvis.inputs.put");
+        assert_eq!(put_req["params"]["application"], "vani");
+        assert_eq!(put_req["params"]["key"], "phone");
+        assert_eq!(
+            put_req["params"]["value"],
+            json!({"type": "string", "text": "secret-phone-555"})
+        );
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: put_req["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({"stored": true})),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        let refresh_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(refresh_req["op"], "jarvis.inputs.list-keys");
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: refresh_req["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({"keys": ["email"]})),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+
+        harness
+            .get_by_role_and_label(Role::Button, "Delete")
+            .click();
+        harness.run_steps(3);
+        let del_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(del_req["op"], "jarvis.inputs.delete");
+        assert_eq!(
+            del_req["params"],
+            json!({"application": "vani", "key": "email"})
+        );
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: del_req["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({"deleted": true})),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        let post_del_list: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(post_del_list["op"], "jarvis.inputs.list-keys");
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: post_del_list["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({"keys": []})),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        assert!(harness.state().vani_keys.is_empty());
+
+        // Error handling for put and delete must suppress raw secret material.
+        harness.state_mut().vani_input_key = "email".into();
+        harness.state_mut().vani_input_value = "raw-secret-leak-check".into();
+        harness.state_mut().save_vani_input();
+        assert!(harness.state().vani_input_value.is_empty());
+        let failed_put: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: failed_put["id"].as_str().unwrap().into(),
+                    ok: false,
+                    result: None,
+                    error: Some(ApiError {
+                        code: "E_BAD".into(),
+                        message: "raw-secret-leak-check failed".into(),
+                    }),
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        assert!(!harness.state().error.contains("raw-secret-leak-check"));
+        assert!(harness.state().error.contains("cleared"));
+
+        harness.state_mut().delete_vani_input("email");
+        let failed_del: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: failed_del["id"].as_str().unwrap().into(),
+                    ok: false,
+                    result: None,
+                    error: Some(ApiError {
+                        code: "E_BAD".into(),
+                        message: "secret-delete-details".into(),
+                    }),
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        assert!(!harness.state().error.contains("secret-delete-details"));
+        assert!(harness.state().error.contains("deletion was refused"));
     }
 }

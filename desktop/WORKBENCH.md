@@ -50,9 +50,9 @@ usable while backend requests run; errors and pending work are visible at the to
   either attach a PID or let the backend launch its native bank. Assisted
   recovery is disabled by default and may be enabled for that invocation.
   The stdio host also exposes `jarvis.inputs.put`, `jarvis.inputs.list-keys`,
-  and `jarvis.inputs.get` for non-bank `kind: "inputs"` catalogs (such as
-  `vani`), keeping sensitive user inputs in host storage without admitting a
-  desktop window.
+  `jarvis.inputs.get`, and `jarvis.inputs.delete` for non-bank `kind: "inputs"`
+  catalogs (such as `vani`), keeping sensitive user inputs in host storage
+  without admitting a desktop window.
 - **Run & takeover:** inspect session ownership, epoch, phase, outputs and
   before/action/after records. Select an observation record to fetch its sanitized
   historical frame; the current capture and accessibility tree are also available.
@@ -126,6 +126,13 @@ automatically approves anything. Another click remains disabled until a new
   than returning a false configured status and failing during later discovery or assist runs.
   Credential-setting errors do not echo backend message text or raw secret material. This is not a
   claim of secure memory erasure.
+  Below **Gemini credential**, the collapsible **Stored inputs (Vani)** section manages
+  human-only Vani parameters in `.local/inputs/vani.json`: it lists stored key names via
+  `jarvis.inputs.list-keys`, saves or replaces a selected parameter from a masked field via
+  `jarvis.inputs.put` (clearing the field immediately on submission), and removes a stored key via
+  `jarvis.inputs.delete`. Errors from `jarvis.inputs.put` and `jarvis.inputs.delete` suppress raw
+  backend message text and secret material, and the workbench never invokes `jarvis.inputs.get` to
+  render plaintext values.
 - **Evidence & replay:** verify a finished run, export its artifacts to a new
   `.zip` path, inspect a trace, or replay it with the compiled capability and
   typed inputs to compare the reconstructed final state. Trace inspection and

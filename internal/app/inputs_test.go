@@ -130,7 +130,7 @@ func TestInputsProfileRejectsTheBankPolicyAndAWiderCatalog(t *testing.T) {
 	}
 }
 
-func TestInputsReadWithoutBankExecutableFails(t *testing.T) {
+func TestInputsReadWithoutBankExecutableSucceeds(t *testing.T) {
 	root := t.TempDir()
 	installVaniInputs(t, root)
 	const secret = "contact-secret-example-9f3a"
@@ -143,18 +143,32 @@ func TestInputsReadWithoutBankExecutableFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	value, err := a.inputsGet(context.Background(), InputsApplication, "email")
-	if err == nil {
-		t.Fatalf("inputs read with no bank executable succeeded: %+v", value)
+	if err != nil {
+		t.Fatalf("inputs get with no bank executable failed: %v", err)
 	}
-	if value != (workflow.Value{}) || strings.Contains(err.Error(), secret) {
-		t.Fatalf("failed read returned %q via %v", value.Text, err)
+	if value.Type != "string" || value.Text != secret {
+		t.Fatalf("got value = %+v, want %q", value, secret)
 	}
 	keys, err := a.inputsList(context.Background(), InputsApplication)
-	if err == nil {
-		t.Fatalf("inputs list with no bank executable succeeded: %v", keys)
+	if err != nil {
+		t.Fatalf("inputs list with no bank executable failed: %v", err)
 	}
-	if strings.Contains(err.Error(), secret) {
-		t.Fatal("list error contains the stored value")
+	if strings.Join(keys, ",") != "email" {
+		t.Fatalf("keys = %v, want [email]", keys)
+	}
+	deleted, err := a.inputsDelete(context.Background(), InputsApplication, "email")
+	if err != nil {
+		t.Fatalf("inputs delete with no bank executable failed: %v", err)
+	}
+	if !deleted {
+		t.Fatal("expected email to be deleted")
+	}
+	keys, err = a.inputsList(context.Background(), InputsApplication)
+	if err != nil {
+		t.Fatalf("inputs list after delete failed: %v", err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("keys after delete = %v, want empty", keys)
 	}
 }
 
@@ -218,12 +232,28 @@ func TestInputsServeRoundTripRedactsTheLog(t *testing.T) {
 	if !got.OK || !strings.Contains(string(got.Result), replaced) || strings.Contains(string(got.Result), secret) {
 		t.Fatalf("replaced get = %s", got.Result)
 	}
+	deleted := inputsCall(t, a, "jarvis.inputs.delete", map[string]string{"application": InputsApplication, "key": "email"})
+	if !deleted.OK || string(deleted.Result) != `{"deleted":true}` {
+		t.Fatalf("delete = %+v %s", deleted, deleted.Result)
+	}
+	deletedAgain := inputsCall(t, a, "jarvis.inputs.delete", map[string]string{"application": InputsApplication, "key": "email"})
+	if !deletedAgain.OK || string(deletedAgain.Result) != `{"deleted":false}` {
+		t.Fatalf("second delete = %+v %s", deletedAgain, deletedAgain.Result)
+	}
+	badDelete := inputsCall(t, a, "jarvis.inputs.delete", map[string]string{"application": InputsApplication, "key": "member_id"})
+	if badDelete.OK {
+		t.Fatalf("unknown key delete succeeded: %+v", badDelete)
+	}
+	afterDelete := inputsCall(t, a, "jarvis.inputs.list-keys", map[string]string{"application": InputsApplication})
+	if !afterDelete.OK || string(afterDelete.Result) != `{"keys":["phone"]}` {
+		t.Fatalf("list after delete = %+v %s", afterDelete, afterDelete.Result)
+	}
 	logRaw, err := os.ReadFile(filepath.Join(root, ".local", "inputs", "serve.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(logRaw), secret) || strings.Contains(string(logRaw), phone) || strings.Contains(string(logRaw), replaced) || !strings.Contains(string(logRaw), "[redacted]") {
-		t.Fatalf("serve log did not redact stored values: %s", logRaw)
+	if strings.Contains(string(logRaw), secret) || strings.Contains(string(logRaw), phone) || strings.Contains(string(logRaw), replaced) || !strings.Contains(string(logRaw), "[redacted]") || !strings.Contains(string(logRaw), "op=delete") {
+		t.Fatalf("serve log did not redact stored values or record delete: %s", logRaw)
 	}
 
 	rejected := inputsCall(t, a, "jarvis.inputs.put", map[string]any{
@@ -281,6 +311,9 @@ func TestInputsLogNeverContainsValuesEvenWhenStoredValuesOverlap(t *testing.T) {
 	if _, err = a.inputsList(ctx, InputsApplication); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = a.inputsDelete(ctx, InputsApplication, "email"); err != nil {
+		t.Fatal(err)
+	}
 	logRaw, err := os.ReadFile(filepath.Join(root, ".local", "inputs", "serve.log"))
 	if err != nil {
 		t.Fatal(err)
@@ -290,10 +323,26 @@ func TestInputsLogNeverContainsValuesEvenWhenStoredValuesOverlap(t *testing.T) {
 		"op=put actor=person application=vani key=city value=[redacted]",
 		"op=get actor=person application=vani key=email value=[redacted]",
 		"op=list-keys actor=person application=vani key=",
+		"op=delete actor=person application=vani key=email value=[redacted]",
 	}
 	got := strings.Split(strings.TrimSpace(string(logRaw)), "\n")
-	if strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("serve log carries more than the operation, application, key and a redaction marker:\n%s", logRaw)
+	if len(got) != len(want) {
+		t.Fatalf("serve log line count = %d, want %d:\n%s", len(got), len(want), logRaw)
+	}
+	for i, line := range got {
+		ts, rest, ok := strings.Cut(line, " ")
+		if !ok {
+			t.Fatalf("line %d missing timestamp separator: %q", i, line)
+		}
+		if !strings.HasSuffix(ts, "Z") {
+			t.Fatalf("line %d timestamp %q is not UTC RFC 3339", i, ts)
+		}
+		if _, err = time.Parse(time.RFC3339, ts); err != nil {
+			t.Fatalf("line %d invalid RFC 3339 timestamp %q: %v", i, ts, err)
+		}
+		if rest != want[i] {
+			t.Fatalf("line %d = %q, want %q", i, rest, want[i])
+		}
 	}
 }
 
@@ -374,10 +423,65 @@ func inputsCall(t *testing.T, a *App, op string, params any) serve.Response {
 	}
 }
 
-// A yolo-mode inputs.put is attributable: the audit line names the agent.
+// A yolo-mode inputs.put is attributable: the audit line names the agent and carries a UTC timestamp.
 func TestInputsAuditLineNamesTheAgent(t *testing.T) {
 	a := &App{cfg: Config{Operator: OperatorAgent}}
-	if got := inputsLogLine("put", "vani", "email", a.actor()); got != "op=put actor=agent application=vani key=email value=[redacted]" {
+	got := inputsLogLine("put", "vani", "email", a.actor())
+	ts, rest, ok := strings.Cut(got, " ")
+	if !ok || !strings.HasSuffix(ts, "Z") {
+		t.Fatalf("audit line %q missing UTC RFC 3339 timestamp", got)
+	}
+	if _, err := time.Parse(time.RFC3339, ts); err != nil {
+		t.Fatalf("audit line %q has invalid RFC 3339 timestamp: %v", got, err)
+	}
+	if rest != "op=put actor=agent application=vani key=email value=[redacted]" {
 		t.Fatalf("audit line %q does not name the agent", got)
+	}
+}
+
+func TestAppendInputsLogRotatesAtOneMiB(t *testing.T) {
+	root := t.TempDir()
+	a := &App{cfg: Config{Root: root}}
+	dir := filepath.Join(root, ".local", "inputs")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, "serve.log")
+	backupPath := filepath.Join(dir, "serve.log.1")
+	initial := strings.Repeat("a", (1<<20)+1)
+	if err := os.WriteFile(logPath, []byte(initial), 0644); err != nil {
+		t.Fatal(err)
+	}
+	line := inputsLogLine("put", "vani", "email", "person")
+	if err := a.appendInputsLog(line); err != nil {
+		t.Fatal(err)
+	}
+	backupInfo, err := os.Lstat(backupPath)
+	if err != nil {
+		t.Fatalf("expected rotated backup serve.log.1: %v", err)
+	}
+	if backupInfo.Mode().Perm() != 0600 {
+		t.Fatalf("serve.log.1 permissions = %o, want 0600", backupInfo.Mode().Perm())
+	}
+	backupRaw, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(backupRaw) != initial {
+		t.Fatalf("serve.log.1 length = %d, want %d", len(backupRaw), len(initial))
+	}
+	currentInfo, err := os.Lstat(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if currentInfo.Mode().Perm() != 0600 {
+		t.Fatalf("serve.log permissions = %o, want 0600", currentInfo.Mode().Perm())
+	}
+	currentRaw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(currentRaw)) != line {
+		t.Fatalf("serve.log = %q, want %q", string(currentRaw), line)
 	}
 }

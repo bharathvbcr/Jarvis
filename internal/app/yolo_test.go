@@ -32,10 +32,13 @@ func TestYoloAdmitsDiskBackedHumanOps(t *testing.T) {
 	a, _ := agentApp(t)
 	wantCode(t, a.AdmitAgent("jarvis.catalog.promote", json.RawMessage(`{"id":"bank.balance","revision":"1"}`), true, AgentModeYolo), "")
 	wantCode(t, a.AdmitAgent("jarvis.inputs.put", json.RawMessage(`{"application":"vani","key":"k","value":{}}`), false, AgentModeYolo), "")
+	wantCode(t, a.AdmitAgent("jarvis.inputs.delete", json.RawMessage(`{"application":"vani","key":"k"}`), false, AgentModeYolo), "")
 	// Values stay off argv even in yolo.
 	wantCode(t, a.AdmitAgent("jarvis.inputs.put", json.RawMessage(`{}`), true, AgentModeYolo), ErrAgentRefused)
+	wantCode(t, a.AdmitAgent("jarvis.inputs.delete", json.RawMessage(`{}`), true, AgentModeYolo), ErrAgentRefused)
 	// The same ops stay refused outside yolo.
 	wantCode(t, a.AdmitAgent("jarvis.catalog.promote", nil, false, AgentModeDefault), ErrAgentRefused)
+	wantCode(t, a.AdmitAgent("jarvis.inputs.delete", nil, false, AgentModeDefault), ErrAgentRefused)
 }
 
 func TestYoloKeepsLiveOpsDisclosureAndConfinement(t *testing.T) {
