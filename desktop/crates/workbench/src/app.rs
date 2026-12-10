@@ -66,7 +66,9 @@ pub struct Workbench {
     selected_id: String,
     source: String,
     editor: Option<Document>,
+    editor_stale: bool,
     editor_error: String,
+    activity_collapsed: bool,
     baseline: String,
     compiled_source: String,
     compiler_error: String,
@@ -136,7 +138,9 @@ impl Workbench {
             selected_id: String::new(),
             source: String::new(),
             editor: None,
+            editor_stale: false,
             editor_error: String::new(),
+            activity_collapsed: false,
             baseline: String::new(),
             compiled_source: String::new(),
             compiler_error: String::new(),
@@ -203,6 +207,26 @@ impl Workbench {
     fn busy(&self, op: &str) -> bool {
         self.pending.values().any(|p| p.op == op)
             || self.jobs.values().any(|job| job.original.op == op)
+    }
+
+    fn can_request(&self, op: &str) -> bool {
+        self.ready && !self.busy(op) && self.pending.len() < MAX_PENDING
+    }
+
+    fn repaint_interval(&self) -> Option<Duration> {
+        let active_run = !self.run_id.is_empty()
+            && self
+                .run
+                .as_ref()
+                .is_none_or(|r| !r.finished || self.records.len() < self.total_records);
+        let active_discovery = !self.discovery_id.is_empty() && !self.discovery_finished;
+        if !self.pending.is_empty() || !self.jobs.is_empty() || active_run || active_discovery {
+            Some(Duration::from_millis(100))
+        } else if self.ready {
+            Some(Duration::from_secs(1))
+        } else {
+            None
+        }
     }
 
     fn request(&mut self, op: &str, params: Value, subject: &str) -> bool {
@@ -522,11 +546,6 @@ impl Workbench {
                     "Asynchronous job receipt is incompatible or exceeds the queue limit.".into(),
                 );
             }
-            match pending.op.as_str() {
-                "jarvis.doctor" => self.doctor = Value::Null,
-                "jarvis.evidence.verify" => self.evidence = Value::Null,
-                _ => {}
-            }
             self.notice = format!("{} job pending.", pending.op);
             self.jobs.insert(
                 id.into(),
@@ -609,10 +628,12 @@ impl Workbench {
                 match Document::from_compiled_source(&self.source) {
                     Ok(document) => {
                         self.editor = Some(document);
+                        self.editor_stale = false;
                         self.editor_error.clear();
                     }
                     Err(error) => {
                         self.editor = None;
+                        self.editor_stale = false;
                         self.editor_error =
                             format!("Structured editor cannot preserve this document: {error}");
                     }
@@ -677,6 +698,9 @@ impl Workbench {
                     return Err("The editor changed while creating the anchor; the returned template was discarded.".into());
                 }
                 let created: Created = decode(value)?;
+                if self.editor_stale {
+                    return Err("Compile a capability before inserting an anchor".into());
+                }
                 let document = self
                     .editor
                     .as_ref()
@@ -949,10 +973,8 @@ impl Workbench {
             } else {
                 ui.label(&self.notice);
             }
-            for job in self.jobs.values() {
-                ui.small(format!("{} · {}", job.original.op, job.status));
-            }
         });
+        self.activity_bar_ui(ui);
         egui::Panel::left("navigation")
             .resizable(false)
             .default_size(170.0)
@@ -989,31 +1011,116 @@ impl Workbench {
                     Tab::Evidence => self.evidence_ui(ui),
                 });
         });
-        ui.ctx().request_repaint_after(Duration::from_millis(100));
+        if let Some(delay) = self.repaint_interval() {
+            ui.ctx().request_repaint_after(delay);
+        }
+    }
+
+    fn activity_bar_ui(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("activity-bar").show(ui, |ui| {
+            let active_count = self.pending.len() + self.jobs.len();
+            if active_count == 0 {
+                ui.horizontal(|ui| {
+                    ui.small("Activity · Idle");
+                });
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.small(format!(
+                    "Activity · {} request(s) · {} job(s)",
+                    self.pending.len(),
+                    self.jobs.len()
+                ));
+                let toggle = if self.activity_collapsed {
+                    "Expand"
+                } else {
+                    "Collapse"
+                };
+                if ui.small_button(toggle).clicked() {
+                    self.activity_collapsed = !self.activity_collapsed;
+                }
+            });
+            if !self.activity_collapsed {
+                egui::ScrollArea::vertical()
+                    .id_salt("activity-list")
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        for (id, job) in &self.jobs {
+                            let subject = if job.original.subject.is_empty() {
+                                id.as_str()
+                            } else {
+                                job.original.subject.as_str()
+                            };
+                            ui.small(format!(
+                                "Job {} · {} · {} ({}s)",
+                                job.original.op,
+                                job.status,
+                                subject,
+                                job.original.sent.elapsed().as_secs()
+                            ));
+                        }
+                        for pending in self.pending.values() {
+                            if pending.subject.is_empty() {
+                                ui.small(format!(
+                                    "Request {} · pending ({}s)",
+                                    pending.op,
+                                    pending.sent.elapsed().as_secs()
+                                ));
+                            } else {
+                                ui.small(format!(
+                                    "Request {} · {} ({}s)",
+                                    pending.op,
+                                    pending.subject,
+                                    pending.sent.elapsed().as_secs()
+                                ));
+                            }
+                        }
+                    });
+            }
+        });
     }
 
     fn catalog_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Capability catalog");
-        if ui.button("Refresh catalog").clicked() {
+        if ui
+            .add_enabled(
+                self.can_request("jarvis.catalog.list"),
+                egui::Button::new("Refresh catalog"),
+            )
+            .clicked()
+        {
             self.request("jarvis.catalog.list", json!({}), "");
         }
         if self.entries.is_empty() {
             ui.label("No registered capabilities yet. Load a capability path in the editor or register a compiled revision.");
         }
+        let can_read = self.can_request("jarvis.capability.read");
         ui.horizontal(|ui| {
-            if ui.button("Load balance example").clicked() {
+            if ui
+                .add_enabled(can_read, egui::Button::new("Load balance example"))
+                .clicked()
+            {
                 self.load_example(false);
             }
-            if ui.button("Load subaccount example").clicked() {
+            if ui
+                .add_enabled(can_read, egui::Button::new("Load subaccount example"))
+                .clicked()
+            {
                 self.load_example(true);
             }
         });
+        let can_open = self.can_request("jarvis.capability.read")
+            && self.can_request("jarvis.catalog.history");
         let mut selected = None;
         for entry in &self.entries {
             ui.group(|ui| {
                 ui.horizontal(|ui| {
                     if ui
-                        .button(format!("Open {} / {}", entry.id, entry.revision))
+                        .add_enabled(
+                            can_open,
+                            egui::Button::new(format!("Open {} / {}", entry.id, entry.revision)),
+                        )
                         .clicked()
                     {
                         selected = Some(entry.clone());
@@ -1039,7 +1146,12 @@ impl Workbench {
         }
         ui.separator();
         ui.heading("Promotion history");
-        json_view(ui, &self.history);
+        json_view(
+            ui,
+            &self.history,
+            self.busy("jarvis.catalog.history"),
+            "Select a capability to view promotion history.",
+        );
     }
 
     fn editor_ui(&mut self, ui: &mut egui::Ui) {
@@ -1052,56 +1164,101 @@ impl Workbench {
             4096,
             false,
         );
-        if ui.button("Load capability").clicked() {
+        if ui
+            .add_enabled(
+                self.can_request("jarvis.capability.read"),
+                egui::Button::new("Load capability"),
+            )
+            .clicked()
+        {
             let path = self.capability_path.clone();
             self.request("jarvis.capability.read", json!({"path":path}), &path);
         }
-        if let Some(document) = &mut self.editor {
-            if document.ui(ui) {
+        ui.columns(2, |columns| {
+            let left = &mut columns[0];
+            egui::ScrollArea::vertical()
+                .id_salt("editor-forms-scroll")
+                .max_height(420.0)
+                .show(left, |ui| {
+                    if let Some(document) = &mut self.editor {
+                        if self.editor_stale {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(180, 110, 20),
+                                "Recompile to sync forms",
+                            );
+                        } else {
+                            ui.label("Forms synced with capability JSON");
+                        }
+                        let mut changed = false;
+                        ui.add_enabled_ui(!self.editor_stale, |ui| {
+                            changed = document.ui(ui);
+                        });
+                        if !self.editor_stale && changed {
+                            self.notice = "Capability source changed. Compile before invoking or promoting.".into();
+                            match document.source() {
+                                Ok(source) => {
+                                    self.source = source;
+                                    self.compiler_error.clear();
+                                    self.editor_error.clear();
+                                }
+                                Err(error) => {
+                                    self.editor_error = error;
+                                }
+                            }
+                        }
+                    } else {
+                        ui.label("Load or compile a capability to open its structured forms. Raw edits require canonical compilation before forms can preserve them.");
+                    }
+                    if !self.editor_error.is_empty() {
+                        ui.colored_label(egui::Color32::RED, &self.editor_error);
+                    }
+                });
+            let right = &mut columns[1];
+            let label = right.label("Capability JSON");
+            let changed = egui::ScrollArea::vertical()
+                .id_salt("editor-json-scroll")
+                .max_height(420.0)
+                .show(right, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.source)
+                            .code_editor()
+                            .desired_rows(20)
+                            .desired_width(f32::INFINITY)
+                            .char_limit(1024 * 1024),
+                    )
+                    .labelled_by(label.id)
+                    .changed()
+                })
+                .inner;
+            if changed {
+                self.compiler_error.clear();
+                self.editor_stale = true;
                 self.notice =
                     "Capability source changed. Compile before invoking or promoting.".into();
-                match document.source() {
-                    Ok(source) => {
-                        self.source = source;
-                        self.compiler_error.clear();
-                        self.editor_error.clear();
-                    }
-                    Err(error) => {
-                        self.editor_error = error;
-                    }
-                }
             }
-        } else {
-            ui.label("Load or compile a capability to open its structured forms. Raw edits require canonical compilation before forms can preserve them.");
-        }
-        if !self.editor_error.is_empty() {
-            ui.colored_label(egui::Color32::RED, &self.editor_error);
-        }
-        let label = ui.label("Capability JSON");
-        let changed = ui
-            .add(
-                egui::TextEdit::multiline(&mut self.source)
-                    .code_editor()
-                    .desired_rows(16)
-                    .desired_width(f32::INFINITY)
-                    .char_limit(1024 * 1024),
-            )
-            .labelled_by(label.id)
-            .changed();
-        if changed {
-            self.compiler_error.clear();
-            self.editor = None;
-            self.notice = "Capability source changed. Compile before invoking or promoting.".into();
-        }
+        });
+        let can_compile = self.can_request("jarvis.capability.compile");
+        let can_promote = self.can_request("jarvis.catalog.promote")
+            && self.current_compilation()
+            && !self.capability_path.is_empty();
         ui.horizontal(|ui| {
-            if ui.button("Compile").clicked() {
+            if ui
+                .add_enabled(can_compile, egui::Button::new("Compile"))
+                .clicked()
+            {
                 self.request(
                     "jarvis.capability.compile",
                     json!({"source":self.source,"register":false}),
                     "",
                 );
             }
-            if ui.button("Compile & register revision").clicked() {
+            if ui
+                .add_enabled(
+                    can_compile,
+                    egui::Button::new("Compile & register revision"),
+                )
+                .clicked()
+            {
                 self.request(
                     "jarvis.capability.compile",
                     json!({"source":self.source,"register":true}),
@@ -1109,10 +1266,7 @@ impl Workbench {
                 );
             }
             if ui
-                .add_enabled(
-                    self.current_compilation() && !self.capability_path.is_empty(),
-                    egui::Button::new("Promote revision"),
-                )
+                .add_enabled(can_promote, egui::Button::new("Promote revision"))
                 .clicked()
                 && let Some(capability) = &self.capability
             {
@@ -1153,11 +1307,11 @@ impl Workbench {
         ui.label(
             "Assisted recovery is requested explicitly while paused and leaves resumption to you.",
         );
-        let can_start = self.current_compilation()
+        let can_start = self.can_request("jarvis.run.start")
+            && self.current_compilation()
             && self.run_list.desktop_owner.is_empty()
             && !self.capability_path.is_empty()
             && !self.contract_path.is_empty()
-            && !self.busy("jarvis.run.start")
             && self.discovery_finished
             && self.run.as_ref().is_none_or(|r| r.finished);
         if ui
@@ -1178,7 +1332,9 @@ impl Workbench {
         );
         if ui
             .add_enabled(
-                self.current_compilation() && !self.capability_path.is_empty(),
+                self.can_request("jarvis.codegen")
+                    && self.current_compilation()
+                    && !self.capability_path.is_empty(),
                 egui::Button::new("Generate Go binding"),
             )
             .clicked()
@@ -1384,7 +1540,7 @@ impl Workbench {
                 ui.heading("Observation after uncertain delivery");
                 ui.label("The action outcome remains unknown and acceptance remains incomplete. A later UI observation does not prove durable application state. This run cannot resume or repeat the action.");
                 if let Ok(value) = serde_json::to_value(reconciliation) {
-                    json_view(ui, &value);
+                    json_view(ui, &value, false, "No reconciliation report.");
                 }
                 if reconciliation.status == "observed"
                     && ui.button("Show reconciliation capture").clicked()
@@ -1511,7 +1667,7 @@ impl Workbench {
                 egui::CollapsingHeader::new("Typed outputs").show(ui, |ui| {
                     for (name, value) in outputs {
                         ui.label(name);
-                        json_view(ui, value);
+                        json_view(ui, value, false, "No output value.");
                     }
                 });
             }
@@ -1521,16 +1677,16 @@ impl Workbench {
                         ui.label("Visual locator: exhaustive exact native matching is required. Semantic candidate scores cannot authorize this target.");
                         let mut selector = matching.selector.clone();
                         if let Some(visual) = selector.get_mut("visual").and_then(Value::as_object_mut) { visual.remove("png_base64"); }
-                        json_view(ui, &selector);
+                        json_view(ui, &selector, false, "No selector details.");
                         if let Some(visual) = &run.state.observation.visual {
                             ui.label("One native match is bound to this observation.");
-                            if let Ok(value) = serde_json::to_value(visual) { json_view(ui, &value); }
+                            if let Ok(value) = serde_json::to_value(visual) { json_view(ui, &value, false, "No visual match details."); }
                         } else { ui.label("No bound native visual match is available; inspect the recorded refusal."); }
                         return;
                     }
                     ui.label(format!("{} · {} exact matches · {} of {} candidates shown{}", matching.confidence, matching.exact_matches, matching.candidates.len(), matching.total_candidates, if matching.truncated { " · truncated" } else { "" }));
                     ui.label("Score is the fraction of requested semantic fields matched. It is not a probability or an approval.");
-                    json_view(ui, &matching.selector);
+                    json_view(ui, &matching.selector, false, "No selector details.");
                     egui::ScrollArea::horizontal().id_salt("candidate-scroll").show(ui, |ui| {
                         egui::Grid::new("candidate-table").striped(true).show(ui, |ui| {
                             for heading in ["Control", "Role / name", "Matched", "Score", "Missing", "Enabled / editable"] { ui.strong(heading); } ui.end_row();
@@ -1620,7 +1776,7 @@ impl Workbench {
         {
             ui.heading("Selected record / refusal inspector");
             if let Ok(value) = serde_json::to_value(record) {
-                json_view(ui, &value);
+                json_view(ui, &value, false, "No record details.");
             }
             if let Some(after) = &record.observation {
                 if let Some(before) = self.records[..index]
@@ -1875,8 +2031,9 @@ impl Workbench {
                 let label = ui.label("Click Y inside template");
                 ui.add(egui::DragValue::new(&mut self.anchor_click.y).range(0..=127)).labelled_by(label.id);
             });
-            if self.editor.is_none() { ui.label("Load or compile a capability to receive this target."); }
-            if ui.add_enabled(self.editor.is_some() && !self.busy("jarvis.anchor.create"), egui::Button::new("Create and insert visual anchor")).clicked() {
+            let editor_ready = self.editor.is_some() && !self.editor_stale;
+            if !editor_ready { ui.label("Load or compile a capability to receive this target."); }
+            if ui.add_enabled(editor_ready && self.can_request("jarvis.anchor.create"), egui::Button::new("Create and insert visual anchor")).clicked() {
                 let key = self.anchor_key.clone();
                 self.request("jarvis.anchor.create", json!({"run_id":run_id,"observation_id":observation_id,"epoch":epoch,"crop":self.anchor_crop,"search":self.anchor_search,"click":self.anchor_click}), &key);
             }
@@ -1949,7 +2106,14 @@ impl Workbench {
                 "",
             );
         }
-        json_view(ui, &self.discovery);
+        json_view(
+            ui,
+            &self.discovery,
+            !self.discovery_finished
+                || self.busy("jarvis.discovery.start")
+                || self.busy("jarvis.discovery.get"),
+            "No discovery run started.",
+        );
         if !self.discovery_id.is_empty() && ui.button("Inspect live discovery session").clicked() {
             self.select_run(self.discovery_id.clone());
         }
@@ -1998,10 +2162,21 @@ impl Workbench {
 
     fn diagnostics_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Diagnostics");
-        if ui.button("Run doctor").clicked() {
+        if ui
+            .add_enabled(
+                self.can_request("jarvis.doctor"),
+                egui::Button::new("Run doctor"),
+            )
+            .clicked()
+        {
             self.request("jarvis.doctor", json!({}), "");
         }
-        json_view(ui, &self.doctor);
+        json_view(
+            ui,
+            &self.doctor,
+            self.busy("jarvis.doctor"),
+            "Run doctor to inspect environment diagnostics.",
+        );
         ui.separator();
         ui.heading("Gemini credential");
         ui.label("The backend keeps this credential in memory. Sending it clears this field; request payloads and backend stderr are never logged by this workbench.");
@@ -2015,7 +2190,7 @@ impl Workbench {
         );
         if ui
             .add_enabled(
-                !self.key.is_empty() && !self.busy("jarvis.key.set"),
+                !self.key.is_empty() && self.can_request("jarvis.key.set"),
                 egui::Button::new("Set session credential"),
             )
             .clicked()
@@ -2036,7 +2211,9 @@ impl Workbench {
         }
         if ui
             .add_enabled(
-                !self.run_id.is_empty() && self.run.as_ref().is_some_and(|r| r.finished),
+                self.can_request("jarvis.evidence.verify")
+                    && !self.run_id.is_empty()
+                    && self.run.as_ref().is_some_and(|r| r.finished),
                 egui::Button::new("Verify recorded evidence"),
             )
             .clicked()
@@ -2044,7 +2221,12 @@ impl Workbench {
             let id = self.run_id.clone();
             self.request("jarvis.evidence.verify", json!({"run_id":id}), &id);
         }
-        json_view(ui, &self.evidence);
+        json_view(
+            ui,
+            &self.evidence,
+            self.busy("jarvis.evidence.verify"),
+            "Verify recorded evidence for a finished run to view results.",
+        );
         editable_text(
             ui,
             "Export ZIP path",
@@ -2055,7 +2237,8 @@ impl Workbench {
         );
         if ui
             .add_enabled(
-                !self.run_id.is_empty()
+                self.can_request("jarvis.evidence.export")
+                    && !self.run_id.is_empty()
                     && self.export_path.ends_with(".zip")
                     && self.run.as_ref().is_some_and(|r| r.finished),
                 egui::Button::new("Export evidence bundle"),
@@ -2080,12 +2263,19 @@ impl Workbench {
             4096,
             false,
         );
-        if ui.button("Load offline trace").clicked() {
+        if ui
+            .add_enabled(
+                self.can_request("jarvis.trace.load"),
+                egui::Button::new("Load offline trace"),
+            )
+            .clicked()
+        {
             self.request("jarvis.trace.load", json!({"path":self.trace_path}), "");
         }
         if ui
             .add_enabled(
-                self.current_compilation()
+                self.can_request("jarvis.trace.replay")
+                    && self.current_compilation()
                     && !self.capability_path.is_empty()
                     && !self.trace_path.is_empty(),
                 egui::Button::new("Replay trace & compare final state"),
@@ -2099,7 +2289,12 @@ impl Workbench {
                 Err(error) => self.error = error,
             }
         }
-        json_view(ui, &self.trace);
+        json_view(
+            ui,
+            &self.trace,
+            self.busy("jarvis.trace.load") || self.busy("jarvis.trace.replay"),
+            "Load or replay an offline trace to inspect results.",
+        );
     }
 }
 
@@ -2122,10 +2317,23 @@ fn run_status(run: &RunSnapshot) -> String {
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|error| format!("Backend schema mismatch: {error}"))
 }
-fn json_view(ui: &mut egui::Ui, value: &Value) {
+fn json_view(ui: &mut egui::Ui, value: &Value, is_loading: bool, empty_message: &str) {
     if value.is_null() {
-        ui.label("No result loaded.");
+        if is_loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading…");
+            });
+        } else {
+            ui.label(empty_message);
+        }
         return;
+    }
+    if is_loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Refreshing… showing previous result.");
+        });
     }
     struct Preview(Vec<u8>);
     impl std::io::Write for Preview {
@@ -2718,7 +2926,7 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        assert!(app.doctor.is_null());
+        assert_eq!(app.doctor["qualification"], "old_result");
         assert!(app.busy("jarvis.doctor"));
         let mut harness = harness(app);
         assert!(
@@ -2732,7 +2940,7 @@ mod tests {
         let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
         assert_eq!(request["op"], "jarvis.run.control");
         assert_eq!(request["params"]["control"]["observation_id"], "obs-14");
-        assert!(harness.state().doctor.is_null());
+        assert_eq!(harness.state().doctor["qualification"], "old_result");
         let result = harness.state_mut().resolve_job(pending("jarvis.job.get", "job-1"), json!({"job_id":"job-1","operation":"jarvis.doctor","status":"succeeded","result":{"qualification":"not_tested"}})).unwrap().unwrap();
         harness
             .state_mut()
@@ -2943,5 +3151,312 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn split_pane_raw_json_edit_preserves_and_dims_forms_without_vertical_jump() {
+        let (mut app, _input, _output) = app();
+        let source = include_str!("../../../../examples/balance.json");
+        app.tab = Tab::Editor;
+        app.source = source.into();
+        app.compiled_source = source.into();
+        app.capability_path = "balance.json".into();
+        app.compiled_path = app.capability_path.clone();
+        app.digest = "compiled-digest".into();
+        app.capability = Some(serde_json::from_str(source).unwrap());
+        app.editor = Some(crate::editor::Document::from_compiled_source(source).unwrap());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(960.0, 720.0))
+            .build_ui_state(|ui, app| app.draw(ui), app);
+        harness.run_steps(3);
+
+        let revision_before = harness
+            .get_by_role_and_label(Role::TextInput, "Revision")
+            .accesskit_node()
+            .raw_bounds()
+            .expect("revision bounds");
+        let json_node = harness.get_by_role_and_label(Role::MultilineTextInput, "Capability JSON");
+        let json_before = json_node
+            .accesskit_node()
+            .raw_bounds()
+            .expect("json bounds");
+        assert!(
+            revision_before.x1 <= json_before.x0,
+            "structured forms must sit to the left of Capability JSON at 960x720"
+        );
+
+        let click_pos = egui::pos2(json_before.x0 as f32 + 16.0, json_before.y0 as f32 + 16.0);
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(click_pos));
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+        harness.event(egui::Event::Text(" ".into()));
+        harness.run_steps(3);
+
+        assert!(harness.state().editor.is_some());
+        assert!(harness.state().editor_stale);
+        assert!(harness.query_by_label("Recompile to sync forms").is_some());
+        let revision_after_node = harness.get_by_role_and_label(Role::TextInput, "Revision");
+        assert!(revision_after_node.accesskit_node().is_disabled());
+        let revision_after = revision_after_node
+            .accesskit_node()
+            .raw_bounds()
+            .expect("revision bounds after edit");
+        let json_after = harness
+            .get_by_role_and_label(Role::MultilineTextInput, "Capability JSON")
+            .accesskit_node()
+            .raw_bounds()
+            .expect("json bounds after edit");
+        assert_eq!(
+            revision_before.y0, revision_after.y0,
+            "left structured-forms column must not shift vertically"
+        );
+        assert_eq!(
+            json_before.y0, json_after.y0,
+            "right Capability JSON column must not shift vertically"
+        );
+    }
+
+    #[test]
+    fn active_jobs_preserve_prior_output_and_remain_visible_across_tabs() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.doctor".into());
+        app.ops.insert("jarvis.evidence.verify".into());
+        app.tab = Tab::Diagnostics;
+        app.doctor = json!({"qualification":"prior_ok"});
+        app.evidence = json!({"verdict":"prior_pass"});
+        app.run_id = "run-1".into();
+        let mut finished = snapshot();
+        finished.finished = true;
+        app.run = Some(finished);
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Activity · Idle").is_some());
+
+        harness
+            .get_by_role_and_label(Role::Button, "Run doctor")
+            .click();
+        harness.run_steps(2);
+        let req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req["op"], "jarvis.doctor");
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Run doctor")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Refreshing… showing previous result.")
+                .is_some()
+        );
+
+        let pending_doc = harness
+            .state_mut()
+            .pending
+            .remove(req["id"].as_str().unwrap())
+            .unwrap();
+        assert!(
+            harness
+                .state_mut()
+                .resolve_job(pending_doc, json!({"job_id":"job-doc","status":"pending"}))
+                .unwrap()
+                .is_none()
+        );
+        harness.run_steps(2);
+        assert_eq!(harness.state().doctor["qualification"], "prior_ok");
+        assert!(
+            harness
+                .query_by_label_contains("Job jarvis.doctor · pending")
+                .is_some()
+        );
+
+        // Switch to Catalog tab: active job stays visible in the bottom activity bar.
+        harness.state_mut().tab = Tab::Catalog;
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label_contains("Job jarvis.doctor · pending")
+                .is_some()
+        );
+
+        // Collapsing hides the detail rows while keeping the summary bar.
+        harness
+            .get_by_role_and_label(Role::Button, "Collapse")
+            .click();
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label_contains("Job jarvis.doctor · pending")
+                .is_none()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Expand")
+            .click();
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label_contains("Job jarvis.doctor · pending")
+                .is_some()
+        );
+
+        // Verify recorded evidence preserves prior output and shows loading banner.
+        harness.state_mut().tab = Tab::Evidence;
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Verify recorded evidence")
+            .click();
+        harness.run_steps(2);
+        let ev_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(ev_req["op"], "jarvis.evidence.verify");
+        let pending_ev = harness
+            .state_mut()
+            .pending
+            .remove(ev_req["id"].as_str().unwrap())
+            .unwrap();
+        assert!(
+            harness
+                .state_mut()
+                .resolve_job(pending_ev, json!({"job_id":"job-ev","status":"pending"}))
+                .unwrap()
+                .is_none()
+        );
+        harness.run_steps(2);
+        assert_eq!(harness.state().evidence["verdict"], "prior_pass");
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Verify recorded evidence")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Refreshing… showing previous result.")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label_contains("Job jarvis.evidence.verify · pending")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn action_buttons_disable_when_busy_or_disconnected_and_prevent_duplicate_requests() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.catalog.list".into());
+        app.ops.insert("jarvis.doctor".into());
+        app.trace_path = "/run/trace.json".into();
+
+        let mut harness = harness(app);
+        for (tab, label, expected_op) in [
+            (Tab::Catalog, "Refresh catalog", "jarvis.catalog.list"),
+            (Tab::Editor, "Compile", "jarvis.capability.compile"),
+            (Tab::Diagnostics, "Run doctor", "jarvis.doctor"),
+            (Tab::Evidence, "Load offline trace", "jarvis.trace.load"),
+        ] {
+            harness.state_mut().tab = tab;
+            harness.state_mut().error.clear();
+            harness.run_steps(2);
+            harness.get_by_role_and_label(Role::Button, label).click();
+            harness.run_steps(2);
+            let sent: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+            assert_eq!(sent["op"], expected_op);
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, label)
+                    .accesskit_node()
+                    .is_disabled(),
+                "{label} must disable while {expected_op} is pending"
+            );
+            // Rapid second click must not enqueue a duplicate or emit an error banner.
+            harness.get_by_role_and_label(Role::Button, label).click();
+            harness.run_steps(2);
+            assert!(input.try_recv().is_err());
+            assert!(
+                harness.state().error.is_empty(),
+                "unexpected error after rapid click on {label}: {}",
+                harness.state().error
+            );
+            harness.state_mut().pending.clear();
+            harness.run_steps(2);
+        }
+
+        // Disconnected state disables action buttons across tabs.
+        harness.state_mut().ready = false;
+        for (tab, label) in [
+            (Tab::Catalog, "Refresh catalog"),
+            (Tab::Editor, "Compile"),
+            (Tab::Diagnostics, "Run doctor"),
+            (Tab::Evidence, "Load offline trace"),
+        ] {
+            harness.state_mut().tab = tab;
+            harness.run_steps(2);
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, label)
+                    .accesskit_node()
+                    .is_disabled(),
+                "{label} must disable while disconnected"
+            );
+        }
+    }
+
+    #[test]
+    fn repaint_cadence_uses_two_tier_interval() {
+        let (mut app, _input, _output) = app();
+        // Connected and idle -> 1000ms.
+        assert_eq!(app.repaint_interval(), Some(Duration::from_secs(1)));
+
+        // Pending request -> 100ms.
+        app.pending
+            .insert("req-1".into(), pending("jarvis.catalog.list", ""));
+        assert_eq!(app.repaint_interval(), Some(Duration::from_millis(100)));
+        app.pending.clear();
+        assert_eq!(app.repaint_interval(), Some(Duration::from_secs(1)));
+
+        // Active job -> 100ms.
+        app.resolve_job(
+            pending("jarvis.doctor", ""),
+            json!({"job_id":"job-1","status":"pending"}),
+        )
+        .unwrap();
+        assert_eq!(app.repaint_interval(), Some(Duration::from_millis(100)));
+        app.jobs.clear();
+        assert_eq!(app.repaint_interval(), Some(Duration::from_secs(1)));
+
+        // Active run -> 100ms; finished run with all records -> 1000ms.
+        app.run_id = "run-1".into();
+        app.run = Some(snapshot());
+        assert_eq!(app.repaint_interval(), Some(Duration::from_millis(100)));
+        app.run.as_mut().unwrap().finished = true;
+        assert_eq!(app.repaint_interval(), Some(Duration::from_secs(1)));
+        app.run_id.clear();
+        app.run = None;
+
+        // Active discovery -> 100ms; finished discovery -> 1000ms.
+        app.discovery_id = "disc-1".into();
+        app.discovery_finished = false;
+        assert_eq!(app.repaint_interval(), Some(Duration::from_millis(100)));
+        app.discovery_finished = true;
+        assert_eq!(app.repaint_interval(), Some(Duration::from_secs(1)));
+
+        // Disconnected and idle -> None.
+        app.ready = false;
+        assert_eq!(app.repaint_interval(), None);
     }
 }
