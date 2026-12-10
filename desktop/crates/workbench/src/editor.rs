@@ -250,6 +250,18 @@ impl Document {
     /// Only call for source that the canonical compiler has accepted. This
     /// parser is a lossless form adapter, not another compiler.
     pub fn from_compiled_source(source: &str) -> Result<Self, String> {
+        Self::parse_bounded(source)
+    }
+
+    /// Losslessly parse an edited draft so structured forms stay synced with
+    /// raw JSON. This never certifies a capability or satisfies compilation;
+    /// backend `jarvis.capability.compile` remains required before invocation
+    /// or promotion.
+    pub fn try_parse_draft(source: &str) -> Result<Self, String> {
+        Self::parse_bounded(source)
+    }
+
+    fn parse_bounded(source: &str) -> Result<Self, String> {
         if source.len() > 1024 * 1024 {
             return Err("Document exceeds 1 MiB.".into());
         }
