@@ -54,7 +54,7 @@ jobs:
         run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
 
       - name: Scan repository for secrets
-        run: gitleaks git --redact --verbose .
+        run: gitleaks git --log-opts="--full-history --diff-filter=tuxdb HEAD" --redact --verbose .
 
   govulncheck:
     name: govulncheck

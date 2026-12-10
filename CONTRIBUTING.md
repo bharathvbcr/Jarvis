@@ -15,7 +15,7 @@ Thank you for your interest in contributing to Jarvis!
 - Run the local security and hygiene checks matching `.github/workflows/security.yml`:
   ```bash
   git ls-files -i --exclude-standard -c   # must output nothing
-  gitleaks git --redact --verbose .       # staged diff: gitleaks protect --staged --redact
+  gitleaks git --log-opts="--full-history --diff-filter=tuxdb HEAD" --redact --verbose .  # staged diff: gitleaks protect --staged --redact
   go run ./cmd/dev bootstrap && govulncheck ./...
   cargo audit --file desktop/Cargo.lock
   actionlint

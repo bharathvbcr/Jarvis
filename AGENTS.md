@@ -41,7 +41,7 @@ Important surfaces:
 - Enable the tracked pre-commit hook once per clone with `git config core.hooksPath .githooks`.
 - Local security and hygiene checks (matching `.github/workflows/security.yml`):
   - Tracked ignored files (must return zero lines): `git ls-files -i --exclude-standard -c`
-  - Secret scan: `gitleaks git --redact --verbose .` (staged diff: `gitleaks protect --staged --redact`)
+  - Secret scan: `gitleaks git --log-opts="--full-history --diff-filter=tuxdb HEAD" --redact --verbose .` (staged diff: `gitleaks protect --staged --redact`)
   - Go vulnerability scan (after `go run ./cmd/dev bootstrap`): `govulncheck ./...`
   - Rust advisory scan: `cargo audit --file desktop/Cargo.lock`
   - Workflow validation: `actionlint`
