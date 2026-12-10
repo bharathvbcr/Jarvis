@@ -259,20 +259,34 @@ type testStep struct {
 //
 // dc-verify's json_contract audits DevCouncil's Go host and fails, by design,
 // when there is none, so the host is built from the pinned checkout first and
-// named in DEVCOUNCIL_BIN. host is outside the checkout, which check-pins
-// requires clean. The build needs GOWORK=off because Jarvis's go.work encloses
-// .local/upstream without listing DevCouncil, and hostEnv (the gusset engine's
-// cgo environment) because gusset does not compile without cgo.
+// named in DEVCOUNCIL_BIN. check-specs reuses that same built host binary to
+// validate Jarvis's specs from the repository root. host is outside the
+// checkout, which check-pins requires clean. The build needs GOWORK=off
+// because Jarvis's go.work encloses .local/upstream without listing
+// DevCouncil, and hostEnv (the gusset engine's cgo environment) because gusset
+// does not compile without cgo. When hostEnv is non-empty (unix with
+// --engine=true), the plan also runs the cgo Gusset race and engine-check
+// steps from `dev gusset`.
 func testSteps(root, manvi, dc, host string, hostEnv []string) []testStep {
-	return []testStep{
+	steps := []testStep{
 		{id: "go-jarvis", dir: root, name: "go", args: []string{"test", "./..."}},
 		{id: "go-manvi", dir: filepath.Join(manvi, "manvi"), name: "go", args: []string{"test", "./workflow/...", "./computer/...", "./llm/budget/...", "./session", "./tools", "./llm/replay", "./llm/gemini", "./llm/transport", "./agent", "./serve", "./gussetcheck"}},
 		{id: "cargo-desktop", dir: filepath.Join(root, "desktop"), name: "cargo", args: []string{"test", "--locked", "--workspace"}, needs: []string{"go-jarvis"}},
 		{id: "cargo-manvi-native", dir: filepath.Join(manvi, "native"), name: "cargo", args: []string{"test", "--locked", "--workspace"}},
 		{id: "devcouncil-host", dir: filepath.Join(dc, "backend", "go_orchestrator"), name: "go", args: []string{"build", "-o", host, "./cmd/devcouncil"}, env: append([]string{"GOWORK=off"}, hostEnv...)},
+		{id: "check-specs", dir: root, name: host, args: []string{"spec", "validate", "--all", "--strict"}, needs: []string{"devcouncil-host"}},
 		{id: "cargo-dc-verify", dir: filepath.Join(dc, "rust"), name: "cargo", args: []string{"test", "--locked", "-p", "dc-evidence", "-p", "dc-verify"}, env: []string{"DEVCOUNCIL_BIN=" + host}, needs: []string{"devcouncil-host"}},
 		{id: "qualify-boundaries", dir: root, name: "go", args: []string{"run", "./cmd/qualify", "--check-boundaries"}},
 	}
+	if len(hostEnv) > 0 {
+		env := append([]string(nil), hostEnv...)
+		steps = append(steps,
+			testStep{id: "gusset-jarvis-race", dir: root, name: "go", args: []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app"}, env: env},
+			testStep{id: "gusset-manvi", dir: filepath.Join(manvi, "manvi"), name: "go", args: []string{"test", "-count=1", "./gussetcheck", "./serve"}, env: env},
+			testStep{id: "gusset-check", dir: root, name: "go", args: []string{"run", "./cmd/jarvis", "gusset-check"}, env: env},
+		)
+	}
+	return steps
 }
 
 func copyBinary(src, dst string) error {

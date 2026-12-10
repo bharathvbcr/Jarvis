@@ -83,3 +83,77 @@ func TestDevCouncilHostBuildsUnderAnEnclosingWorkspace(t *testing.T) {
 		t.Fatalf("host not built at %s: %v", host, err)
 	}
 }
+
+func TestTestStepsRunsCheckSpecsAfterDevCouncilHost(t *testing.T) {
+	root, manvi, dc := "/j", "/j/.local/upstream/Manvi", "/j/.local/upstream/DevCouncil"
+	host := filepath.Join(t.TempDir(), "devcouncil")
+	for _, hostEnv := range [][]string{nil, {"CGO_ENABLED=1", "CGO_LDFLAGS=-L/x", "CGO_CFLAGS=-DKEY=1"}} {
+		steps := testSteps(root, manvi, dc, host, hostEnv)
+		for _, serial := range []bool{false, true} {
+			if err := validateSteps(steps, serial); err != nil {
+				t.Fatalf("hostEnv=%v serial=%v: %v", hostEnv, serial, err)
+			}
+		}
+		build := slices.IndexFunc(steps, func(s testStep) bool { return s.id == "devcouncil-host" })
+		specs := slices.IndexFunc(steps, func(s testStep) bool { return s.id == "check-specs" })
+		if build < 0 || specs < 0 {
+			t.Fatalf("plan lacks devcouncil-host (%d) or check-specs (%d): %+v", build, specs, steps)
+		}
+		if build >= specs {
+			t.Fatalf("check-specs at %d must follow devcouncil-host at %d", specs, build)
+		}
+		s := steps[specs]
+		if s.dir != root || s.name != host || !slices.Equal(s.args, []string{"spec", "validate", "--all", "--strict"}) {
+			t.Fatalf("check-specs step = %+v", s)
+		}
+		if !slices.Contains(s.needs, "devcouncil-host") {
+			t.Fatalf("check-specs needs %v, want devcouncil-host", s.needs)
+		}
+	}
+}
+
+func TestTestStepsConditionalCgoGussetSteps(t *testing.T) {
+	root, manvi, dc := "/j", "/j/.local/upstream/Manvi", "/j/.local/upstream/DevCouncil"
+	host := filepath.Join(t.TempDir(), "devcouncil")
+	engine := []string{"CGO_ENABLED=1", "CGO_LDFLAGS=-L/x", "CGO_CFLAGS=-DKEY=1"}
+
+	withEngine := testSteps(root, manvi, dc, host, engine)
+	for _, serial := range []bool{false, true} {
+		if err := validateSteps(withEngine, serial); err != nil {
+			t.Fatalf("with engine serial=%v: %v", serial, err)
+		}
+	}
+	wantSteps := []struct {
+		id   string
+		dir  string
+		args []string
+	}{
+		{"gusset-jarvis-race", root, []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app"}},
+		{"gusset-manvi", filepath.Join(manvi, "manvi"), []string{"test", "-count=1", "./gussetcheck", "./serve"}},
+		{"gusset-check", root, []string{"run", "./cmd/jarvis", "gusset-check"}},
+	}
+	for _, want := range wantSteps {
+		idx := slices.IndexFunc(withEngine, func(s testStep) bool { return s.id == want.id })
+		if idx < 0 {
+			t.Fatalf("plan with hostEnv lacks step %q: %+v", want.id, withEngine)
+		}
+		s := withEngine[idx]
+		if s.name != "go" || s.dir != want.dir || !slices.Equal(s.args, want.args) {
+			t.Fatalf("step %q = %+v, want dir=%q args=%q", want.id, s, want.dir, want.args)
+		}
+		for _, env := range engine {
+			if !slices.Contains(s.env, env) {
+				t.Fatalf("step %q env %q lacks %q", want.id, s.env, env)
+			}
+		}
+	}
+
+	for _, emptyEnv := range [][]string{nil, {}} {
+		withoutEngine := testSteps(root, manvi, dc, host, emptyEnv)
+		for _, want := range wantSteps {
+			if slices.IndexFunc(withoutEngine, func(s testStep) bool { return s.id == want.id }) >= 0 {
+				t.Fatalf("plan with empty hostEnv=%v unexpectedly included cgo step %q", emptyEnv, want.id)
+			}
+		}
+	}
+}

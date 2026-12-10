@@ -30,6 +30,17 @@ Important surfaces:
 5. `cmd/dev/` — cmd/dev: 5 files, go (3 entry, 2 tests)
 6. `desktop/crates/bank-demo/src/` — desktop/crates/bank-demo/src: 4 files, rust (1 entry)
 
+## Verification
+
+Run the same `cmd/dev` commands that the GitHub Actions `gate` job runs before opening a PR:
+
+```bash
+go run ./cmd/dev bootstrap     # clone pinned upstreams, write go.work, and run check-pins
+go run ./cmd/dev test          # Go & Cargo suites, dc-verify, strict spec validation, boundary check, and cgo Gusset race/check steps on unix
+go run ./cmd/dev build         # compile native Cargo binaries, link build/jarvis with cgo, run gusset-check, and bundle JarvisWorkbench.app on macOS
+go run ./cmd/dev check-specs   # standalone spec validation when devcouncil is already on PATH
+```
+
 ## Repository hygiene
 
 - Keep generated output in ignored, producer-owned directories. Use per-workspace Cargo targets and the native Go build cache; reuse valid caches instead of clearing them after every build.
