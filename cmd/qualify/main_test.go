@@ -151,7 +151,7 @@ func TestCancelledTrialHasOneBoundedCleanupWithoutRetry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	start := time.Now()
-	_, _, err := waitTrial(ctx, h, "run")
+	_, _, err := waitTrialWithApproval(ctx, h, "run", nil, expectedForm{})
 	if !errors.Is(err, context.Canceled) || !h.waited || len(h.controls) != 1 || h.controls[0] != "cancel" || time.Since(start) > time.Second {
 		t.Fatalf("unbounded/repeated cancellation: %+v %v", h, err)
 	}
@@ -172,13 +172,13 @@ func TestOracleDetectsSuccessfulUIWithChangedState(t *testing.T) {
 	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := oracle(path, "north"); err != nil {
-		t.Fatal(err)
+	if faultErr, _ := scenarioOracles(path, "north", "balance", false); faultErr != nil {
+		t.Fatal(faultErr)
 	}
 	if err := os.WriteFile(path, []byte(`{"schema_version":1,"tenant":"north","revision":1,"members":[]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := oracle(path, "north"); err == nil {
+	if faultErr, _ := scenarioOracles(path, "north", "balance", false); faultErr == nil {
 		t.Fatal("changed backing state accepted independently of UI acknowledgment")
 	}
 }

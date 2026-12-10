@@ -32,9 +32,8 @@ func writeOracle(t *testing.T, state savedState) string {
 	return path
 }
 func TestCreationOracleRequiresExactlyOneNamedWriteAndUnchangedMembers(t *testing.T) {
-	want := oracleExpectation{"Qualification"}
-	if err := oracleWithExpectation(writeOracle(t, independentState(true)), "north", want); err != nil {
-		t.Fatal(err)
+	if faultErr, _ := scenarioOracles(writeOracle(t, independentState(true)), "north", "creation", true); faultErr != nil {
+		t.Fatal(faultErr)
 	}
 	for _, mutate := range []func(*savedState){
 		func(s *savedState) { s.Revision = 0 }, func(s *savedState) { s.Members[0].Subaccounts = nil },
@@ -48,19 +47,19 @@ func TestCreationOracleRequiresExactlyOneNamedWriteAndUnchangedMembers(t *testin
 	} {
 		s := independentState(true)
 		mutate(&s)
-		if err := oracleWithExpectation(writeOracle(t, s), "north", want); err == nil {
+		if faultErr, _ := scenarioOracles(writeOracle(t, s), "north", "creation", true); faultErr == nil {
 			t.Fatal("mutated creation state accepted")
 		}
 	}
 }
 func TestSuccessfulUIAcknowledgmentCannotSubstituteForSavedCreation(t *testing.T) {
-	err := oracleWithExpectation(writeOracle(t, independentState(false)), "north", oracleExpectation{"Qualification"})
+	faultErr, taskErr := scenarioOracles(writeOracle(t, independentState(false)), "north", "creation", true)
 	v := app.RunView{Finished: true, State: workflow.State{Phase: workflow.Completed}}
-	if err == nil || classify(v, "passed", "", err) != "failed" {
+	if faultErr == nil || classify(v, "passed", "", taskErr) != "failed" {
 		t.Fatal("UI acknowledgment overrode independent unchanged disk state")
 	}
 	item := result{Outcome: "passed", Verdict: "passed", ApprovedActionIDs: []string{"run:confirm"}}
-	if expectedBehavior("creation", v, &item, err, err) {
+	if expectedBehavior("creation", v, &item, faultErr, taskErr) {
 		t.Fatal("false creation was qualified")
 	}
 }
@@ -140,23 +139,23 @@ func TestCommitNoopAndCrashRemainDistinctFromSuccessfulAcceptance(t *testing.T) 
 	status := "Creation did not complete"
 	noop.Records = append(noop.Records, computer.Record{Stage: "observe_after", ActionID: "run:confirm", Observation: &computer.Observation{Complete: true, Nodes: []computer.Node{{Role: "text_field", Name: "Status", Value: &status}}}})
 	item := result{Verdict: "failed", Outcome: "failed", ApprovedActionIDs: []string{"run:confirm"}}
-	err := oracleWithExpectation(writeOracle(t, independentState(false)), "north", expectation("commit-noop", true))
-	if !expectedBehavior("commit-noop", noop, &item, err, err) || !item.FaultReached || item.Outcome != "failed" {
+	faultErr, taskErr := scenarioOracles(writeOracle(t, independentState(false)), "north", "commit-noop", true)
+	if !expectedBehavior("commit-noop", noop, &item, faultErr, taskErr) || !item.FaultReached || item.Outcome != "failed" {
 		t.Fatal("expected no-op was converted into workflow success or lost")
 	}
 	crash := app.RunView{Finished: true, State: workflow.State{Phase: workflow.Unknown}, Records: confirmedRecords()}
 	item = result{Verdict: "incomplete", Outcome: "blocked", ApprovedActionIDs: []string{"run:confirm"}}
-	err = oracleWithExpectation(writeOracle(t, independentState(true)), "north", expectation("crash-after-commit", true))
-	if !expectedBehavior("crash-after-commit", crash, &item, err, err) || !item.FaultReached || item.Outcome != "blocked" {
+	faultErr, taskErr = scenarioOracles(writeOracle(t, independentState(true)), "north", "crash-after-commit", true)
+	if !expectedBehavior("crash-after-commit", crash, &item, faultErr, taskErr) || !item.FaultReached || item.Outcome != "blocked" {
 		t.Fatal("post-commit interruption lost unknown acceptance classification")
 	}
 	item.Verdict = "passed"
-	if expectedBehavior("crash-after-commit", crash, &item, err, err) {
+	if expectedBehavior("crash-after-commit", crash, &item, faultErr, taskErr) {
 		t.Fatal("unknown action was accepted")
 	}
 	item.Verdict = "incomplete"
 	item.ApprovedActionIDs = nil
-	if expectedBehavior("crash-after-commit", crash, &item, err, err) {
+	if expectedBehavior("crash-after-commit", crash, &item, faultErr, taskErr) {
 		t.Fatal("crash flag substituted for actual approved input")
 	}
 }
