@@ -3,6 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use eframe::egui::ColorImage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -14,6 +15,8 @@ use std::time::{Duration, Instant};
 pub const MAX_PENDING: usize = 8;
 pub const MAX_RESPONSE: usize = 20 * 1024 * 1024;
 pub const MAX_REQUEST: usize = 4 * 1024 * 1024;
+pub const MAX_STDERR_LINES: usize = 200;
+pub const MAX_STDERR_BYTES: usize = 16 * 1024;
 static SUPERVISORS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 
 /// Called after the native event loop returns, so process reaping never blocks
@@ -67,12 +70,45 @@ pub enum Message {
     Disconnected(String),
 }
 
+#[derive(Default)]
+struct StderrBuffer {
+    lines: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl StderrBuffer {
+    fn push_line(&mut self, raw: &str) {
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        let mut end = trimmed.len().min(MAX_STDERR_BYTES);
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        let line = trimmed[..end].to_owned();
+        let line_bytes = line.len();
+        while !self.lines.is_empty()
+            && (self.lines.len() >= MAX_STDERR_LINES
+                || self.total_bytes + line_bytes > MAX_STDERR_BYTES)
+        {
+            if let Some(removed) = self.lines.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.total_bytes += line_bytes;
+        self.lines.push_back(line);
+    }
+
+    fn snapshot(&self) -> Vec<String> {
+        self.lines.iter().cloned().collect()
+    }
+}
+
 /// Bounded queues and dedicated pipe threads keep all process I/O and image
 /// decoding off the UI thread. No automatic retry of uncertain operations.
 pub struct Backend {
     requests: SyncSender<Vec<u8>>,
     messages: Receiver<Message>,
     stop: Arc<AtomicBool>,
+    stderr: Arc<Mutex<StderrBuffer>>,
 }
 
 impl Backend {
@@ -84,7 +120,7 @@ impl Backend {
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Cannot start backend: {e}"))?;
         let Some(mut input) = child.stdin.take() else {
@@ -93,9 +129,13 @@ impl Backend {
         let Some(output) = child.stdout.take() else {
             return Err("Backend stdout is unavailable".into());
         };
+        let Some(stderr_pipe) = child.stderr.take() else {
+            return Err("Backend stderr is unavailable".into());
+        };
         let (requests, incoming) = mpsc::sync_channel::<Vec<u8>>(MAX_PENDING);
         let (outgoing, messages) = mpsc::sync_channel(MAX_PENDING);
         let stop = Arc::new(AtomicBool::new(false));
+        let stderr = Arc::new(Mutex::new(StderrBuffer::default()));
         let writer_stop = stop.clone();
         std::thread::spawn(move || {
             while !writer_stop.load(Ordering::Acquire) {
@@ -120,6 +160,10 @@ impl Backend {
         std::thread::spawn(move || {
             read_responses(output, &outgoing, &reader_stop);
             reader_stop.store(true, Ordering::Release);
+        });
+        let stderr_buffer = stderr.clone();
+        std::thread::spawn(move || {
+            read_stderr(stderr_pipe, &stderr_buffer);
         });
         let supervisor_stop = stop.clone();
         let supervisor = std::thread::spawn(move || {
@@ -166,6 +210,7 @@ impl Backend {
             requests,
             messages,
             stop,
+            stderr,
         })
     }
 
@@ -197,6 +242,25 @@ impl Backend {
         self.stop.store(true, Ordering::Release);
     }
 
+    pub fn stderr_lines(&self) -> Vec<String> {
+        self.stderr
+            .lock()
+            .map(|buffer| buffer.snapshot())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn push_stderr_line(&self, line: &str) {
+        if let Ok(mut buffer) = self.stderr.lock() {
+            buffer.push_line(line);
+        }
+    }
+
     #[cfg(test)]
     pub fn test_pair() -> (Self, Receiver<Vec<u8>>, SyncSender<Message>) {
         let (requests, incoming) = mpsc::sync_channel(MAX_PENDING);
@@ -206,6 +270,7 @@ impl Backend {
                 requests,
                 messages,
                 stop: Arc::new(AtomicBool::new(false)),
+                stderr: Arc::new(Mutex::new(StderrBuffer::default())),
             },
             incoming,
             outgoing,
@@ -216,6 +281,47 @@ impl Backend {
 impl Drop for Backend {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+fn drain_until_newline(reader: &mut impl BufRead) -> std::io::Result<()> {
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = buf.len();
+        reader.consume(len);
+    }
+}
+
+fn read_stderr(stderr: impl Read, buffer: &Mutex<StderrBuffer>) {
+    let mut reader = BufReader::new(stderr);
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let Ok(read) = reader
+            .by_ref()
+            .take(MAX_STDERR_BYTES as u64 + 1)
+            .read_until(b'\n', &mut bytes)
+        else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        let oversized = bytes.len() > MAX_STDERR_BYTES && bytes.last() != Some(&b'\n');
+        let line = String::from_utf8_lossy(&bytes);
+        if let Ok(mut guard) = buffer.lock() {
+            guard.push_line(&line);
+        }
+        if oversized && drain_until_newline(&mut reader).is_err() {
+            break;
+        }
     }
 }
 
@@ -435,6 +541,46 @@ mod tests {
                 _ => panic!("invalid stream accepted"),
             }
         }
+    }
+
+    #[test]
+    fn stderr_capture_bounds_lines_and_total_bytes_in_memory() {
+        use std::sync::Mutex;
+
+        // Line cap: 250 lines -> keeps only the latest MAX_STDERR_LINES (200).
+        let input: String = (0..250).map(|i| format!("line-{i}\n")).collect();
+        let buffer = Mutex::new(super::StderrBuffer::default());
+        super::read_stderr(Cursor::new(input.as_bytes()), &buffer);
+        let lines = buffer.lock().unwrap().snapshot();
+        assert_eq!(lines.len(), super::MAX_STDERR_LINES);
+        assert_eq!(lines.first().unwrap(), "line-50");
+        assert_eq!(lines.last().unwrap(), "line-249");
+
+        // Byte cap: 40 lines of 1024 bytes (40 KiB) -> keeps at most MAX_STDERR_BYTES (16 KiB).
+        let big_lines: String = (0..40)
+            .map(|i| format!("{i:04}{}\n", "x".repeat(1020)))
+            .collect();
+        let buffer = Mutex::new(super::StderrBuffer::default());
+        super::read_stderr(Cursor::new(big_lines.as_bytes()), &buffer);
+        let lines = buffer.lock().unwrap().snapshot();
+        let total_bytes: usize = lines.iter().map(String::len).sum();
+        assert!(total_bytes <= super::MAX_STDERR_BYTES);
+        assert_eq!(lines.len(), 16);
+        assert!(lines.first().unwrap().starts_with("0024"));
+        assert!(lines.last().unwrap().starts_with("0039"));
+
+        // Oversized single line (> 16 KiB) followed by a normal line:
+        // oversized line is truncated to <= 16 KiB and drained cleanly to newline,
+        // and the subsequent line is still captured.
+        let mut oversized = "a".repeat(super::MAX_STDERR_BYTES + 5000);
+        oversized.push('\n');
+        oversized.push_str("after-oversized\n");
+        let buffer = Mutex::new(super::StderrBuffer::default());
+        super::read_stderr(Cursor::new(oversized.as_bytes()), &buffer);
+        let lines = buffer.lock().unwrap().snapshot();
+        assert_eq!(lines, vec!["after-oversized"]);
+        let total_bytes: usize = lines.iter().map(String::len).sum();
+        assert!(total_bytes <= super::MAX_STDERR_BYTES);
     }
 
     #[test]

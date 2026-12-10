@@ -8,12 +8,62 @@ use eframe::egui;
 use jarvis_desktop_ui::editable_text;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 const MAX_RECORDS: usize = 4096;
+const MAX_DETACHED_REQUESTS: usize = 128;
+
+#[derive(Default)]
+struct DetachedRequests {
+    order: VecDeque<String>,
+    set: BTreeSet<String>,
+}
+
+impl DetachedRequests {
+    fn insert(&mut self, id: String) {
+        if self.set.contains(&id) {
+            return;
+        }
+        while self.order.len() >= MAX_DETACHED_REQUESTS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        self.set.insert(id.clone());
+        self.order.push_back(id);
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        if self.set.remove(id) {
+            self.order.retain(|existing| existing != id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.set.clear();
+    }
+}
+
+fn is_disconnect_on_timeout_op(op: &str) -> bool {
+    matches!(
+        op,
+        "hello"
+            | "jarvis.run.control"
+            | "jarvis.run.start"
+            | "jarvis.run.act"
+            | "jarvis.run.assist"
+            | "jarvis.discovery.start"
+            | "jarvis.catalog.promote"
+            | "jarvis.key.set"
+    )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -58,6 +108,7 @@ pub struct Workbench {
     next: u64,
     pending: BTreeMap<String, Pending>,
     jobs: BTreeMap<String, Job>,
+    detached_requests: DetachedRequests,
     tab: Tab,
     notice: String,
     error: String,
@@ -128,6 +179,7 @@ impl Workbench {
             next: 0,
             pending: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            detached_requests: DetachedRequests::default(),
             tab: Tab::Catalog,
             notice: "Connecting to the local backend…".into(),
             error: String::new(),
@@ -257,6 +309,67 @@ impl Workbench {
         }
     }
 
+    fn detach_job(&mut self, job_id: &str, timed_out: bool) {
+        let Some(job) = self.jobs.remove(job_id) else {
+            return;
+        };
+        let poll_ids: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.op == "jarvis.job.get" && p.subject == job_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for poll_id in poll_ids {
+            self.pending.remove(&poll_id);
+            self.detached_requests.insert(poll_id);
+        }
+        if timed_out {
+            self.error = format!(
+                "Background job {} ({job_id}) exceeded its 45s client deadline and was detached; connection remains active and no operation was retried.",
+                job.original.op
+            );
+        } else {
+            self.notice = format!("Stopped tracking {} ({job_id}).", job.original.op);
+        }
+    }
+
+    fn reset_session_state(&mut self) {
+        self.ops.clear();
+        self.pending.clear();
+        self.jobs.clear();
+        self.detached_requests.clear();
+        self.run_id.clear();
+        self.run = None;
+        self.run_list = RunList::default();
+        self.run_list_updated = None;
+        self.next_list_poll = Instant::now();
+        self.snapshot_valid = false;
+        self.records.clear();
+        self.total_records = 0;
+        self.selected_record = None;
+        self.next_poll = Instant::now();
+        self.control_pending = None;
+        self.selected_node.clear();
+        self.human_text.clear();
+        self.run_assisted = false;
+        self.displayed_observation = None;
+        self.texture = None;
+        self.image_error.clear();
+        self.doctor = Value::Null;
+        self.evidence = Value::Null;
+        self.discovery_id.clear();
+        self.discovery = Value::Null;
+        self.discovery_finished = true;
+        self.notice = "Connecting to the local backend…".into();
+    }
+
+    fn reconnect_with(&mut self, backend: Backend) {
+        self.backend = backend;
+        self.ready = false;
+        self.reset_session_state();
+        self.request("hello", json!({"protocol":1,"host":"jarvis-workbench"}), "");
+    }
+
     fn poll(&mut self, context: &egui::Context) {
         for _ in 0..MAX_PENDING {
             match self.backend.poll() {
@@ -269,6 +382,7 @@ impl Workbench {
                     self.ready = false;
                     self.pending.clear();
                     self.jobs.clear();
+                    self.detached_requests.clear();
                     self.error = error;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -279,24 +393,52 @@ impl Workbench {
                     self.ready = false;
                     self.pending.clear();
                     self.jobs.clear();
+                    self.detached_requests.clear();
                     break;
                 }
             }
         }
-        if self
-            .pending
-            .values()
-            .any(|p| p.sent.elapsed() > Duration::from_secs(30))
-            || self
-                .jobs
-                .values()
-                .any(|job| job.original.sent.elapsed() > Duration::from_secs(45))
-        {
+        let disconnect_timeout = self.pending.values().any(|p| {
+            p.sent.elapsed() > Duration::from_secs(30) && is_disconnect_on_timeout_op(&p.op)
+        });
+        if disconnect_timeout {
             self.backend.stop();
             self.ready = false;
             self.pending.clear();
             self.jobs.clear();
-            self.error = "Backend request or job exceeded its deadline. Connection stopped; no operation was retried. Reconcile the run before starting another.".into();
+            self.detached_requests.clear();
+            self.error = "Backend request exceeded its deadline. Connection stopped; no operation was retried. Reconcile the run before starting another.".into();
+        } else {
+            let timed_out_readonly: Vec<String> = self
+                .pending
+                .iter()
+                .filter(|(_, p)| {
+                    p.sent.elapsed() > Duration::from_secs(30)
+                        && !is_disconnect_on_timeout_op(&p.op)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in timed_out_readonly {
+                if let Some(pending) = self.pending.remove(&id) {
+                    if pending.op == "jarvis.run.get" {
+                        self.snapshot_valid = false;
+                    }
+                    self.detached_requests.insert(id);
+                    self.error = format!(
+                        "Read-only request {} exceeded its 30s deadline and was detached; connection remains active and no operation was retried.",
+                        pending.op
+                    );
+                }
+            }
+            let timed_out_jobs: Vec<String> = self
+                .jobs
+                .iter()
+                .filter(|(_, job)| job.original.sent.elapsed() > Duration::from_secs(45))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for job_id in timed_out_jobs {
+                self.detach_job(&job_id, true);
+            }
         }
         if self.ready && !self.busy("jarvis.job.get") {
             let due = self
@@ -354,6 +496,9 @@ impl Workbench {
         image_error: Option<String>,
     ) {
         let Some(pending) = self.pending.remove(&response.id) else {
+            if self.detached_requests.remove(&response.id) {
+                return;
+            }
             self.error = "Received an uncorrelated backend response; connection stopped.".into();
             self.backend.stop();
             self.ready = false;
@@ -930,27 +1075,37 @@ impl Workbench {
                 ));
                 if !self.ready && ui.button("Reconnect backend").clicked() {
                     match Backend::spawn(&self.backend_path, &self.root) {
-                        Ok(backend) => {
-                            self.backend = backend;
-                            self.pending.clear();
-                            self.jobs.clear();
-                            self.request(
-                                "hello",
-                                json!({"protocol":1,"host":"jarvis-workbench"}),
-                                "",
-                            );
-                        }
+                        Ok(backend) => self.reconnect_with(backend),
                         Err(error) => self.error = error,
                     }
                 }
             });
             if !self.error.is_empty() {
-                ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &self.error);
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &self.error);
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(self.error.clone());
+                    }
+                    if ui.small_button("Dismiss").clicked() {
+                        self.error.clear();
+                    }
+                });
             } else {
                 ui.label(&self.notice);
             }
-            for job in self.jobs.values() {
-                ui.small(format!("{} · {}", job.original.op, job.status));
+            let mut detach_job_id = None;
+            for (job_id, job) in &self.jobs {
+                ui.push_id(job_id, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.small(format!("{} · {}", job.original.op, job.status));
+                        if ui.small_button("Stop tracking").clicked() {
+                            detach_job_id = Some(job_id.clone());
+                        }
+                    });
+                });
+            }
+            if let Some(job_id) = detach_job_id {
+                self.detach_job(&job_id, false);
             }
         });
         egui::Panel::left("navigation")
@@ -2003,6 +2158,35 @@ impl Workbench {
         }
         json_view(ui, &self.doctor);
         ui.separator();
+        ui.heading("Backend stderr (in-memory only)");
+        let stderr_lines = self.backend.stderr_lines();
+        ui.horizontal(|ui| {
+            ui.small(format!(
+                "{} line(s) buffered (latest {} lines, max {} KiB; never written to disk)",
+                stderr_lines.len(),
+                crate::transport::MAX_STDERR_LINES,
+                crate::transport::MAX_STDERR_BYTES / 1024,
+            ));
+            if ui
+                .add_enabled(!stderr_lines.is_empty(), egui::Button::new("Copy stderr"))
+                .clicked()
+            {
+                ui.ctx().copy_text(stderr_lines.join("\n"));
+            }
+        });
+        if stderr_lines.is_empty() {
+            ui.small("No backend stderr output captured in this session.");
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("backend-stderr")
+                .max_height(200.0)
+                .show(ui, |ui| {
+                    for line in &stderr_lines {
+                        ui.monospace(line);
+                    }
+                });
+        }
+        ui.separator();
         ui.heading("Gemini credential");
         ui.label("The backend keeps this credential in memory. Sending it clears this field; request payloads and backend stderr are never logged by this workbench.");
         editable_text(
@@ -2815,11 +2999,229 @@ mod tests {
         original.sent = Instant::now() - Duration::from_secs(46);
         app.resolve_job(original, json!({"job_id":"job-1","status":"pending"}))
             .unwrap();
+        app.pending
+            .insert("poll-1".into(), pending("jarvis.job.get", "job-1"));
         app.poll(&egui::Context::default());
-        assert!(!app.ready);
+        assert!(app.ready, "45s job timeout must not stop the backend");
+        assert!(!app.backend.is_stopped());
         assert!(app.jobs.is_empty());
+        assert!(!app.busy("jarvis.evidence.export"));
+        assert!(!app.busy("jarvis.job.get"));
         assert!(input.try_recv().is_err());
         assert!(app.error.contains("no operation was retried"));
+
+        // Late reply for the detached job poll is ignored without disconnecting.
+        let prev_error = app.error.clone();
+        app.reply(
+            &egui::Context::default(),
+            Response {
+                id: "poll-1".into(),
+                ok: true,
+                result: Some(json!({
+                    "job_id": "job-1",
+                    "operation": "jarvis.evidence.export",
+                    "status": "running"
+                })),
+                error: None,
+            },
+            None,
+            None,
+        );
+        assert!(app.ready);
+        assert!(!app.backend.is_stopped());
+        assert_eq!(app.error, prev_error);
+    }
+
+    #[test]
+    fn stop_tracking_button_detaches_job_clears_busy_lock_and_ignores_late_poll() {
+        let (mut app, _input, _output) = app();
+        app.resolve_job(
+            pending("jarvis.evidence.export", "run-1"),
+            json!({"job_id":"job-1","status":"pending"}),
+        )
+        .unwrap();
+        app.pending
+            .insert("poll-job-1".into(), pending("jarvis.job.get", "job-1"));
+        assert!(app.busy("jarvis.evidence.export"));
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Stop tracking")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().ready);
+        assert!(!harness.state().backend.is_stopped());
+        assert!(harness.state().jobs.is_empty());
+        assert!(!harness.state().busy("jarvis.evidence.export"));
+        assert!(!harness.state().busy("jarvis.job.get"));
+
+        harness.state_mut().reply(
+            &egui::Context::default(),
+            Response {
+                id: "poll-job-1".into(),
+                ok: true,
+                result: Some(json!({
+                    "job_id": "job-1",
+                    "operation": "jarvis.evidence.export",
+                    "status": "succeeded",
+                    "result": {"path": "/tmp/out.zip"}
+                })),
+                error: None,
+            },
+            None,
+            None,
+        );
+        assert!(harness.state().ready);
+        assert!(!harness.state().backend.is_stopped());
+        assert!(harness.state().error.is_empty());
+    }
+
+    #[test]
+    fn readonly_request_timeout_detaches_and_ignores_late_reply_while_staying_connected() {
+        let (mut app, input, _output) = app();
+        app.run_id = "run-1".into();
+        app.snapshot_valid = true;
+        let mut req = pending("jarvis.run.get", "run-1");
+        req.sent = Instant::now() - Duration::from_secs(31);
+        app.pending.insert("ro-1".into(), req);
+
+        app.poll(&egui::Context::default());
+        assert!(app.ready);
+        assert!(!app.backend.is_stopped());
+        assert!(app.pending.is_empty());
+        assert!(!app.snapshot_valid);
+        assert!(!app.error.is_empty());
+        assert!(input.try_recv().is_err());
+
+        // Late reply for detached request ID is ignored without disconnecting.
+        let prev_error = app.error.clone();
+        app.reply(
+            &egui::Context::default(),
+            Response {
+                id: "ro-1".into(),
+                ok: true,
+                result: Some(json!({"run_id":"run-1"})),
+                error: None,
+            },
+            None,
+            None,
+        );
+        assert!(app.ready);
+        assert!(!app.backend.is_stopped());
+        assert_eq!(app.error, prev_error);
+
+        // Truly uncorrelated response still disconnects.
+        app.reply(
+            &egui::Context::default(),
+            Response {
+                id: "never-sent".into(),
+                ok: true,
+                result: Some(json!({})),
+                error: None,
+            },
+            None,
+            None,
+        );
+        assert!(!app.ready);
+        assert!(app.backend.is_stopped());
+    }
+
+    #[test]
+    fn reconnect_clears_all_stale_session_state_and_sends_hello() {
+        let (mut app, _input, _output) = app();
+        app.ready = false;
+        app.run_id = "run-stale".into();
+        app.run = Some(snapshot());
+        app.run_list.desktop_owner = "run-stale".into();
+        app.run_list.total_runs = 1;
+        app.run_list_updated = Some(Instant::now());
+        app.snapshot_valid = true;
+        app.records.push(
+            serde_json::from_value(json!({
+                "kind":"step","stage":"after","action_id":"a1","actor":"system","epoch":1
+            }))
+            .unwrap(),
+        );
+        app.total_records = 1;
+        app.selected_record = Some(0);
+        app.displayed_observation = Some(
+            serde_json::from_value(json!({
+                "observation_id":"obs-1","epoch":1,"complete":true,
+                "window":{"pid":1,"window_id":1,"title":"Bank","foreground":true},
+                "nodes":[],"screenshot":{"mime_type":"image/png","base64":"","width":1,"height":1}
+            }))
+            .unwrap(),
+        );
+        app.image_error = "old decode error".into();
+        app.control_pending = Some((3, 14, "obs-14".into()));
+        app.evidence = json!({"verdict":"passed"});
+        app.doctor = json!({"qualification":"passed"});
+        app.discovery_id = "disc-1".into();
+        app.discovery = json!({"status":"running"});
+        app.discovery_finished = false;
+
+        let (fresh_backend, fresh_input, _fresh_output) = Backend::test_pair();
+        app.reconnect_with(fresh_backend);
+
+        assert!(!app.ready);
+        assert!(app.ops.is_empty());
+        assert!(app.run_id.is_empty());
+        assert!(app.run.is_none());
+        assert!(app.run_list.runs.is_empty());
+        assert!(app.run_list.desktop_owner.is_empty());
+        assert_eq!(app.run_list.total_runs, 0);
+        assert!(app.run_list_updated.is_none());
+        assert!(!app.snapshot_valid);
+        assert!(app.records.is_empty());
+        assert_eq!(app.total_records, 0);
+        assert!(app.selected_record.is_none());
+        assert!(app.displayed_observation.is_none());
+        assert!(app.texture.is_none());
+        assert!(app.image_error.is_empty());
+        assert!(app.control_pending.is_none());
+        assert!(app.evidence.is_null());
+        assert!(app.doctor.is_null());
+        assert!(app.discovery_id.is_empty());
+        assert!(app.discovery.is_null());
+        assert!(app.discovery_finished);
+
+        let hello: Value = serde_json::from_slice(&fresh_input.try_recv().unwrap()).unwrap();
+        assert_eq!(hello["op"], "hello");
+        assert_eq!(hello["params"]["protocol"], 1);
+    }
+
+    #[test]
+    fn error_banner_copy_and_dismiss_and_diagnostics_stderr_controls() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Diagnostics;
+        app.error = "Read-only request jarvis.catalog.list timed out.".into();
+        app.backend
+            .push_stderr_line("stderr line 1: diagnostic detail");
+        app.backend.push_stderr_line("stderr line 2: second line");
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        // Diagnostics tab renders buffered stderr lines and Copy stderr button.
+        assert!(
+            harness
+                .query_by_label("stderr line 1: diagnostic detail")
+                .is_some()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Copy stderr")
+            .click();
+
+        // Error banner exposes Copy and Dismiss buttons.
+        harness.get_by_role_and_label(Role::Button, "Copy").click();
+        harness.run_steps(2);
+        assert!(!harness.state().error.is_empty());
+
+        harness
+            .get_by_role_and_label(Role::Button, "Dismiss")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().error.is_empty());
     }
 
     #[test]
@@ -2940,6 +3342,7 @@ mod tests {
         app.pending.insert("uncertain".into(), request);
         app.poll(&egui::Context::default());
         assert!(!app.ready);
+        assert!(app.backend.is_stopped());
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
