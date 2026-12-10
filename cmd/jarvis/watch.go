@@ -89,7 +89,44 @@ type answer struct {
 	err  error
 }
 
-const maxAnswerLine = 64 << 10
+const (
+	maxAnswerLine       = 64 << 10
+	interactiveCommands = "approve, deny, cancel, pause, takeover, act <kind name>, handback, refresh, focus, assist, or resume"
+)
+
+func formatGatePrompt(v app.RunView) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s: action=%s observation=%s epoch=%d controller=%s reason=%s\n", v.State.Phase, v.PendingActionID, v.State.Observation.ID, v.State.Epoch, v.Controller, v.State.Reason)
+	if v.Observation != nil {
+		if title := strings.TrimSpace(v.Observation.Window.Title); title != "" {
+			fmt.Fprintf(&b, "  window: %s\n", title)
+		}
+	}
+	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
+		step := v.Capability.Steps[v.State.StepIndex]
+		var detail strings.Builder
+		if step.Kind != "" {
+			detail.WriteString(step.Kind)
+		}
+		if step.Target != "" {
+			if detail.Len() > 0 {
+				detail.WriteString(" -> ")
+			}
+			detail.WriteString(step.Target)
+		}
+		if step.Effect != "" {
+			if detail.Len() > 0 {
+				detail.WriteString(" ")
+			}
+			fmt.Fprintf(&detail, "(effect: %s)", step.Effect)
+		}
+		if detail.Len() > 0 {
+			fmt.Fprintf(&b, "  step: %s\n", detail.String())
+		}
+	}
+	fmt.Fprintf(&b, "Type %s.\n", interactiveCommands)
+	return b.String()
+}
 
 // readAnswers decodes stdin into answers and closes the channel at EOF or on
 // a read error (reported first).
@@ -271,7 +308,7 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 					}
 					continue
 				}
-				fmt.Fprintf(o.stderr, "%s: action=%s observation=%s epoch=%d controller=%s reason=%s\nType approve, deny, cancel, pause, takeover, act <kind name>, handback, refresh, focus, or resume.\n", v.State.Phase, v.PendingActionID, v.State.Observation.ID, v.State.Epoch, v.Controller, v.State.Reason)
+				fmt.Fprint(o.stderr, formatGatePrompt(v))
 				continue
 			}
 			if cancelledAtGate {
@@ -368,11 +405,14 @@ func humanOnlyLine(kind string) bool {
 // operatorLine forwards one stdin line as a control. Failures are reported
 // and the run goes on, as they always have been.
 func operatorLine(ctx context.Context, h runHost, id, text string, o watchOptions) error {
+	line := strings.TrimSpace(text)
+	if line == "" {
+		return nil
+	}
 	v, err := h.Get(id)
 	if err != nil {
 		return err
 	}
-	line := strings.TrimSpace(text)
 	kind := strings.ToLower(line)
 	if humanOnlyLine(kind) && !o.stdinTTY {
 		fmt.Fprintf(o.stderr, "refused %q: it needs a person at a terminal, and stdin is not one. Piped stdin may send deny, cancel, pause, refresh or focus; agents answer gates with --events --yolo.\n", line)
@@ -385,10 +425,18 @@ func operatorLine(ctx context.Context, h runHost, id, text string, o watchOption
 		err = h.Takeover(ctx, id)
 	case kind == "handback":
 		err = h.Handback(ctx, id)
-	case strings.HasPrefix(kind, "act "):
-		err = h.ActHuman(ctx, id, strings.TrimSpace(line[3:]))
+	case kind == "act" || strings.HasPrefix(kind, "act "):
+		spec := strings.TrimSpace(line[3:])
+		if spec == "" {
+			fmt.Fprintln(o.stderr, `act needs a spec, such as "press Submit"`)
+			return nil
+		}
+		err = h.ActHuman(ctx, id, spec)
 	case kind == "approve" || kind == "deny" || kind == "cancel" || kind == "pause" || kind == "resume" || kind == "refresh" || kind == "focus":
 		err = h.Control(ctx, id, computer.Control{Kind: kind, Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID})
+	default:
+		fmt.Fprintf(o.stderr, "unknown command %q; type %s.\n", line, interactiveCommands)
+		return nil
 	}
 	if err != nil {
 		fmt.Fprintln(o.stderr, err)
