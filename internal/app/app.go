@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -680,6 +681,21 @@ type Diagnostic struct {
 	// cgo-off build, which is what `dev build` ships), or the failure. A
 	// not_linked engine is a fact about the build, not a fault.
 	Gusset string `json:"gusset"`
+}
+
+// Ready reports whether the host diagnostic passed all required readiness
+// checks: every required binary is present, the gusset engine did not fail,
+// and no broker or host error was recorded.
+func (d Diagnostic) Ready() bool {
+	for _, present := range d.Binaries {
+		if !present {
+			return false
+		}
+	}
+	if strings.HasPrefix(d.Gusset, "failed:") {
+		return false
+	}
+	return d.Error == ""
 }
 
 // gussetStatus renders the result of gussetcheck.SelfTest for the doctor report.

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 const MAX_RECORDS: usize = 4096;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
     Catalog,
     Editor,
@@ -23,6 +23,13 @@ enum Tab {
     Discovery,
     Diagnostics,
     Evidence,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Readiness {
+    Checking,
+    Ready,
+    ActionNeeded,
 }
 
 struct Pending {
@@ -559,6 +566,9 @@ impl Workbench {
                 self.notice =
                     "Connected · native runs require explicit invocation and approval".into();
                 self.request("jarvis.catalog.list", json!({}), "");
+                if self.ops.contains("jarvis.doctor") && !self.busy("jarvis.doctor") {
+                    self.request("jarvis.doctor", json!({}), "");
+                }
             }
             "jarvis.catalog.list" => {
                 #[derive(Deserialize)]
@@ -887,6 +897,9 @@ impl Workbench {
                     return Err("Credential was not configured.".into());
                 }
                 self.notice = "Credential configured in backend memory.".into();
+                if self.ops.contains("jarvis.doctor") && !self.busy("jarvis.doctor") {
+                    self.request("jarvis.doctor", json!({}), "");
+                }
             }
             "jarvis.discovery.start" => {
                 self.discovery_id = value
@@ -923,6 +936,24 @@ impl Workbench {
                 } else {
                     "Disconnected"
                 });
+                let (badge_label, badge_color) = match self.readiness() {
+                    Readiness::Ready => ("Ready", egui::Color32::from_rgb(30, 125, 60)),
+                    Readiness::Checking => ("Checking", egui::Color32::from_rgb(160, 110, 20)),
+                    Readiness::ActionNeeded => ("Action needed", egui::Color32::from_rgb(180, 40, 35)),
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(badge_label)
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(badge_color),
+                    )
+                    .clicked()
+                {
+                    self.tab = Tab::Diagnostics;
+                }
                 ui.label(format!(
                     "{} request(s) · {} job(s)",
                     self.pending.len(),
@@ -1886,6 +1917,19 @@ impl Workbench {
     fn discovery_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Discover a reusable workflow");
         ui.label("Discovery uses the configured Gemini provider and the approved native session. Review and compile its proposed capability before promotion.");
+        if self.gemini_unconfigured() {
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(180, 110, 20),
+                        "Gemini API key is not configured. Set a session credential in Diagnostics before running discovery.",
+                    );
+                    if ui.button("Open Diagnostics").clicked() {
+                        self.tab = Tab::Diagnostics;
+                    }
+                });
+            });
+        }
         self.target_inputs_ui(ui);
         editable_text(
             ui,
@@ -2001,6 +2045,9 @@ impl Workbench {
         if ui.button("Run doctor").clicked() {
             self.request("jarvis.doctor", json!({}), "");
         }
+        if let Some((summary, color)) = doctor_summary_line(&self.doctor) {
+            ui.colored_label(color, summary);
+        }
         json_view(ui, &self.doctor);
         ui.separator();
         ui.heading("Gemini credential");
@@ -2100,6 +2147,80 @@ impl Workbench {
             }
         }
         json_view(ui, &self.trace);
+    }
+    fn readiness(&self) -> Readiness {
+        if self.busy("jarvis.doctor") || self.doctor.is_null() {
+            Readiness::Checking
+        } else if !doctor_failed_fields(&self.doctor).is_empty() {
+            Readiness::ActionNeeded
+        } else {
+            Readiness::Ready
+        }
+    }
+
+    fn gemini_unconfigured(&self) -> bool {
+        self.doctor
+            .get("gemini_configured")
+            .and_then(Value::as_bool)
+            == Some(false)
+    }
+}
+
+fn doctor_failed_fields(doctor: &Value) -> Vec<String> {
+    let mut failed = Vec::new();
+    if let Some(binaries) = doctor.get("binaries").and_then(Value::as_object) {
+        let missing: Vec<&str> = binaries
+            .iter()
+            .filter_map(|(name, present)| (present.as_bool() == Some(false)).then_some(name.as_str()))
+            .collect();
+        if !missing.is_empty() {
+            failed.push(format!("binaries (missing: {})", missing.join(", ")));
+        }
+    }
+    if doctor
+        .get("gusset")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status.starts_with("failed:"))
+    {
+        failed.push("gusset".into());
+    }
+    if doctor
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|err| !err.is_empty())
+    {
+        failed.push("error".into());
+    }
+    failed
+}
+
+fn doctor_summary_line(doctor: &Value) -> Option<(String, egui::Color32)> {
+    if doctor.is_null() {
+        return None;
+    }
+    let mut failed = doctor_failed_fields(doctor);
+    let gemini_missing = doctor
+        .get("gemini_configured")
+        .and_then(Value::as_bool)
+        == Some(false);
+    if !failed.is_empty() {
+        if gemini_missing {
+            failed.push("gemini_configured".into());
+        }
+        Some((
+            format!("Failed checks: {}", failed.join(", ")),
+            egui::Color32::from_rgb(180, 40, 35),
+        ))
+    } else if gemini_missing {
+        Some((
+            "Host ready · gemini_configured is false (required for Discovery).".into(),
+            egui::Color32::from_rgb(180, 110, 20),
+        ))
+    } else {
+        Some((
+            "All host diagnostics passed.".into(),
+            egui::Color32::from_rgb(30, 125, 60),
+        ))
     }
 }
 
@@ -2943,5 +3064,141 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn hello_enqueues_doctor_automatically_and_updates_readiness_badge() {
+        let (mut app, input, _output) = app();
+        app.ready = false;
+        app.ops.clear();
+        app.apply_result(
+            &pending("hello", ""),
+            json!({"protocol":1,"ops":["jarvis.catalog.list","jarvis.doctor","jarvis.job.get"]}),
+        )
+        .unwrap();
+        let first: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        let second: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(first["op"], "jarvis.catalog.list");
+        assert_eq!(second["op"], "jarvis.doctor");
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Checking")
+                .is_some()
+        );
+
+        harness.state_mut().pending.clear();
+        harness
+            .state_mut()
+            .apply_result(
+                &pending("jarvis.doctor", ""),
+                json!({
+                    "binaries": {"broker": true, "bank": true, "verifier": true},
+                    "gusset": "not_linked",
+                    "gemini_configured": false
+                }),
+            )
+            .unwrap();
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Ready")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn readiness_badge_opens_diagnostics_with_failed_field_summary() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Catalog;
+        app.doctor = json!({
+            "binaries": {"broker": true, "bank": false, "verifier": true},
+            "gusset": "failed: panic",
+            "error": "broker probe failed",
+            "gemini_configured": false
+        });
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Action needed")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().tab, Tab::Diagnostics);
+        assert!(
+            harness
+                .query_by_label("Failed checks: binaries (missing: bank), gusset, error, gemini_configured")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn discovery_gemini_warning_links_diagnostics_does_not_block_and_clears_after_key_set() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.doctor".into());
+        app.tab = Tab::Discovery;
+        app.discovery_task = "Look up member balance".into();
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        // Doctor hasn't finished yet: no warning, Start discovery not blocked.
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Open Diagnostics")
+                .is_none()
+        );
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Start discovery")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        // Doctor reports gemini_configured: false -> warning shown, Start discovery still enabled.
+        harness.state_mut().doctor = json!({
+            "binaries": {"broker": true, "bank": true, "verifier": true},
+            "gusset": "ok",
+            "gemini_configured": false
+        });
+        harness.run_steps(2);
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Start discovery")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Open Diagnostics")
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().tab, Tab::Diagnostics);
+
+        // Setting the key triggers a fresh jarvis.doctor check and clears the warning once configured.
+        harness
+            .state_mut()
+            .apply_result(&pending("jarvis.key.set", ""), json!({"configured": true}))
+            .unwrap();
+        let doctor_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(doctor_req["op"], "jarvis.doctor");
+
+        harness.state_mut().pending.clear();
+        harness
+            .state_mut()
+            .apply_result(
+                &pending("jarvis.doctor", ""),
+                json!({
+                    "binaries": {"broker": true, "bank": true, "verifier": true},
+                    "gusset": "ok",
+                    "gemini_configured": true
+                }),
+            )
+            .unwrap();
+        harness.state_mut().tab = Tab::Discovery;
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Open Diagnostics")
+                .is_none()
+        );
     }
 }

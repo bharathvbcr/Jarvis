@@ -252,7 +252,14 @@ func run() (err error) {
 		_, _ = drainGussetLogs(os.Stderr)
 		return err
 	case "doctor":
-		return output(doctorReport{Diagnostic: a.Doctor(ctx), Log: currentLogStatus()})
+		report := doctorReport{Diagnostic: a.Doctor(ctx), Log: currentLogStatus()}
+		if err := output(report); err != nil {
+			return err
+		}
+		if !report.Ready() {
+			return &exitError{code: exitFailed}
+		}
+		return nil
 	case "compile":
 		p, err := a.Compile(*capability)
 		if err != nil {

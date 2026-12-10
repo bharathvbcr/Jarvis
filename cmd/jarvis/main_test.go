@@ -260,3 +260,69 @@ func TestRunVerifyEnforcesHeldOutLockComparatorFromCLI(t *testing.T) {
 		t.Fatalf("expected tampered verifier binary to be rejected by held-out lock CLI, got %v", err)
 	}
 }
+
+func TestRunDoctorExitGating(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub broker runs on POSIX")
+	}
+	dir := t.TempDir()
+	originalArgs := os.Args
+	t.Cleanup(func() { os.Args = originalArgs })
+
+	// 1. Missing binaries / unstartable broker: prints doctorReport JSON and returns exitFailed.
+	os.Args = []string{
+		"jarvis", "doctor",
+		"--root", dir,
+		"--broker", filepath.Join(dir, "missing-broker"),
+		"--bank", filepath.Join(dir, "missing-bank"),
+		"--verifier", filepath.Join(dir, "missing-verifier"),
+	}
+	raw, err := captureStdout(t, run)
+	var exitErr *exitError
+	if !errors.As(err, &exitErr) || exitErr.code != exitFailed {
+		t.Fatalf("expected exitError(code=%d) for broken host, got %v", exitFailed, err)
+	}
+	if exitErr.Error() != "" {
+		t.Fatalf("expected silent exitError after JSON output, got %q", exitErr.Error())
+	}
+	var broken doctorReport
+	if err := json.Unmarshal(raw, &broken); err != nil {
+		t.Fatalf("doctor did not emit valid JSON on failure: %v\nraw: %s", err, string(raw))
+	}
+	if broken.Ready() {
+		t.Fatalf("expected broken report Ready() == false, got %+v", broken.Diagnostic)
+	}
+
+	// 2. All binaries present and broker probe succeeds: prints doctorReport JSON and returns nil.
+	brokerPath := filepath.Join(dir, "broker-stub")
+	brokerScript := "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  printf '{\"id\":\"%s\",\"ok\":true,\"result\":{\"ready\":true}}\\n' \"$id\"\ndone\n"
+	if err := os.WriteFile(brokerPath, []byte(brokerScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bankPath := filepath.Join(dir, "bank-stub")
+	verifierPath := filepath.Join(dir, "verifier-stub")
+	for _, p := range []string{bankPath, verifierPath} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	os.Args = []string{
+		"jarvis", "doctor",
+		"--root", dir,
+		"--broker", brokerPath,
+		"--bank", bankPath,
+		"--verifier", verifierPath,
+	}
+	raw, err = captureStdout(t, run)
+	if err != nil {
+		t.Fatalf("expected ready host doctor to exit 0, got err=%v raw=%s", err, string(raw))
+	}
+	var ready doctorReport
+	if err := json.Unmarshal(raw, &ready); err != nil {
+		t.Fatalf("doctor did not emit valid JSON on success: %v\nraw: %s", err, string(raw))
+	}
+	if !ready.Ready() {
+		t.Fatalf("expected ready report Ready() == true, got %+v", ready.Diagnostic)
+	}
+}
