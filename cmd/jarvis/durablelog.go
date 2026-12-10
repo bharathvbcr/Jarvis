@@ -5,7 +5,6 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/durablelog"
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
+	"github.com/spf13/cobra"
 )
 
 // The durable log covers `jarvis serve` only. serve runs under a host (the
@@ -146,20 +146,12 @@ func mirrorStderr(mirror io.Writer) (restore func()) {
 	}
 }
 
-const logsHelp = `jarvis logs: where jarvis serve writes its durable log
-
-Usage:
-  jarvis logs [--path] [--tail N] [--json]
-
-  --path     print only the log directory
-  --tail N   print the last N lines (newest archive + live file)
-  --json     one JSON object on stdout
+const logsLong = `Inspect where jarvis serve writes its durable log. Only reads; never prunes.
 
 Directory: JARVIS_LOG_DIR (absolute), else ~/Library/Logs/Jarvis on macOS,
 %LOCALAPPDATA%\Jarvis\logs on Windows, else $XDG_STATE_HOME/jarvis/logs or
 ~/.local/state/jarvis/logs. JARVIS_FILE_LOG=0 turns the log off;
-JARVIS_LOG_LEVEL=debug adds detail.
-`
+JARVIS_LOG_LEVEL=debug adds detail.`
 
 type logsRetention struct {
 	Days         int   `json:"days"`
@@ -185,30 +177,45 @@ func defaultRetention() logsRetention {
 	return logsRetention{Days: durablelog.DefaultRetentionDays, MaxDirBytes: durablelog.DefaultMaxDirBytes, MaxFileBytes: durablelog.DefaultMaxFileBytes}
 }
 
-// logsCommand implements `jarvis logs`. It only reads: it never prunes.
+// newLogsCmd builds the `jarvis logs` Cobra command. It only reads: it never prunes.
+func newLogsCmd(streams cliIO, wrap runEWrapper) *cobra.Command {
+	var (
+		pathOnly bool
+		asJSON   bool
+		tail     int
+	)
+	cmd := &cobra.Command{
+		Use:   "logs",
+		Short: "Inspect where jarvis serve writes its durable log",
+		Long:  logsLong,
+		Args:  noArgs,
+		RunE: wrap(func(cmd *cobra.Command, _ []string) error {
+			if tail < 0 {
+				return &exitError{code: exitUsage, err: fmt.Errorf("logs: --tail must be >= 0 (got %d)", tail)}
+			}
+			return runLogs(pathOnly, asJSON, tail, streams.stdout)
+		}),
+	}
+	cmd.Flags().BoolVar(&pathOnly, "path", false, "print only the log directory")
+	cmd.Flags().IntVar(&tail, "tail", 0, "print the last N lines (newest archive + live file)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "one JSON object on stdout")
+	return cmd
+}
+
+// logsCommand runs `jarvis logs` through the Cobra command tree; kept as a
+// helper for unit tests.
 func logsCommand(args []string, stdout, stderr io.Writer) error {
-	for _, a := range args {
-		if a == "-h" || a == "--help" || a == "help" {
-			_, err := io.WriteString(stderr, logsHelp)
-			return err
-		}
-	}
-	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	pathOnly := fs.Bool("path", false, "")
-	asJSON := fs.Bool("json", false, "")
-	tail := fs.Int("tail", 0, "")
-	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || *tail < 0 {
-		_, _ = io.WriteString(stderr, logsHelp)
-		return &exitError{code: exitUsage, err: fmt.Errorf("logs: bad arguments %v", args)}
-	}
+	return executeCLI(context.Background(), cliIO{stdin: strings.NewReader(""), stdout: stdout, stderr: stderr}, append([]string{"logs"}, args...))
+}
+
+func runLogs(pathOnly, asJSON bool, tail int, stdout io.Writer) error {
 	opts := durableLogOptions("serve")
 	dir, err := durablelog.ResolveDir(opts)
 	if err != nil {
 		return fmt.Errorf("logs: %w", err)
 	}
-	if *pathOnly {
-		if *asJSON {
+	if pathOnly {
+		if asJSON {
 			return emitLogsJSON(stdout, struct {
 				Dir string `json:"dir"`
 			}{dir})
@@ -226,8 +233,8 @@ func logsCommand(args []string, stdout, stderr io.Writer) error {
 			rep.Files = append(rep.Files, f)
 		}
 	}
-	if *tail > 0 {
-		lines, err := durablelog.Tail(dir, logStem, *tail)
+	if tail > 0 {
+		lines, err := durablelog.Tail(dir, logStem, tail)
 		if err != nil {
 			return fmt.Errorf("logs: %w", err)
 		}
@@ -236,7 +243,7 @@ func logsCommand(args []string, stdout, stderr io.Writer) error {
 		}
 		rep.Tail = &logsTail{Stem: logStem, Lines: lines}
 	}
-	if *asJSON {
+	if asJSON {
 		return emitLogsJSON(stdout, rep)
 	}
 	fmt.Fprintf(stdout, "dir: %s\n", dir)

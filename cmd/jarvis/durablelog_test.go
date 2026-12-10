@@ -154,11 +154,38 @@ func TestMirrorStderrCatchesDirectWritesAndRestores(t *testing.T) {
 
 func TestServeFailureIsLoggedWithItsExitCode(t *testing.T) {
 	dir := logEnv(t)
-	withStdin(t, "")
 	swapStderr(t)
+
+	// 1. `jarvis serve --help` exits 0 and skips durable log setup.
+	setArgs(t, "serve", "--help")
+	if out, err := captureStdout(t, run); err != nil || len(out) != 0 {
+		t.Fatalf("serve --help: out=%q err=%v", out, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "jarvis.log")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("serve --help should not create durable log, stat err=%v", err)
+	}
+
+	// 2. `jarvis serve --bogus-flag` fails at flag parsing with exitUsage (2).
 	setArgs(t, "serve", "--bogus-flag")
+	if err := run(); exitCode(err) != exitUsage {
+		t.Fatalf("serve --bogus-flag exit = %d (%v), want %d", exitCode(err), err, exitUsage)
+	}
+
+	// 3. A runtime failure inside `serve` (e.g., unreadable stdin) is logged
+	// with its exit code.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	_ = r.Close() // closed reader forces serve.Serve to return an I/O error
+	oldStdin := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() { os.Stdin = oldStdin })
+
+	setArgs(t, "serve", "--root", t.TempDir())
 	if err := run(); err == nil {
-		t.Fatal("bad flag accepted")
+		t.Fatal("expected serve to fail on closed stdin")
 	}
 	got := readLog(t, dir)
 	if !strings.Contains(got, "ERROR [serve] serve failed err=") || !strings.Contains(got, "(outcome exit 1)") {

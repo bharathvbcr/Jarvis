@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -20,6 +19,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/spf13/cobra"
 )
 
 func main() {
@@ -35,7 +35,9 @@ func main() {
 		os.Exit(code)
 	}
 }
+
 func output(v interface{}) error { return writeJSON(os.Stdout, v) }
+
 func writeJSON(w io.Writer, v interface{}) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -48,315 +50,667 @@ func isTerminal(f *os.File) bool {
 	info, err := f.Stat()
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
-func run() (err error) {
-	if len(os.Args) < 2 {
-		return errors.New("commands: doctor, discover, compile, replay, drift, trace replay, verify, catalog, codegen, serve, gusset-check, ops, call, logs")
+
+type cliIO struct {
+	stdin  io.Reader
+	stdout io.Writer
+	stderr io.Writer
+}
+
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	return executeCLI(ctx, cliIO{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr}, os.Args[1:])
+}
+
+func executeCLI(ctx context.Context, streams cliIO, args []string) error {
+	rootCmd, ran := newRootCmd(streams, args)
+	rootCmd.SetArgs(args)
+	err := rootCmd.ExecuteContext(ctx)
+	if err == nil {
+		return nil
 	}
-	command := os.Args[1]
-	args := os.Args[2:]
-	// logs only reads the durable log directory; it needs no product host.
-	if command == "logs" {
-		return logsCommand(args, os.Stdout, os.Stderr)
-	}
-	// serve is the one background mode: log it from before flag parsing and
-	// app.New, so a bad root or broker is recorded too.
-	if command == "serve" {
-		finish := startServeLog(args)
-		defer func() {
-			// A panic must not end the session as "ok": record it, close the
-			// log, and let the panic carry on.
-			r := recover()
-			err = finish(err, r)
-			if r != nil {
-				panic(r)
-			}
-		}()
-	}
-	// The agent commands parse their own flags: call takes the op as a
-	// positional argument, which the shared flag set refuses.
-	if command == "ops" || command == "call" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		defer stop()
-		return agentCommand(ctx, command, args, os.Stdin, os.Stdout)
-	}
-	if command == "trace" {
-		if len(args) == 0 || args[0] != "replay" {
-			return errors.New("use trace replay")
-		}
-		command = "trace-replay"
-		args = args[1:]
-	}
-	f := flag.NewFlagSet(command, flag.ContinueOnError)
-	root := f.String("root", ".", "Jarvis product root")
-	broker := f.String("broker", "", "native broker executable")
-	verifier := f.String("verifier", "", "dcverify executable")
-	bank := f.String("bank", "", "bank executable")
-	capability := f.String("capability", "examples/balance.json", "capability artifact")
-	contract := f.String("contract", "scenarios/balance-m1001.contract.json", "independent acceptance contract")
-	inputsPath := f.String("inputs", "scenarios/m1001.inputs.json", "typed input JSON")
-	tenant := f.String("tenant", "north", "north or south")
-	pid := f.Uint("pid", 0, "attach existing bank PID")
-	fault := f.String("fault", "none", "seeded bank fault")
-	variant := f.String("variant", "none", "bank UI variant (none|renamed-controls)")
-	destination := f.String("out", "", "output file")
-	register := f.Bool("register", false, "register immutable revision")
-	task := f.String("task", "Look up the member balance, extract it as money in USD, and publish a reusable balance capability.", "discovery objective")
-	provider := f.String("provider", "gemini", "discovery LLM: gemini (live) or fixture (recorded Manvi mock-wire transcript; evidence labelled not live)")
-	fixture := f.String("fixture", "", "path to recorded discovery tool transcript for --provider fixture (default: bundled testdata)")
-	tracePath := f.String("trace", "", "offline trace path")
-	resumeSession := f.String("resume-session", "", "private saved Gemini journal for continuation")
-	assisted := f.Bool("assisted", false, "enable one explicitly requested safe model recovery")
-	unattended := f.Bool("unattended", false, "refuse draft/revoked catalog capabilities")
-	bundle := f.String("bundle", "", "evidence bundle path")
-	runID := f.String("run-id", "", "independently expected run ID")
-	sessionID := f.String("session-id", "", "independently expected session ID")
-	epoch := f.Uint64("epoch", 1, "independent admission epoch")
-	contractSHA := f.String("contract-sha256", "", "independently expected contract hash")
-	capabilitySHA := f.String("capability-sha256", "", "independently expected capability hash")
-	verifierSHA := f.String("verifier-sha256", "", "independently expected verifier binary SHA-256 (enables held-out lock comparator)")
-	policySHA := f.String("policy-sha256", "", "independently expected policy SHA-256 for held-out lock comparator")
-	artifactsRoot := f.String("artifacts-root", "", "evidence artifacts root directory (defaults to bundle parent directory)")
-	events := f.Bool("events", false, "replay/discover: write NDJSON run events on stdout; without --yolo, read no stdin and cancel at a human gate (exit 4)")
-	yolo := f.Bool("yolo", false, "replay/discover: agent yolo mode (also JARVIS_AGENT_MODE=yolo); with --events, answer gates with NDJSON controls on stdin; the run is recorded as agent-operated")
-	gateTimeout := f.Duration("gate-timeout", 5*time.Minute, "replay/discover --events --yolo: how long a gate waits for an answer before the run is cancelled")
-	exportPath := f.String("export", "", "replay/discover: write the finished run's evidence to this .zip")
-	if err := f.Parse(args); err != nil {
+	var exit *exitError
+	if errors.As(err, &exit) {
 		return err
 	}
-	if f.NArg() != 0 {
-		return errors.New("unexpected positional arguments")
+	if !*ran {
+		return &exitError{code: exitUsage, err: err}
 	}
-	if uint64(*pid) > uint64(^uint32(0)) {
+	return err
+}
+
+func noArgs(cmd *cobra.Command, args []string) error {
+	if err := cobra.NoArgs(cmd, args); err != nil {
+		return &exitError{code: exitUsage, err: err}
+	}
+	return nil
+}
+
+func validatePID(pid uint) error {
+	if uint64(pid) > uint64(^uint32(0)) {
 		return errors.New("PID exceeds platform identifier range")
 	}
-	absRoot, err := filepath.Abs(*root)
+	return nil
+}
+
+func resolveFrom(absRoot, path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(absRoot, path)
+}
+
+func readInputsFile(absRoot, inputsPath string) (map[string]workflow.Value, error) {
+	raw, err := os.ReadFile(resolveFrom(absRoot, inputsPath))
+	if err != nil {
+		return nil, err
+	}
+	var values map[string]workflow.Value
+	err = workflow.DecodeStrict(raw, &values)
+	return values, err
+}
+
+func newRootCmd(streams cliIO, rawArgs []string) (*cobra.Command, *bool) {
+	var rootDir string
+	ran := false
+	wrap := func(fn func(cmd *cobra.Command, args []string) error) func(cmd *cobra.Command, args []string) error {
+		return func(cmd *cobra.Command, args []string) error {
+			ran = true
+			return fn(cmd, args)
+		}
+	}
+
+	rootCmd := &cobra.Command{
+		Use:           "jarvis",
+		Short:         "Jarvis computer-use automation host and CLI",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+	}
+	rootCmd.SetIn(streams.stdin)
+	rootCmd.SetOut(streams.stderr)
+	rootCmd.SetErr(streams.stderr)
+	rootCmd.PersistentFlags().StringVar(&rootDir, "root", ".", "Jarvis product root")
+	rootCmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		return &exitError{code: exitUsage, err: err}
+	})
+
+	rootCmd.AddCommand(
+		newDoctorCmd(&rootDir, streams, wrap),
+		newDiscoverCmd(&rootDir, streams, wrap),
+		newCompileCmd(&rootDir, streams, wrap),
+		newReplayCmd(&rootDir, streams, wrap),
+		newDriftCmd(&rootDir, streams, wrap),
+		newTraceCmd(&rootDir, streams, wrap),
+		newVerifyCmd(&rootDir, streams, wrap),
+		newCatalogCmd(&rootDir, streams, wrap),
+		newCodegenCmd(&rootDir, streams, wrap),
+		newServeCmd(&rootDir, streams, rawArgs, wrap),
+		newGussetCheckCmd(streams, wrap),
+		newOpsCmd(&rootDir, streams, wrap),
+		newCallCmd(&rootDir, streams, wrap),
+		newLogsCmd(streams, wrap),
+	)
+
+	return rootCmd, &ran
+}
+
+type runEWrapper func(func(*cobra.Command, []string) error) func(*cobra.Command, []string) error
+
+func newGussetCheckCmd(streams cliIO, wrap runEWrapper) *cobra.Command {
+	return &cobra.Command{
+		Use:   "gusset-check",
+		Short: "Verify the linked gusset policy engine",
+		Args:  noArgs,
+		RunE: wrap(func(cmd *cobra.Command, _ []string) error {
+			return gussetCheck(cmd.Context(), streams.stdout)
+		}),
+	}
+}
+
+func newTraceCmd(rootDir *string, streams cliIO, wrap runEWrapper) *cobra.Command {
+	traceCmd := &cobra.Command{
+		Use:   "trace",
+		Short: "Inspect and reconstruct recorded workflow traces",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				msg := fmt.Sprintf("unknown command %q for %q", args[0], cmd.CommandPath())
+				if suggestions := cmd.SuggestionsFor(args[0]); len(suggestions) > 0 {
+					msg += "\n\nDid you mean this?\n"
+					for _, s := range suggestions {
+						msg += fmt.Sprintf("\t%s\n", s)
+					}
+				}
+				return &exitError{code: exitUsage, err: errors.New(msg)}
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return cmd.Help()
+		},
+	}
+
+	var (
+		capability string
+		tracePath  string
+		inputsPath string
+	)
+	replayCmd := &cobra.Command{
+		Use:   "replay",
+		Short: "Reconstruct workflow state offline from a trace journal",
+		Args:  noArgs,
+		RunE: wrap(func(cmd *cobra.Command, _ []string) error {
+			absRoot, err := filepath.Abs(*rootDir)
+			if err != nil {
+				return err
+			}
+			raw, err := os.ReadFile(resolveFrom(absRoot, tracePath))
+			if err != nil {
+				return err
+			}
+			capBytes, err := os.ReadFile(resolveFrom(absRoot, capability))
+			if err != nil {
+				return err
+			}
+			inputs, err := readInputsFile(absRoot, inputsPath)
+			if err != nil {
+				return err
+			}
+			state, err := offline.Replay(capBytes, raw, inputs)
+			if err != nil {
+				return err
+			}
+			return writeJSON(streams.stdout, state)
+		}),
+	}
+	replayCmd.Flags().StringVar(&capability, "capability", "examples/balance.json", "capability artifact")
+	replayCmd.Flags().StringVar(&tracePath, "trace", "", "offline trace path")
+	replayCmd.Flags().StringVar(&inputsPath, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
+
+	traceCmd.AddCommand(replayCmd)
+	return traceCmd
+}
+
+func newVerifyCmd(rootDir *string, streams cliIO, wrap runEWrapper) *cobra.Command {
+	var (
+		verifier      string
+		contract      string
+		bundle        string
+		runID         string
+		sessionID     string
+		epoch         uint64
+		contractSHA   string
+		capabilitySHA string
+		verifierSHA   string
+		policySHA     string
+		artifactsRoot string
+	)
+	cmd := &cobra.Command{
+		Use:   "verify",
+		Short: "Verify an evidence bundle independently",
+		Args:  noArgs,
+		RunE: wrap(func(cmd *cobra.Command, _ []string) error {
+			absRoot, err := filepath.Abs(*rootDir)
+			if err != nil {
+				return err
+			}
+			binary := verifier
+			if binary == "" {
+				binary = filepath.Join(absRoot, "build", "dcverify")
+			} else {
+				binary = resolveFrom(absRoot, binary)
+			}
+			resolvedBundle := resolveFrom(absRoot, bundle)
+			artRoot := filepath.Dir(resolvedBundle)
+			if artifactsRoot != "" {
+				artRoot = resolveFrom(absRoot, artifactsRoot)
+			}
+			req := evidence.Request{
+				Binary:           binary,
+				ContractPath:     resolveFrom(absRoot, contract),
+				BundlePath:       resolvedBundle,
+				ArtifactsRoot:    artRoot,
+				ContractSHA256:   contractSHA,
+				CapabilitySHA256: capabilitySHA,
+				RunID:            runID,
+				SessionID:        sessionID,
+				Epoch:            epoch,
+			}
+			var report evidence.Report
+			if verifierSHA != "" || policySHA != "" {
+				report, err = evidence.VerifyAgainstHeldOutLock(cmd.Context(), req, evidence.HeldOutLock{
+					VerifierSHA256:   verifierSHA,
+					ContractSHA256:   contractSHA,
+					CapabilitySHA256: capabilitySHA,
+					PolicySHA256:     policySHA,
+				})
+			} else {
+				report, err = evidence.Verify(cmd.Context(), req)
+			}
+			if err != nil {
+				return err
+			}
+			if err = writeJSON(streams.stdout, report); err != nil {
+				return err
+			}
+			if report.Verdict != "passed" {
+				return fmt.Errorf("evidence verdict: %s", report.Verdict)
+			}
+			return nil
+		}),
+	}
+	cmd.Flags().StringVar(&verifier, "verifier", "", "dcverify executable")
+	cmd.Flags().StringVar(&contract, "contract", "scenarios/balance-m1001.contract.json", "independent acceptance contract")
+	cmd.Flags().StringVar(&bundle, "bundle", "", "evidence bundle path")
+	cmd.Flags().StringVar(&runID, "run-id", "", "independently expected run ID")
+	cmd.Flags().StringVar(&sessionID, "session-id", "", "independently expected session ID")
+	cmd.Flags().Uint64Var(&epoch, "epoch", 1, "independent admission epoch")
+	cmd.Flags().StringVar(&contractSHA, "contract-sha256", "", "independently expected contract hash")
+	cmd.Flags().StringVar(&capabilitySHA, "capability-sha256", "", "independently expected capability hash")
+	cmd.Flags().StringVar(&verifierSHA, "verifier-sha256", "", "independently expected verifier binary SHA-256 (enables held-out lock comparator)")
+	cmd.Flags().StringVar(&policySHA, "policy-sha256", "", "independently expected policy SHA-256 for held-out lock comparator")
+	cmd.Flags().StringVar(&artifactsRoot, "artifacts-root", "", "evidence artifacts root directory (defaults to bundle parent directory)")
+	return cmd
+}
+
+func newServeCmd(rootDir *string, streams cliIO, rawArgs []string, wrap runEWrapper) *cobra.Command {
+	var (
+		broker   string
+		verifier string
+		bank     string
+	)
+	cmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Run the stdio JSON-RPC host plane for the workbench",
+		Args:  noArgs,
+		RunE: wrap(func(cmd *cobra.Command, _ []string) (err error) {
+			logArgs := rawArgs
+			if len(logArgs) > 0 && logArgs[0] == "serve" {
+				logArgs = logArgs[1:]
+			}
+			finish := startServeLog(logArgs)
+			defer func() {
+				// A panic must not end the session as "ok": record it, close the
+				// log, and let the panic carry on.
+				r := recover()
+				err = finish(err, r)
+				if r != nil {
+					panic(r)
+				}
+			}()
+			absRoot, err := filepath.Abs(*rootDir)
+			if err != nil {
+				return err
+			}
+			a, err := app.New(cmd.Context(), app.Config{Root: absRoot, Broker: broker, Verifier: verifier, Bank: bank})
+			if err != nil {
+				return err
+			}
+			defer a.Close()
+			err = serve.New(streams.stdout, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(cmd.Context(), streams.stdin)
+			// The policy plane's engine handle, when this build links one. Bounded,
+			// so a stuck engine is reported rather than hanging exit.
+			err = errors.Join(err, gussetcheck.Shutdown(2*time.Second))
+			// Worker respawns and caught panics, which the bounded ring would
+			// otherwise evict unseen.
+			_, _ = drainGussetLogs(os.Stderr)
+			return err
+		}),
+	}
+	cmd.Flags().StringVar(&broker, "broker", "", "native broker executable")
+	cmd.Flags().StringVar(&verifier, "verifier", "", "dcverify executable")
+	cmd.Flags().StringVar(&bank, "bank", "", "bank executable")
+	return cmd
+}
+
+func newDoctorCmd(rootDir *string, streams cliIO, wrap runEWrapper) *cobra.Command {
+	var (
+		broker   string
+		verifier string
+		bank     string
+	)
+	cmd := &cobra.Command{
+		Use:   "doctor",
+		Short: "Check platform, binaries, engine, and durable log status",
+		Args:  noArgs,
+		RunE: wrap(func(cmd *cobra.Command, _ []string) error {
+			absRoot, err := filepath.Abs(*rootDir)
+			if err != nil {
+				return err
+			}
+			a, err := app.New(cmd.Context(), app.Config{Root: absRoot, Broker: broker, Verifier: verifier, Bank: bank})
+			if err != nil {
+				return err
+			}
+			defer a.Close()
+			return writeJSON(streams.stdout, doctorReport{Diagnostic: a.Doctor(cmd.Context()), Log: currentLogStatus()})
+		}),
+	}
+	cmd.Flags().StringVar(&broker, "broker", "", "native broker executable")
+	cmd.Flags().StringVar(&verifier, "verifier", "", "dcverify executable")
+	cmd.Flags().StringVar(&bank, "bank", "", "bank executable")
+	return cmd
+}
+
+func newCompileCmd(rootDir *string, streams cliIO, wrap runEWrapper) *cobra.Command {
+	var (
+		capability string
+		register   bool
+	)
+	cmd := &cobra.Command{
+		Use:   "compile",
+		Short: "Compile a capability artifact and optionally register it in the catalog",
+		Args:  noArgs,
+		RunE: wrap(func(cmd *cobra.Command, _ []string) error {
+			absRoot, err := filepath.Abs(*rootDir)
+			if err != nil {
+				return err
+			}
+			a, err := app.New(cmd.Context(), app.Config{Root: absRoot})
+			if err != nil {
+				return err
+			}
+			defer a.Close()
+			p, err := a.Compile(capability)
+			if err != nil {
+				return err
+			}
+			if register {
+				e, err := a.Catalog().Put(p)
+				if err != nil {
+					return err
+				}
+				return writeJSON(streams.stdout, e)
+			}
+			return writeJSON(streams.stdout, struct {
+				SHA256     string              `json:"sha256"`
+				Capability workflow.Capability `json:"capability"`
+			}{p.Digest(), p.Capability()})
+		}),
+	}
+	cmd.Flags().StringVar(&capability, "capability", "examples/balance.json", "capability artifact")
+	cmd.Flags().BoolVar(&register, "register", false, "register immutable revision")
+	return cmd
+}
+
+func newDriftCmd(rootDir *string, streams cliIO, wrap runEWrapper) *cobra.Command {
+	var (
+		broker     string
+		bank       string
+		capability string
+		tenant     string
+		pid        uint
+	)
+	cmd := &cobra.Command{
+		Use:   "drift",
+		Short: "Check a capability against the live application UI for drift",
+		Args:  noArgs,
+		RunE: wrap(func(cmd *cobra.Command, _ []string) error {
+			if err := validatePID(pid); err != nil {
+				return err
+			}
+			absRoot, err := filepath.Abs(*rootDir)
+			if err != nil {
+				return err
+			}
+			a, err := app.New(cmd.Context(), app.Config{Root: absRoot, Broker: broker, Bank: bank})
+			if err != nil {
+				return err
+			}
+			defer a.Close()
+			report, err := a.Drift(cmd.Context(), capability, tenant, uint32(pid))
+			if err != nil {
+				return err
+			}
+			return writeJSON(streams.stdout, report)
+		}),
+	}
+	cmd.Flags().StringVar(&broker, "broker", "", "native broker executable")
+	cmd.Flags().StringVar(&bank, "bank", "", "bank executable")
+	cmd.Flags().StringVar(&capability, "capability", "examples/balance.json", "capability artifact")
+	cmd.Flags().StringVar(&tenant, "tenant", "north", "north or south")
+	cmd.Flags().UintVar(&pid, "pid", 0, "attach existing bank PID")
+	return cmd
+}
+
+func newCatalogCmd(rootDir *string, streams cliIO, wrap runEWrapper) *cobra.Command {
+	return &cobra.Command{
+		Use:   "catalog",
+		Short: "List registered capabilities in the local catalog",
+		Args:  noArgs,
+		RunE: wrap(func(cmd *cobra.Command, _ []string) error {
+			absRoot, err := filepath.Abs(*rootDir)
+			if err != nil {
+				return err
+			}
+			a, err := app.New(cmd.Context(), app.Config{Root: absRoot})
+			if err != nil {
+				return err
+			}
+			defer a.Close()
+			entries, err := a.Catalog().List()
+			if err != nil {
+				return err
+			}
+			return writeJSON(streams.stdout, entries)
+		}),
+	}
+}
+
+func newCodegenCmd(rootDir *string, streams cliIO, wrap runEWrapper) *cobra.Command {
+	var (
+		capability  string
+		destination string
+	)
+	cmd := &cobra.Command{
+		Use:   "codegen",
+		Short: "Generate Go client code from a compiled capability",
+		Args:  noArgs,
+		RunE: wrap(func(cmd *cobra.Command, _ []string) error {
+			absRoot, err := filepath.Abs(*rootDir)
+			if err != nil {
+				return err
+			}
+			a, err := app.New(cmd.Context(), app.Config{Root: absRoot})
+			if err != nil {
+				return err
+			}
+			defer a.Close()
+			p, err := a.Compile(capability)
+			if err != nil {
+				return err
+			}
+			source, err := codegen.Go(p)
+			if err != nil {
+				return err
+			}
+			if destination != "" {
+				return os.WriteFile(resolveFrom(absRoot, destination), source, 0600)
+			}
+			_, err = streams.stdout.Write(source)
+			return err
+		}),
+	}
+	cmd.Flags().StringVar(&capability, "capability", "examples/balance.json", "capability artifact")
+	cmd.Flags().StringVar(&destination, "out", "", "output file")
+	return cmd
+}
+
+type runWatchFlags struct {
+	broker      string
+	verifier    string
+	bank        string
+	inputsPath  string
+	tenant      string
+	pid         uint
+	events      bool
+	yolo        bool
+	gateTimeout time.Duration
+	exportPath  string
+}
+
+func bindCommonRunFlags(cmd *cobra.Command, f *runWatchFlags) {
+	cmd.Flags().StringVar(&f.broker, "broker", "", "native broker executable")
+	cmd.Flags().StringVar(&f.verifier, "verifier", "", "dcverify executable")
+	cmd.Flags().StringVar(&f.bank, "bank", "", "bank executable")
+	cmd.Flags().StringVar(&f.inputsPath, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
+	cmd.Flags().StringVar(&f.tenant, "tenant", "north", "north or south")
+	cmd.Flags().UintVar(&f.pid, "pid", 0, "attach existing bank PID")
+	cmd.Flags().BoolVar(&f.events, "events", false, "write NDJSON run events on stdout; without --yolo, read no stdin and cancel at a human gate (exit 4)")
+	cmd.Flags().BoolVar(&f.yolo, "yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo); with --events, answer gates with NDJSON controls on stdin; the run is recorded as agent-operated")
+	cmd.Flags().DurationVar(&f.gateTimeout, "gate-timeout", 5*time.Minute, "with --events --yolo: how long a gate waits for an answer before the run is cancelled")
+	cmd.Flags().StringVar(&f.exportPath, "export", "", "write the finished run's evidence to this .zip")
+}
+
+func runAndWatch(ctx context.Context, rootDir string, f runWatchFlags, streams cliIO, start func(a *app.App, inputs map[string]workflow.Value) (string, error)) error {
+	if err := validatePID(f.pid); err != nil {
+		return err
+	}
+	mode, err := resolveAgentMode(f.yolo)
+	if err != nil {
+		return &exitError{code: exitUsage, err: err}
+	}
+	if f.gateTimeout <= 0 || f.gateTimeout > time.Hour {
+		return &exitError{code: exitUsage, err: errors.New("--gate-timeout must be within (0, 1h]")}
+	}
+	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return err
 	}
-	resolve := func(path string) string {
-		if filepath.IsAbs(path) {
-			return path
-		}
-		return filepath.Join(absRoot, path)
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-	readInputs := func() (map[string]workflow.Value, error) {
-		raw, err := os.ReadFile(resolve(*inputsPath))
-		if err != nil {
-			return nil, err
-		}
-		var values map[string]workflow.Value
-		err = workflow.DecodeStrict(raw, &values)
-		return values, err
-	}
-	// The engine check needs no product host, broker, or bank either.
-	if command == "gusset-check" {
-		return gussetCheck(ctx, os.Stdout)
-	}
-	// Offline reconstruction never creates the product host, broker, or provider.
-	if command == "trace-replay" {
-		raw, err := os.ReadFile(resolve(*tracePath))
-		if err != nil {
-			return err
-		}
-		cap, err := os.ReadFile(resolve(*capability))
-		if err != nil {
-			return err
-		}
-		inputs, err := readInputs()
-		if err != nil {
-			return err
-		}
-		state, err := offline.Replay(cap, raw, inputs)
-		if err != nil {
-			return err
-		}
-		return output(state)
-	}
-	// Independent verification runs out-of-band without initializing the product broker or bank.
-	if command == "verify" {
-		binary := *verifier
-		if binary == "" {
-			binary = filepath.Join(absRoot, "build", "dcverify")
-		} else {
-			binary = resolve(binary)
-		}
-		resolvedBundle := resolve(*bundle)
-		artRoot := filepath.Dir(resolvedBundle)
-		if *artifactsRoot != "" {
-			artRoot = resolve(*artifactsRoot)
-		}
-		req := evidence.Request{
-			Binary:           binary,
-			ContractPath:     resolve(*contract),
-			BundlePath:       resolvedBundle,
-			ArtifactsRoot:    artRoot,
-			ContractSHA256:   *contractSHA,
-			CapabilitySHA256: *capabilitySHA,
-			RunID:            *runID,
-			SessionID:        *sessionID,
-			Epoch:            *epoch,
-		}
-		var (
-			report evidence.Report
-			err    error
-		)
-		if *verifierSHA != "" || *policySHA != "" {
-			report, err = evidence.VerifyAgainstHeldOutLock(ctx, req, evidence.HeldOutLock{
-				VerifierSHA256:   *verifierSHA,
-				ContractSHA256:   *contractSHA,
-				CapabilitySHA256: *capabilitySHA,
-				PolicySHA256:     *policySHA,
-			})
-		} else {
-			report, err = evidence.Verify(ctx, req)
-		}
-		if err != nil {
-			return err
-		}
-		if err = output(report); err != nil {
-			return err
-		}
-		if report.Verdict != "passed" {
-			return fmt.Errorf("evidence verdict: %s", report.Verdict)
-		}
-		return nil
-	}
-	// The agent mode applies to replay and discover only; every other command,
-	// serve above all, ignores JARVIS_AGENT_MODE.
-	mode := app.AgentModeDefault
-	if command == "replay" || command == "discover" {
-		if mode, err = resolveAgentMode(*yolo); err != nil {
-			return &exitError{code: exitUsage, err: err}
-		}
-		if *gateTimeout <= 0 || *gateTimeout > time.Hour {
-			return &exitError{code: exitUsage, err: errors.New("--gate-timeout must be within (0, 1h]")}
-		}
-	} else if *yolo || *exportPath != "" {
-		return &exitError{code: exitUsage, err: errors.New("--yolo and --export apply to replay and discover; use jarvis call --yolo for operations")}
-	}
-	a, err := app.New(ctx, app.Config{Root: absRoot, Broker: *broker, Verifier: *verifier, Bank: *bank, Operator: operatorFor(mode)})
+	a, err := app.New(ctx, app.Config{Root: absRoot, Broker: f.broker, Verifier: f.verifier, Bank: f.bank, Operator: operatorFor(mode)})
 	if err != nil {
 		return err
 	}
 	defer a.Close()
-	switch command {
-	case "serve":
-		err := serve.New(os.Stdout, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(ctx, os.Stdin)
-		// The policy plane's engine handle, when this build links one. Bounded,
-		// so a stuck engine is reported rather than hanging exit.
-		err = errors.Join(err, gussetcheck.Shutdown(2*time.Second))
-		// Worker respawns and caught panics, which the bounded ring would
-		// otherwise evict unseen.
-		_, _ = drainGussetLogs(os.Stderr)
+
+	inputs, err := readInputsFile(absRoot, f.inputsPath)
+	if err != nil {
 		return err
-	case "doctor":
-		return output(doctorReport{Diagnostic: a.Doctor(ctx), Log: currentLogStatus()})
-	case "compile":
-		p, err := a.Compile(*capability)
-		if err != nil {
-			return err
-		}
-		if *register {
-			e, err := a.Catalog().Put(p)
-			if err != nil {
-				return err
-			}
-			return output(e)
-		}
-		return output(struct {
-			SHA256     string              `json:"sha256"`
-			Capability workflow.Capability `json:"capability"`
-		}{p.Digest(), p.Capability()})
-	case "drift":
-		report, err := a.Drift(ctx, *capability, *tenant, uint32(*pid))
-		if err != nil {
-			return err
-		}
-		return output(report)
-	case "catalog":
-		entries, err := a.Catalog().List()
-		if err != nil {
-			return err
-		}
-		return output(entries)
-	case "codegen":
-		p, err := a.Compile(*capability)
-		if err != nil {
-			return err
-		}
-		source, err := codegen.Go(p)
-		if err != nil {
-			return err
-		}
-		if *destination != "" {
-			return os.WriteFile(resolve(*destination), source, 0600)
-		}
-		_, err = os.Stdout.Write(source)
+	}
+	id, err := start(a, inputs)
+	if err != nil {
 		return err
-	case "replay", "discover":
-		inputs, err := readInputs()
-		if err != nil {
+	}
+	fmt.Fprintln(streams.stderr, "run", id)
+	o := watchOptions{events: f.events, stdout: streams.stdout, stderr: streams.stderr, poll: 150 * time.Millisecond, gateTimeout: f.gateTimeout, cancelGrace: 30 * time.Second}
+	switch {
+	case f.events:
+		if err := writeLine(streams.stdout, runEvent{Event: "started", RunID: id}); err != nil {
 			return err
 		}
-		var id string
-		if command == "replay" {
-			if *unattended {
-				if err = a.RequireApprovedForUnattended(*capability); err != nil {
-					return err
+		if mode == app.AgentModeYolo {
+			o.answers = readAnswers(ctx, streams.stdin)
+		}
+	default:
+		if file, ok := streams.stdin.(*os.File); ok {
+			o.stdinTTY = isTerminal(file)
+		}
+		lines := make(chan string, 1)
+		go func() {
+			scanner := bufio.NewScanner(streams.stdin)
+			for scanner.Scan() {
+				select {
+				case lines <- scanner.Text():
+				case <-ctx.Done():
+					return
 				}
 			}
-			id, err = a.Start(app.StartRequest{CapabilityPath: *capability, ContractPath: *contract, Tenant: *tenant, Inputs: inputs, PID: uint32(*pid), Fault: *fault, Variant: *variant, Assisted: *assisted})
-		} else {
-			id, err = a.Discover(app.DiscoveryRequest{Tenant: *tenant, Task: *task, Inputs: inputs, PID: uint32(*pid), ResumeSession: *resumeSession, Provider: *provider, Fixture: *fixture})
-		}
-		if err != nil {
-			return err
-		}
-		fmt.Fprintln(os.Stderr, "run", id)
-		o := watchOptions{events: *events, stdout: os.Stdout, stderr: os.Stderr, poll: 150 * time.Millisecond, gateTimeout: *gateTimeout, cancelGrace: 30 * time.Second}
-		switch {
-		case *events:
-			if err := writeLine(os.Stdout, runEvent{Event: "started", RunID: id}); err != nil {
-				return err
-			}
-			if mode == app.AgentModeYolo {
-				o.answers = readAnswers(ctx, os.Stdin)
-			}
-		default:
-			o.stdinTTY = isTerminal(os.Stdin)
-			lines := make(chan string, 1)
-			go func() {
-				scanner := bufio.NewScanner(os.Stdin)
-				for scanner.Scan() {
-					select {
-					case lines <- scanner.Text():
-					case <-ctx.Done():
-						return
+			// EOF (or a read error): no answer can come, so watchRun cancels
+			// at a gate rather than waiting for the run's own timeout.
+			close(lines)
+		}()
+		o.lines = lines
+	}
+	watchErr := watchRun(ctx, a, id, o)
+	if f.exportPath == "" || ctx.Err() != nil {
+		return watchErr
+	}
+	path, err := a.Export(id, f.exportPath)
+	if err != nil {
+		return errors.Join(watchErr, fmt.Errorf("export: %w", err))
+	}
+	if f.events {
+		err = writeLine(streams.stdout, runEvent{Event: "exported", RunID: id, Path: path})
+	} else {
+		_, err = fmt.Fprintln(streams.stderr, "exported", path)
+	}
+	return errors.Join(watchErr, err)
+}
+
+func newReplayCmd(rootDir *string, streams cliIO, wrap runEWrapper) *cobra.Command {
+	var (
+		common     runWatchFlags
+		capability string
+		contract   string
+		fault      string
+		variant    string
+		assisted   bool
+		unattended bool
+	)
+	cmd := &cobra.Command{
+		Use:   "replay",
+		Short: "Execute a capability workflow against the live application",
+		Args:  noArgs,
+		RunE: wrap(func(cmd *cobra.Command, _ []string) error {
+			return runAndWatch(cmd.Context(), *rootDir, common, streams, func(a *app.App, inputs map[string]workflow.Value) (string, error) {
+				if unattended {
+					if err := a.RequireApprovedForUnattended(capability); err != nil {
+						return "", err
 					}
 				}
-				// EOF (or a read error): no answer can come, so watchRun cancels
-				// at a gate rather than waiting for the run's own timeout.
-				close(lines)
-			}()
-			o.lines = lines
-		}
-		watchErr := watchRun(ctx, a, id, o)
-		if *exportPath == "" || ctx.Err() != nil {
-			return watchErr
-		}
-		path, err := a.Export(id, *exportPath)
-		if err != nil {
-			return errors.Join(watchErr, fmt.Errorf("export: %w", err))
-		}
-		if *events {
-			err = writeLine(os.Stdout, runEvent{Event: "exported", RunID: id, Path: path})
-		} else {
-			_, err = fmt.Fprintln(os.Stderr, "exported", path)
-		}
-		return errors.Join(watchErr, err)
-	default:
-		return fmt.Errorf("unknown command %q", command)
+				return a.Start(app.StartRequest{
+					CapabilityPath: capability,
+					ContractPath:   contract,
+					Tenant:         common.tenant,
+					Inputs:         inputs,
+					PID:            uint32(common.pid),
+					Fault:          fault,
+					Variant:        variant,
+					Assisted:       assisted,
+				})
+			})
+		}),
 	}
+	bindCommonRunFlags(cmd, &common)
+	cmd.Flags().StringVar(&capability, "capability", "examples/balance.json", "capability artifact")
+	cmd.Flags().StringVar(&contract, "contract", "scenarios/balance-m1001.contract.json", "independent acceptance contract")
+	cmd.Flags().StringVar(&fault, "fault", "none", "seeded bank fault")
+	cmd.Flags().StringVar(&variant, "variant", "none", "bank UI variant (none|renamed-controls)")
+	cmd.Flags().BoolVar(&assisted, "assisted", false, "enable one explicitly requested safe model recovery")
+	cmd.Flags().BoolVar(&unattended, "unattended", false, "refuse draft/revoked catalog capabilities")
+	return cmd
+}
+
+func newDiscoverCmd(rootDir *string, streams cliIO, wrap runEWrapper) *cobra.Command {
+	var (
+		common        runWatchFlags
+		task          string
+		provider      string
+		fixture       string
+		resumeSession string
+	)
+	cmd := &cobra.Command{
+		Use:   "discover",
+		Short: "Discover and publish a reusable capability workflow",
+		Args:  noArgs,
+		RunE: wrap(func(cmd *cobra.Command, _ []string) error {
+			return runAndWatch(cmd.Context(), *rootDir, common, streams, func(a *app.App, inputs map[string]workflow.Value) (string, error) {
+				return a.Discover(app.DiscoveryRequest{
+					Tenant:        common.tenant,
+					Task:          task,
+					Inputs:        inputs,
+					PID:           uint32(common.pid),
+					ResumeSession: resumeSession,
+					Provider:      provider,
+					Fixture:       fixture,
+				})
+			})
+		}),
+	}
+	bindCommonRunFlags(cmd, &common)
+	cmd.Flags().StringVar(&task, "task", "Look up the member balance, extract it as money in USD, and publish a reusable balance capability.", "discovery objective")
+	cmd.Flags().StringVar(&provider, "provider", "gemini", "discovery LLM: gemini (live) or fixture (recorded Manvi mock-wire transcript; evidence labelled not live)")
+	cmd.Flags().StringVar(&fixture, "fixture", "", "path to recorded discovery tool transcript for --provider fixture (default: bundled testdata)")
+	cmd.Flags().StringVar(&resumeSession, "resume-session", "", "private saved Gemini journal for continuation")
+	return cmd
 }

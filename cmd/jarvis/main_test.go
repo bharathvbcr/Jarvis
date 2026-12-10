@@ -23,22 +23,55 @@ func TestOutputRejectsUnsupportedType(t *testing.T) {
 }
 
 func TestRunRequiresCommand(t *testing.T) {
+	stderr := swapStderr(t)
 	original := os.Args
 	os.Args = []string{"jarvis"}
 	t.Cleanup(func() { os.Args = original })
 
-	if err := run(); err == nil || !strings.Contains(err.Error(), "commands:") {
-		t.Fatalf("unexpected command validation: %v", err)
+	out, err := captureStdout(t, run)
+	if err != nil {
+		t.Fatalf("jarvis with no args returned error: %v", err)
+	}
+	if len(out) != 0 {
+		t.Fatalf("jarvis help leaked to stdout: %q", out)
+	}
+	if !strings.Contains(stderr(), "Available Commands:") {
+		t.Fatalf("expected available commands on stderr, got: %q", stderr())
+	}
+
+	os.Args = []string{"jarvis", "verfy"}
+	out, err = captureStdout(t, run)
+	if exitCode(err) != exitUsage {
+		t.Fatalf("unknown command exit = %d (%v), want %d", exitCode(err), err, exitUsage)
+	}
+	if len(out) != 0 {
+		t.Fatalf("unknown command wrote to stdout: %q", out)
+	}
+	if !strings.Contains(err.Error(), "verify") {
+		t.Fatalf("expected suggestion for verify, got: %v", err)
 	}
 }
 
 func TestRunRequiresTraceReplaySubcommand(t *testing.T) {
+	stderr := swapStderr(t)
 	original := os.Args
 	os.Args = []string{"jarvis", "trace"}
 	t.Cleanup(func() { os.Args = original })
 
-	if err := run(); err == nil || err.Error() != "use trace replay" {
-		t.Fatalf("missing trace replay still accepted: %v", err)
+	out, err := captureStdout(t, run)
+	if err != nil {
+		t.Fatalf("jarvis trace returned error: %v", err)
+	}
+	if len(out) != 0 {
+		t.Fatalf("jarvis trace wrote to stdout: %q", out)
+	}
+	if !strings.Contains(stderr(), "replay") {
+		t.Fatalf("expected trace help to list replay, got: %q", stderr())
+	}
+
+	os.Args = []string{"jarvis", "trace", "bogus"}
+	if _, err := captureStdout(t, run); exitCode(err) != exitUsage {
+		t.Fatalf("unknown trace subcommand exit = %d (%v), want %d", exitCode(err), err, exitUsage)
 	}
 }
 

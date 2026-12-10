@@ -7,7 +7,6 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -19,6 +18,7 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/spf13/cobra"
 )
 
 // Exit codes for agent-facing commands. Every other command keeps exiting 1
@@ -97,45 +97,73 @@ func fail(stdout io.Writer, id string, e *serve.Error) error {
 	return &exitError{code: exitFor(e), err: e}
 }
 
-// agentCommand runs `jarvis ops` and `jarvis call`: the host-plane
+// newOpsCmd builds the `jarvis ops` Cobra command.
+func newOpsCmd(rootDir *string, streams cliIO, wrap runEWrapper) *cobra.Command {
+	var (
+		timeout time.Duration
+		yolo    bool
+	)
+	cmd := &cobra.Command{
+		Use:   "ops",
+		Short: "List host-plane operations and their agent admission classes",
+		RunE: wrap(func(cmd *cobra.Command, args []string) error {
+			if len(args) != 0 {
+				return fail(streams.stdout, "ops", refusal(serve.ErrBadRequest, "use: jarvis ops [--root DIR]"))
+			}
+			return runAgentOp(cmd.Context(), "ops", "", *rootDir, timeout, "", yolo, streams.stdin, streams.stdout)
+		}),
+	}
+	cmd.Flags().DurationVar(&timeout, "timeout", defaultCallTimeout, "bound on the whole call, including polling a background job")
+	cmd.Flags().BoolVar(&yolo, "yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo): admit promote and inputs.put; results are recorded as the agent's")
+	return cmd
+}
+
+// newCallCmd builds the `jarvis call` Cobra command.
+func newCallCmd(rootDir *string, streams cliIO, wrap runEWrapper) *cobra.Command {
+	var (
+		timeout time.Duration
+		params  string
+		yolo    bool
+	)
+	cmd := &cobra.Command{
+		Use:   "call OP",
+		Short: "Invoke one host-plane operation and print its JSON response envelope",
+		RunE: wrap(func(cmd *cobra.Command, args []string) error {
+			if len(args) != 1 {
+				return fail(streams.stdout, "call", refusal(serve.ErrBadRequest, "use: jarvis call OP [--params JSON|@FILE|-] [--root DIR] [--timeout D]"))
+			}
+			return runAgentOp(cmd.Context(), "call", args[0], *rootDir, timeout, params, yolo, streams.stdin, streams.stdout)
+		}),
+	}
+	cmd.Flags().DurationVar(&timeout, "timeout", defaultCallTimeout, "bound on the whole call, including polling a background job")
+	cmd.Flags().StringVar(&params, "params", "", "operation params as inline JSON, @FILE, or - for stdin (default {})")
+	cmd.Flags().BoolVar(&yolo, "yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo): admit promote and inputs.put; results are recorded as the agent's")
+	return cmd
+}
+
+// agentCommand runs `jarvis ops` and `jarvis call` through the Cobra command
+// tree; kept as a helper for unit tests.
+func agentCommand(ctx context.Context, command string, args []string, stdin io.Reader, stdout io.Writer) error {
+	return executeCLI(ctx, cliIO{stdin: stdin, stdout: stdout, stderr: io.Discard}, append([]string{command}, args...))
+}
+
+// runAgentOp executes `jarvis ops` or `jarvis call`: the host-plane
 // operations the workbench reaches over `jarvis serve`, one per process,
 // through the same server and handlers, gated by app.AdmitAgent.
-func agentCommand(ctx context.Context, command string, args []string, stdin io.Reader, stdout io.Writer) error {
-	f := flag.NewFlagSet(command, flag.ContinueOnError)
-	root := f.String("root", ".", "Jarvis product root")
-	timeout := f.Duration("timeout", defaultCallTimeout, "bound on the whole call, including polling a background job")
-	params := f.String("params", "", "call: operation params as inline JSON, @FILE, or - for stdin (default {})")
-	yolo := f.Bool("yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo): admit promote and inputs.put; results are recorded as the agent's")
-	if err := f.Parse(args); err != nil {
-		return &exitError{code: exitUsage, err: err}
-	}
-	rest := f.Args()
-	if command == "call" && len(rest) > 0 {
-		// Accept flags after the op too: jarvis call OP --params @p.json.
-		op := rest[0]
-		if err := f.Parse(rest[1:]); err != nil {
-			return &exitError{code: exitUsage, err: err}
-		}
-		rest = append([]string{op}, f.Args()...)
-	}
+func runAgentOp(ctx context.Context, command, op, root string, timeout time.Duration, params string, yolo bool, stdin io.Reader, stdout io.Writer) error {
 	id := command
-	switch {
-	case command == "ops" && len(rest) != 0:
-		return fail(stdout, id, refusal(serve.ErrBadRequest, "use: jarvis ops [--root DIR]"))
-	case command == "call" && len(rest) != 1:
-		return fail(stdout, id, refusal(serve.ErrBadRequest, "use: jarvis call OP [--params JSON|@FILE|-] [--root DIR] [--timeout D]"))
-	case *timeout <= 0 || *timeout > maxCallTimeout:
+	if timeout <= 0 || timeout > maxCallTimeout {
 		return fail(stdout, id, refusal(serve.ErrBadRequest, "--timeout must be within (0, %s]", maxCallTimeout))
 	}
-	mode, err := resolveAgentMode(*yolo)
+	mode, err := resolveAgentMode(yolo)
 	if err != nil {
 		return fail(stdout, id, refusal(serve.ErrBadRequest, "%v", err))
 	}
-	absRoot, err := filepath.Abs(*root)
+	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	a, err := app.New(ctx, app.Config{Root: absRoot, Operator: operatorFor(mode)})
 	if err != nil {
@@ -143,12 +171,10 @@ func agentCommand(ctx context.Context, command string, args []string, stdin io.R
 	}
 	defer a.Close()
 
-	var op string
 	var raw json.RawMessage
 	if command == "call" {
-		op = rest[0]
 		var inline bool
-		if raw, inline, err = readParams(*params, stdin); err != nil {
+		if raw, inline, err = readParams(params, stdin); err != nil {
 			return fail(stdout, id, refusal(serve.ErrBadRequest, "--params: %v", err))
 		}
 		if e := a.AdmitAgent(op, raw, inline, mode); e != nil {
