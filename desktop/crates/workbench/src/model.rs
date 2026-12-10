@@ -219,6 +219,55 @@ pub struct Window {
     pub window_id: u64,
     pub title: String,
     pub foreground: bool,
+    #[serde(default)]
+    pub bounds: Option<Bounds>,
+    #[serde(default)]
+    pub scale: Option<f64>,
+}
+
+impl Window {
+    /// Projects an accessibility node's screen-space bounds into screenshot pixel
+    /// coordinates `[min_x, min_y, max_x, max_y]`, matching Manvi's
+    /// `sensitivePixelRect` projection. Returns `None` if bounds are absent,
+    /// non-finite, non-positive, or completely outside the capture frame.
+    pub fn project_bounds_to_pixels(
+        &self,
+        node_bounds: &Bounds,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Option<[f32; 4]> {
+        let win = self.bounds.as_ref()?;
+        let valid = |v: f64| v.is_finite();
+        if frame_width == 0
+            || frame_height == 0
+            || !valid(win.x)
+            || !valid(win.y)
+            || !valid(win.width)
+            || !valid(win.height)
+            || win.width <= 0.0
+            || win.height <= 0.0
+            || !valid(node_bounds.x)
+            || !valid(node_bounds.y)
+            || !valid(node_bounds.width)
+            || !valid(node_bounds.height)
+            || node_bounds.width <= 0.0
+            || node_bounds.height <= 0.0
+        {
+            return None;
+        }
+        let sx = f64::from(frame_width) / win.width;
+        let sy = f64::from(frame_height) / win.height;
+        let fw = f64::from(frame_width);
+        let fh = f64::from(frame_height);
+        let x0 = ((node_bounds.x - win.x) * sx).clamp(0.0, fw);
+        let y0 = ((node_bounds.y - win.y) * sy).clamp(0.0, fh);
+        let x1 = ((node_bounds.x + node_bounds.width - win.x) * sx).clamp(0.0, fw);
+        let y1 = ((node_bounds.y + node_bounds.height - win.y) * sy).clamp(0.0, fh);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some([x0 as f32, y0 as f32, x1 as f32, y1 as f32])
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -534,4 +583,58 @@ pub fn revision_diff(before: &str, after: &str) -> Vec<String> {
         out.push("Comparison truncated after 4096 lines per revision.".into());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bounds, Window};
+    use serde_json::json;
+
+    #[test]
+    fn window_deserializes_optional_bounds_and_scale_and_projects_nodes() {
+        let minimal: Window = serde_json::from_value(json!({
+            "pid": 1, "window_id": 2, "title": "Bank", "foreground": true
+        }))
+        .unwrap();
+        assert!(minimal.bounds.is_none());
+        assert!(minimal.scale.is_none());
+        assert!(
+            minimal
+                .project_bounds_to_pixels(
+                    &Bounds {
+                        x: 10.0,
+                        y: 10.0,
+                        width: 20.0,
+                        height: 20.0
+                    },
+                    200,
+                    160
+                )
+                .is_none()
+        );
+
+        let hidpi: Window = serde_json::from_value(json!({
+            "pid": 1,
+            "window_id": 2,
+            "title": "Bank",
+            "foreground": true,
+            "bounds": {"x": 100.0, "y": 50.0, "width": 400.0, "height": 300.0},
+            "scale": 2.0
+        }))
+        .unwrap();
+        assert_eq!(hidpi.scale, Some(2.0));
+        let projected = hidpi
+            .project_bounds_to_pixels(
+                &Bounds {
+                    x: 150.0,
+                    y: 75.0,
+                    width: 40.0,
+                    height: 20.0,
+                },
+                800,
+                600,
+            )
+            .unwrap();
+        assert_eq!(projected, [100.0, 50.0, 180.0, 90.0]);
+    }
 }

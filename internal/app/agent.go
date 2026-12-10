@@ -120,6 +120,7 @@ var agentOps = map[string]opPolicy{
 	"jarvis.run.control":       {class: OpProcessScoped},
 	"jarvis.intervention.list": {class: OpProcessScoped},
 	"jarvis.anchor.create":     {class: OpProcessScoped, async: true},
+	"jarvis.anchor.preview":    {class: OpProcessScoped, async: true},
 	"jarvis.frame.get":         {class: OpProcessScoped, async: true},
 	"jarvis.evidence.verify":   {class: OpProcessScoped, async: true},
 	"jarvis.job.get":           {class: OpProcessScoped},

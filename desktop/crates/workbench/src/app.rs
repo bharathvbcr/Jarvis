@@ -3,6 +3,9 @@ use crate::model::{
     Action, Capability, Control, Entry, Input, Observation, Record, RunList, RunSnapshot,
     revision_diff,
 };
+use crate::studio::{
+    AnchorStudio, PreviewStatus, StudioBinding, clamp_click, paint_observation_overlays,
+};
 use crate::transport::{Backend, Frame, MAX_PENDING, Message, Request, Response};
 use eframe::egui;
 use jarvis_desktop_ui::editable_text;
@@ -96,6 +99,10 @@ pub struct Workbench {
     human_text: String,
     displayed_observation: Option<Observation>,
     texture: Option<(String, egui::TextureHandle)>,
+    studio_texture: Option<(String, egui::TextureHandle)>,
+    show_node_bounds: bool,
+    show_visual_match: bool,
+    studio: AnchorStudio,
     image_error: String,
     anchor_key: String,
     anchor_crop: PixelRect,
@@ -166,6 +173,10 @@ impl Workbench {
             human_text: String::new(),
             displayed_observation: None,
             texture: None,
+            studio_texture: None,
+            show_node_bounds: true,
+            show_visual_match: true,
+            studio: AnchorStudio::default(),
             image_error: String::new(),
             anchor_key: "visual_target".into(),
             anchor_crop: PixelRect {
@@ -245,6 +256,7 @@ impl Workbench {
                         | "jarvis.run.list"
                         | "jarvis.discovery.get"
                         | "jarvis.job.get"
+                        | "jarvis.anchor.preview"
                 ) {
                     self.error.clear();
                 }
@@ -394,6 +406,14 @@ impl Workbench {
             if pending.op == "jarvis.capability.compile" {
                 self.compiler_error = message.clone();
             }
+            if pending.op == "jarvis.anchor.preview" {
+                self.studio.apply_preview_result(
+                    pending.run_binding.as_deref().unwrap_or(""),
+                    &pending.subject,
+                    PreviewStatus::Invalid(message),
+                );
+                return;
+            }
             self.error = message;
             return;
         }
@@ -441,11 +461,17 @@ impl Workbench {
                 _ => false,
             };
             if accept {
+                let studio_tex = context.load_texture(
+                    format!("sanitized-nearest-{}", frame.observation_id),
+                    frame.image.clone(),
+                    egui::TextureOptions::NEAREST,
+                );
                 let texture = context.load_texture(
                     format!("sanitized-{}", frame.observation_id),
                     frame.image,
                     egui::TextureOptions::LINEAR,
                 );
+                self.studio_texture = Some((frame.observation_id.clone(), studio_tex));
                 self.texture = Some((frame.observation_id, texture));
                 self.image_error.clear();
             }
@@ -479,17 +505,28 @@ impl Workbench {
                 }
                 "succeeded" if reply.error.is_none() => {
                     let result = reply.result.ok_or("Completed job omitted its result.")?;
-                    self.notice = format!("{} completed.", job.original.op);
+                    if job.original.op != "jarvis.anchor.preview" {
+                        self.notice = format!("{} completed.", job.original.op);
+                    }
                     Ok(Some((job.original, result)))
                 }
-                "failed" | "cancelled" if reply.result.is_none() => Err(format!(
-                    "{} {}: {}",
-                    job.original.op,
-                    reply.status,
-                    reply
+                "failed" | "cancelled" if reply.result.is_none() => {
+                    let reason = reply
                         .error
-                        .unwrap_or_else(|| "No successful result was produced.".into())
-                )),
+                        .unwrap_or_else(|| "No successful result was produced.".into());
+                    if job.original.op == "jarvis.anchor.preview" {
+                        self.studio.apply_preview_result(
+                            job.original.run_binding.as_deref().unwrap_or(""),
+                            &job.original.subject,
+                            PreviewStatus::Invalid(reason),
+                        );
+                        return Ok(None);
+                    }
+                    Err(format!(
+                        "{} {}: {}",
+                        job.original.op, reply.status, reason
+                    ))
+                }
                 _ => Err("Asynchronous job status and result are inconsistent.".into()),
             };
         }
@@ -500,6 +537,7 @@ impl Workbench {
                 | "jarvis.frame.get"
                 | "jarvis.evidence.export"
                 | "jarvis.anchor.create"
+                | "jarvis.anchor.preview"
         ) && value.get("job_id").is_some()
         {
             let id = value
@@ -527,12 +565,17 @@ impl Workbench {
                 "jarvis.evidence.verify" => self.evidence = Value::Null,
                 _ => {}
             }
-            self.notice = format!("{} job pending.", pending.op);
+            let poll_delay = if pending.op == "jarvis.anchor.preview" {
+                Duration::from_millis(150)
+            } else {
+                self.notice = format!("{} job pending.", pending.op);
+                Duration::from_millis(600)
+            };
             self.jobs.insert(
                 id.into(),
                 Job {
                     original: pending,
-                    next_poll: Instant::now() + Duration::from_millis(600),
+                    next_poll: Instant::now() + poll_delay,
                     status: "pending".into(),
                 },
             );
@@ -690,6 +733,39 @@ impl Workbench {
                 self.notice = "Anchor added from the coordinator's sanitized capture. Choose a click step with effect change and compile the edited revision.".into();
                 self.tab = Tab::Editor;
             }
+            "jarvis.anchor.preview" => {
+                #[derive(Deserialize)]
+                struct Preview {
+                    valid: bool,
+                    #[serde(default)]
+                    reason: String,
+                    #[serde(default)]
+                    width: u32,
+                    #[serde(default)]
+                    height: u32,
+                    #[serde(default)]
+                    sha256: String,
+                }
+                if pending.run_binding.as_deref() != Some(self.run_id.as_str()) {
+                    return Ok(());
+                }
+                let preview: Preview = decode(value)?;
+                let status = if preview.valid {
+                    PreviewStatus::Valid {
+                        width: preview.width,
+                        height: preview.height,
+                        sha256: preview.sha256,
+                    }
+                } else {
+                    PreviewStatus::Invalid(if preview.reason.is_empty() {
+                        "Selection rejected by coordinator.".into()
+                    } else {
+                        preview.reason
+                    })
+                };
+                self.studio
+                    .apply_preview_result(&self.run_id, &pending.subject, status);
+            }
             "jarvis.catalog.promote" => {
                 self.notice = "Promotion recorded by the catalog.".into();
                 self.request("jarvis.catalog.list", json!({}), "");
@@ -808,6 +884,8 @@ impl Workbench {
                 }
                 self.run = Some(snapshot);
                 self.snapshot_valid = true;
+                let binding = self.current_studio_binding();
+                self.studio.reset_if_stale(binding.as_ref());
             }
             "jarvis.run.control" => {
                 self.notice = match &self.run {
@@ -989,7 +1067,82 @@ impl Workbench {
                     Tab::Evidence => self.evidence_ui(ui),
                 });
         });
+        self.studio_modal_ui(ui.ctx());
         ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn current_studio_binding(&self) -> Option<StudioBinding> {
+        self.run.as_ref().and_then(|run| {
+            run.observation
+                .as_ref()
+                .filter(|o| !run.finished && o.complete && o.epoch == run.state.epoch && self.snapshot_valid)
+                .map(|o| StudioBinding {
+                    run_id: run.run_id.clone(),
+                    observation_id: o.observation_id.clone(),
+                    epoch: o.epoch,
+                    width: o.screenshot.width,
+                    height: o.screenshot.height,
+                })
+        })
+    }
+
+    fn studio_modal_ui(&mut self, ctx: &egui::Context) {
+        let binding = self.current_studio_binding();
+        self.studio.reset_if_stale(binding.as_ref());
+        if !self.studio.open {
+            return;
+        }
+        let preview_supported = self.ops.contains("jarvis.anchor.preview");
+        let preview_busy = self.busy("jarvis.anchor.preview");
+        if let Some(run) = &self.run
+            && let Some(observation) = &run.observation
+        {
+            let texture = self
+                .studio_texture
+                .as_ref()
+                .or(self.texture.as_ref())
+                .filter(|(id, _)| id == &observation.observation_id)
+                .map(|(_, tex)| tex);
+            let visual_match = run
+                .state
+                .observation
+                .visual
+                .as_ref()
+                .filter(|_| run.state.observation.id == observation.observation_id);
+            self.studio.show(
+                ctx,
+                observation,
+                texture,
+                visual_match,
+                &mut self.show_node_bounds,
+                &mut self.show_visual_match,
+                &mut self.anchor_crop,
+                &mut self.anchor_search,
+                &mut self.anchor_click,
+                preview_supported,
+                preview_busy,
+            );
+        }
+        if self.ready
+            && preview_supported
+            && let Some(req) = self
+                .studio
+                .take_due_preview(Instant::now(), self.busy("jarvis.anchor.preview"))
+        {
+            let subject = req.binding.subject();
+            self.request(
+                "jarvis.anchor.preview",
+                json!({
+                    "run_id": req.binding.run_id,
+                    "observation_id": req.binding.observation_id,
+                    "epoch": req.binding.epoch,
+                    "crop": req.crop,
+                    "search": req.search,
+                    "click": req.click,
+                }),
+                &subject,
+            );
+        }
     }
 
     fn catalog_ui(&mut self, ui: &mut egui::Ui) {
@@ -1685,6 +1838,8 @@ impl Workbench {
         self.total_records = 0;
         self.selected_record = None;
         self.texture = None;
+        self.studio_texture = None;
+        self.studio.reset_if_stale(None);
         self.displayed_observation = None;
         self.evidence = Value::Null;
         self.control_pending = None;
@@ -1818,23 +1973,53 @@ impl Workbench {
             }
         });
         if let Some(observation) = observation {
+            let visual_match = if self.selected_record.is_none() {
+                self.run
+                    .as_ref()
+                    .and_then(|r| {
+                        (r.state.observation.id == observation.observation_id)
+                            .then_some(r.state.observation.visual.as_ref())
+                    })
+                    .flatten()
+            } else {
+                None
+            };
             ui.heading("Sanitized native capture");
             ui.label(format!(
-                "{} · epoch {} · {}",
+                "{} · epoch {} · {}{}",
                 observation.observation_id,
                 observation.epoch,
                 if observation.complete {
                     "complete"
                 } else {
                     "incomplete"
-                }
+                },
+                observation
+                    .window
+                    .scale
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .map(|s| format!(" · scale {s:.2}x"))
+                    .unwrap_or_default()
             ));
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.show_node_bounds, "Show accessibility bounds");
+                ui.checkbox(&mut self.show_visual_match, "Show visual match");
+            });
             if let Some((id, texture)) = &self.texture
                 && id == &observation.observation_id
             {
-                ui.add(egui::Image::new(texture).fit_to_exact_size(
+                let response = ui.add(egui::Image::new(texture).fit_to_exact_size(
                     texture.size_vec2() * (ui.available_width() / texture.size_vec2().x).min(1.0),
                 ));
+                let painter = ui.painter_at(response.rect);
+                paint_observation_overlays(
+                    &painter,
+                    response.rect,
+                    observation,
+                    visual_match,
+                    self.show_node_bounds,
+                    self.show_visual_match,
+                );
             } else {
                 ui.label("No decoded screenshot is available for this observation.");
             }
@@ -1858,22 +2043,39 @@ impl Workbench {
     fn anchor_ui(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Create a visual target from the latest capture").show(ui, |ui| {
             ui.label("Coordinates are pixels in the captured image. The coordinator rejects sensitive-region overlap, invisible or uniform templates, and oversized searches. Every visual click requires a fresh human approval; no input is sent by this editor.");
-            let current = self.run.as_ref().and_then(|run| run.observation.as_ref().filter(|o| {
-                !run.finished && o.complete && o.epoch == run.state.epoch && self.snapshot_valid
-            }).map(|o| (run.run_id.clone(), o.observation_id.clone(), o.epoch, o.screenshot.width, o.screenshot.height)));
-            let Some((run_id, observation_id, epoch, width, height)) = current else {
+            let Some(binding) = self.current_studio_binding() else {
                 ui.label("A complete current capture from an active run is required. Pause and capture the attached session before choosing an anchor.");
                 return;
             };
-            ui.label(format!("Source {observation_id} · {width}×{height} pixels"));
+            let (run_id, observation_id, epoch, width, height) = (
+                binding.run_id.clone(),
+                binding.observation_id.clone(),
+                binding.epoch,
+                binding.width,
+                binding.height,
+            );
+            ui.horizontal(|ui| {
+                ui.label(format!("Source {observation_id} · {width}×{height} pixels"));
+                if ui.button("Open Visual Anchor Studio").clicked() {
+                    self.studio.open_for(
+                        binding,
+                        self.anchor_crop.clone(),
+                        self.anchor_search.clone(),
+                        self.anchor_click.clone(),
+                    );
+                }
+            });
             editable_text(ui, "New visual target key", "anchor-key", &mut self.anchor_key, 96, false);
             rect_ui(ui, "Template crop (8–128 pixels per side)", &mut self.anchor_crop, width, height);
             rect_ui(ui, "Bounded search region", &mut self.anchor_search, width, height);
+            self.anchor_click = clamp_click(self.anchor_click.clone(), &self.anchor_crop);
+            let max_click_x = self.anchor_crop.width.saturating_sub(1);
+            let max_click_y = self.anchor_crop.height.saturating_sub(1);
             ui.horizontal(|ui| {
                 let label = ui.label("Click X inside template");
-                ui.add(egui::DragValue::new(&mut self.anchor_click.x).range(0..=127)).labelled_by(label.id);
+                ui.add(egui::DragValue::new(&mut self.anchor_click.x).range(0..=max_click_x)).labelled_by(label.id);
                 let label = ui.label("Click Y inside template");
-                ui.add(egui::DragValue::new(&mut self.anchor_click.y).range(0..=127)).labelled_by(label.id);
+                ui.add(egui::DragValue::new(&mut self.anchor_click.y).range(0..=max_click_y)).labelled_by(label.id);
             });
             if self.editor.is_none() { ui.label("Load or compile a capability to receive this target."); }
             if ui.add_enabled(self.editor.is_some() && !self.busy("jarvis.anchor.create"), egui::Button::new("Create and insert visual anchor")).clicked() {
@@ -2943,5 +3145,164 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn visual_anchor_studio_opens_validates_live_and_resets_on_epoch_or_run_change() {
+        use crate::editor::{PixelPoint, PixelRect};
+        use crate::studio::PreviewStatus;
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.anchor.preview".into());
+        app.ops.insert("jarvis.anchor.create".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        let mut snap = visual_snapshot();
+        snap.state.phase = "paused".into();
+        snap.observation.as_mut().unwrap().window.bounds = Some(crate::model::Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: 32.0,
+            height: 32.0,
+        });
+        snap.observation.as_mut().unwrap().window.scale = Some(2.0);
+        app.run = Some(snap);
+        app.anchor_crop = PixelRect {
+            x: 4,
+            y: 4,
+            width: 12,
+            height: 12,
+        };
+        app.anchor_search = PixelRect {
+            x: 0,
+            y: 0,
+            width: 24,
+            height: 24,
+        };
+        // Oversized click should be dynamically clamped to 0..=11.
+        app.anchor_click = PixelPoint { x: 120, y: 120 };
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        // Open studio via binding helper as if button clicked.
+        let binding = harness.state().current_studio_binding().unwrap();
+        let (crop, search, click) = (
+            harness.state().anchor_crop.clone(),
+            harness.state().anchor_search.clone(),
+            harness.state().anchor_click.clone(),
+        );
+        harness
+            .state_mut()
+            .studio
+            .open_for(binding.clone(), crop, search, click);
+        harness.state_mut().studio.request_immediate_preview();
+        harness.run_steps(3);
+
+        // Verify studio clamped click and emitted jarvis.anchor.preview.
+        assert_eq!(
+            harness.state().studio.draft_click,
+            PixelPoint { x: 11, y: 11 }
+        );
+        let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(request["op"], "jarvis.anchor.preview");
+        assert_eq!(request["params"]["run_id"], "run-1");
+        assert_eq!(request["params"]["observation_id"], "obs-14");
+        assert_eq!(request["params"]["epoch"], 3);
+
+        // Apply rejection preview result and verify feedback without mutating editor or global error.
+        let mut p = pending("jarvis.anchor.preview", &binding.subject());
+        p.run_binding = Some("run-1".into());
+        harness
+            .state_mut()
+            .apply_result(
+                &p,
+                json!({"valid": false, "reason": "visual search overlaps protected pixels"}),
+            )
+            .unwrap();
+        assert_eq!(
+            harness.state().studio.validation,
+            PreviewStatus::Invalid("visual search overlaps protected pixels".into())
+        );
+        assert!(harness.state().error.is_empty());
+        assert!(harness.state().source.is_empty());
+
+        // Apply valid preview result.
+        harness
+            .state_mut()
+            .apply_result(
+                &p,
+                json!({"valid": true, "width": 12, "height": 12, "sha256": "a".repeat(64)}),
+            )
+            .unwrap();
+        assert!(matches!(
+            harness.state().studio.validation,
+            PreviewStatus::Valid {
+                width: 12,
+                height: 12,
+                ..
+            }
+        ));
+
+        // Receiving a new observation epoch discards stale studio drafts and closes studio.
+        let next_epoch = json!({
+            "run_id":"run-1",
+            "state":{"run_id":"run-1","session_id":"desktop-1","epoch":4,"sequence":15,"phase":"paused"},
+            "finished":false,"records":[],"total_records":0,
+            "observation":{"observation_id":"obs-15","epoch":4,"complete":true,"window":{"pid":1,"window_id":2,"title":"Bank","foreground":true},"nodes":[],"screenshot":{"mime_type":"image/png","base64":"","width":32,"height":32}}
+        });
+        harness
+            .state_mut()
+            .apply_result(&pending("jarvis.run.get", "run-1"), next_epoch)
+            .unwrap();
+        assert!(!harness.state().studio.open);
+        assert!(harness.state().studio.binding.is_none());
+
+        // Stale preview response for old epoch is ignored.
+        harness
+            .state_mut()
+            .apply_result(
+                &p,
+                json!({"valid": true, "width": 12, "height": 12, "sha256": "b".repeat(64)}),
+            )
+            .unwrap();
+        assert_eq!(harness.state().studio.validation, PreviewStatus::Idle);
+    }
+
+    #[test]
+    fn document_ui_renders_decoded_visual_anchor_png_template_without_mutating_source() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use std::io::Cursor;
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(16, 16)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let b64 = STANDARD.encode(encoded.into_inner());
+        let mut doc_json: Value =
+            serde_json::from_str(include_str!("../../../../examples/balance.json")).unwrap();
+        doc_json["targets"]["visual_icon"] = json!({
+            "visual": {
+                "png_base64": b64,
+                "sha256": "a".repeat(64),
+                "width": 16,
+                "height": 16,
+                "frame_width": 100,
+                "frame_height": 80,
+                "window_width": 100.0,
+                "window_height": 80.0,
+                "scale": 1.0,
+                "search": {"x": 0, "y": 0, "width": 64, "height": 64},
+                "click": {"x": 8, "y": 8}
+            }
+        });
+        let source = serde_json::to_string_pretty(&doc_json).unwrap();
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Editor;
+        app.source = source.clone();
+        app.compiled_source = source.clone();
+        app.editor = Some(crate::editor::Document::from_compiled_source(&source).unwrap());
+
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        // Rendering the editor with a VisualAnchor must preserve exact source when untouched.
+        assert_eq!(harness.state().source, source);
     }
 }

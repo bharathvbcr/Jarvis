@@ -39,6 +39,7 @@ type App struct {
 	runs        map[string]*runEntry
 	client      *computer.Client
 	credentials *credentials.Resolver
+	previewSem  chan struct{}
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -117,7 +118,14 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}, nil
+	return &App{
+		cfg:         cfg,
+		ctx:         ctx,
+		cancel:      cancel,
+		runs:        map[string]*runEntry{},
+		credentials: credentials.NewResolver(),
+		previewSem:  make(chan struct{}, maxConcurrentAnchorPreviews),
+	}, nil
 }
 func (a *App) Close() error {
 	a.cancel()

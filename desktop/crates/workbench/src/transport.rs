@@ -338,6 +338,49 @@ pub fn decode_frame(observation: &Observation) -> Result<Frame, String> {
     })
 }
 
+pub const MAX_ANCHOR_PNG_BASE64: usize = 128 * 1024;
+pub const MAX_ANCHOR_PNG_BYTES: usize = 96 * 1024;
+pub const MAX_ANCHOR_DECODE_ALLOC: u64 = 4 * 1024 * 1024;
+
+/// Decodes a `VisualAnchor.png_base64` template with strict dimension, base64,
+/// and allocation limits modeled on `decode_frame`.
+pub fn decode_visual_anchor_png(
+    visual: &crate::editor::VisualAnchor,
+) -> Result<ColorImage, String> {
+    if visual.width < 8
+        || visual.width > 128
+        || visual.height < 8
+        || visual.height > 128
+        || visual.png_base64.is_empty()
+        || visual.png_base64.len() > MAX_ANCHOR_PNG_BASE64
+    {
+        return Err("Visual anchor dimensions or base64 payload exceed strict limits.".into());
+    }
+    let bytes = STANDARD
+        .decode(&visual.png_base64)
+        .map_err(|_| "Visual anchor PNG base64 is invalid.")?;
+    if bytes.len() > MAX_ANCHOR_PNG_BYTES {
+        return Err("Visual anchor PNG exceeds 96 KiB limit.".into());
+    }
+    let mut reader = image::ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(visual.width);
+    limits.max_image_height = Some(visual.height);
+    limits.max_alloc = Some(MAX_ANCHOR_DECODE_ALLOC);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|_| "Visual anchor PNG decode failed or exceeded image bounds.")?;
+    if decoded.width() != visual.width || decoded.height() != visual.height {
+        return Err("Visual anchor PNG dimensions disagree with metadata.".into());
+    }
+    let pixels = decoded.into_rgba8();
+    Ok(ColorImage::from_rgba_unmultiplied(
+        [visual.width as usize, visual.height as usize],
+        pixels.as_raw(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Backend, MAX_PENDING, Request, bounded_line};
@@ -422,6 +465,52 @@ mod tests {
         observation.screenshot.width = 2;
         observation.screenshot.base64 = "not PNG".into();
         assert!(super::decode_frame(&observation).is_err());
+    }
+
+    #[test]
+    fn visual_anchor_decoder_enforces_strict_bounds_and_dimensions() {
+        use crate::editor::{PixelPoint, PixelRect, VisualAnchor};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(16, 12)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let valid_b64 = STANDARD.encode(encoded.into_inner());
+        let mut anchor = VisualAnchor {
+            png_base64: valid_b64.clone(),
+            sha256: "a".repeat(64),
+            width: 16,
+            height: 12,
+            frame_width: 100,
+            frame_height: 80,
+            window_width: 100.0,
+            window_height: 80.0,
+            scale: 1.0,
+            search: PixelRect {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 32,
+            },
+            click: PixelPoint { x: 8, y: 6 },
+        };
+        assert_eq!(
+            super::decode_visual_anchor_png(&anchor).unwrap().size,
+            [16, 12]
+        );
+        anchor.width = 7;
+        assert!(super::decode_visual_anchor_png(&anchor).is_err());
+        anchor.width = 129;
+        assert!(super::decode_visual_anchor_png(&anchor).is_err());
+        anchor.width = 17;
+        assert!(super::decode_visual_anchor_png(&anchor).is_err());
+        anchor.width = 16;
+        anchor.png_base64 = "A".repeat(super::MAX_ANCHOR_PNG_BASE64 + 1);
+        assert!(super::decode_visual_anchor_png(&anchor).is_err());
+        anchor.png_base64 = "not-valid-base64!!!".into();
+        assert!(super::decode_visual_anchor_png(&anchor).is_err());
+        anchor.png_base64 = valid_b64;
+        assert!(super::decode_visual_anchor_png(&anchor).is_ok());
     }
 
     #[test]

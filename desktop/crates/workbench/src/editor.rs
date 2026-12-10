@@ -120,7 +120,7 @@ struct RecoveryAction {
     target: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PixelRect {
     pub x: u32,
@@ -129,7 +129,7 @@ pub struct PixelRect {
     pub height: u32,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PixelPoint {
     pub x: u32,
@@ -364,6 +364,7 @@ impl Document {
                         if let Some(visual) = &mut target.visual {
                             ui.label("Visual anchor · exact pixels · human approval required");
                             ui.small(format!("Template {} · {}×{} pixels; frame {}×{}; scale {}", visual.sha256, visual.width, visual.height, visual.frame_width, visual.frame_height, visual.scale));
+                            visual_anchor_preview_ui(ui, &key, visual);
                             rect_ui(ui, "Search region", &mut visual.search, visual.frame_width, visual.frame_height);
                             number(ui, "Click X inside template", &mut visual.click.x, 0..=visual.width.saturating_sub(1));
                             number(ui, "Click Y inside template", &mut visual.click.y, 0..=visual.height.saturating_sub(1));
@@ -776,6 +777,175 @@ impl Document {
             });
         before != self.source()
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TemplateCacheKey {
+    sha256: String,
+    base64_len: usize,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Default)]
+struct TemplateTextureCache {
+    entries: Vec<(TemplateCacheKey, Result<egui::TextureHandle, String>)>,
+}
+
+const MAX_CACHED_TEMPLATES: usize = 64;
+
+fn cached_visual_texture(
+    ctx: &egui::Context,
+    visual: &VisualAnchor,
+) -> Result<egui::TextureHandle, String> {
+    let key = TemplateCacheKey {
+        sha256: visual.sha256.clone(),
+        base64_len: visual.png_base64.len(),
+        width: visual.width,
+        height: visual.height,
+    };
+    let cache_id = egui::Id::new("visual-anchor-template-texture-cache");
+    let mut cache = ctx
+        .data(|d| d.get_temp::<TemplateTextureCache>(cache_id))
+        .unwrap_or_default();
+    if let Some((_, existing)) = cache.entries.iter().find(|(k, _)| k == &key) {
+        return existing.clone();
+    }
+    let decoded = crate::transport::decode_visual_anchor_png(visual).map(|image| {
+        ctx.load_texture(
+            format!("visual-anchor-template-{}", visual.sha256),
+            image,
+            egui::TextureOptions::NEAREST,
+        )
+    });
+    if cache.entries.len() >= MAX_CACHED_TEMPLATES {
+        let _ = cache.entries.remove(0);
+    }
+    cache.entries.push((key, decoded.clone()));
+    ctx.data_mut(|d| d.insert_temp(cache_id, cache));
+    decoded
+}
+
+fn interactive_template_canvas(
+    ui: &mut egui::Ui,
+    texture: &egui::TextureHandle,
+    visual: &mut VisualAnchor,
+    scale: f32,
+    show_grid: bool,
+) {
+    let w = visual.width.max(1) as f32;
+    let h = visual.height.max(1) as f32;
+    let size = egui::vec2(w * scale, h * scale);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    painter.image(
+        texture.id(),
+        rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+    if show_grid && scale >= 6.0 {
+        let grid = egui::Stroke::new(0.5, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 48));
+        for x in 1..visual.width {
+            let sx = rect.min.x + x as f32 * scale;
+            painter.line_segment([egui::pos2(sx, rect.min.y), egui::pos2(sx, rect.max.y)], grid);
+        }
+        for y in 1..visual.height {
+            let sy = rect.min.y + y as f32 * scale;
+            painter.line_segment([egui::pos2(rect.min.x, sy), egui::pos2(rect.max.x, sy)], grid);
+        }
+    }
+    painter.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(148, 163, 184)),
+        egui::StrokeKind::Middle,
+    );
+    if (response.clicked() || response.dragged())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let px = ((pos.x - rect.min.x) / scale).floor().max(0.0) as u32;
+        let py = ((pos.y - rect.min.y) / scale).floor().max(0.0) as u32;
+        visual.click.x = px.min(visual.width.saturating_sub(1));
+        visual.click.y = py.min(visual.height.saturating_sub(1));
+    }
+    let clamped_x = visual.click.x.min(visual.width.saturating_sub(1));
+    let clamped_y = visual.click.y.min(visual.height.saturating_sub(1));
+    let center = egui::pos2(
+        rect.min.x + (clamped_x as f32 + 0.5) * scale,
+        rect.min.y + (clamped_y as f32 + 0.5) * scale,
+    );
+    crate::studio::paint_click_crosshair(&painter, center);
+}
+
+fn visual_anchor_preview_ui(ui: &mut egui::Ui, key: &str, visual: &mut VisualAnchor) {
+    let modal_id = ui.id().with("visual-template-editor-open");
+    let mut modal_open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(modal_id))
+        .unwrap_or(false);
+    match cached_visual_texture(ui.ctx(), visual) {
+        Ok(texture) => {
+            let max_side = visual.width.max(visual.height).max(1) as f32;
+            let thumb_scale = (144.0 / max_side).clamp(1.5, 6.0);
+            ui.horizontal(|ui| {
+                interactive_template_canvas(ui, &texture, visual, thumb_scale, false);
+                ui.vertical(|ui| {
+                    ui.small("Click thumbnail to move click offset.");
+                    if ui.button("Edit click offset…").clicked() {
+                        modal_open = true;
+                    }
+                });
+            });
+            if modal_open {
+                let zoom_id = ui.id().with("visual-template-editor-zoom");
+                let mut zoom = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<f32>(zoom_id))
+                    .unwrap_or_else(|| (256.0 / max_side).clamp(4.0, 16.0));
+                let mut keep_open = true;
+                egui::Window::new(format!("Edit visual anchor · {key}"))
+                    .id(egui::Id::new(("visual-template-modal", key)))
+                    .open(&mut keep_open)
+                    .collapsible(false)
+                    .resizable(true)
+                    .show(ui.ctx(), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Zoom:");
+                            if ui.button("−").clicked() {
+                                zoom = (zoom / 1.25).clamp(2.0, 24.0);
+                            }
+                            ui.monospace(format!("{zoom:.1}x"));
+                            if ui.button("+").clicked() {
+                                zoom = (zoom * 1.25).clamp(2.0, 24.0);
+                            }
+                            ui.separator();
+                            ui.monospace(format!(
+                                "Click ({}, {}) in {}×{}",
+                                visual.click.x, visual.click.y, visual.width, visual.height
+                            ));
+                        });
+                        egui::ScrollArea::both().max_height(360.0).show(ui, |ui| {
+                            interactive_template_canvas(ui, &texture, visual, zoom, true);
+                        });
+                        if ui.button("Done").clicked() {
+                            modal_open = false;
+                        }
+                    });
+                if !keep_open {
+                    modal_open = false;
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(zoom_id, zoom));
+            }
+        }
+        Err(error) => {
+            ui.colored_label(
+                egui::Color32::from_rgb(180, 40, 35),
+                format!("Template preview unavailable: {error}"),
+            );
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(modal_id, modal_open));
 }
 
 fn unique<'a>(prefix: &str, names: impl Iterator<Item = &'a str>) -> String {

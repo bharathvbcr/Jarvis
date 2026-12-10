@@ -133,7 +133,8 @@ func (a *App) Configure(r *serve.Router) error {
 		}),
 		"jarvis.run.start":     handler(func(_ context.Context, p StartRequest) (runID, error) { id, err := a.Start(p); return runID{id}, err }),
 		"jarvis.run.list":      handler(func(_ context.Context, _ empty) (RunList, error) { return a.ListRuns(), nil }),
-		"jarvis.anchor.create": asyncHandler(a, "jarvis.anchor.create", 15*time.Second, a.CreateAnchor),
+		"jarvis.anchor.create":  asyncHandler(a, "jarvis.anchor.create", 15*time.Second, a.CreateAnchor),
+		"jarvis.anchor.preview": asyncHandler(a, "jarvis.anchor.preview", 10*time.Second, a.PreviewAnchor),
 		"jarvis.run.assist": handler(func(_ context.Context, p runID) (struct {
 			Admitted bool `json:"admitted"`
 		}, error) {

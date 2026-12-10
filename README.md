@@ -38,6 +38,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.run.control` | process-scoped | - |
 | `jarvis.intervention.list` | process-scoped | - |
 | `jarvis.anchor.create` | process-scoped | background job (`jarvis.job.get`) |
+| `jarvis.anchor.preview` | process-scoped | background job (`jarvis.job.get`) |
 | `jarvis.frame.get` | process-scoped | background job (`jarvis.job.get`) |
 | `jarvis.evidence.verify` | process-scoped | background job (`jarvis.job.get`) |
 | `jarvis.job.get` | process-scoped | - |
