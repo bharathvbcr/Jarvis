@@ -50,7 +50,7 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("commands: bootstrap, workspace, build, test, gusset, qualify, check-pins, check-specs, bundle-sources, package")
+		return errors.New("commands: bootstrap, workspace, build, test, gusset, qualify, check-pins, check-specs, bundle-sources, package, release-evidence")
 	}
 	action := os.Args[1]
 	f := flag.NewFlagSet(action, flag.ContinueOnError)
@@ -61,6 +61,8 @@ func run() error {
 	engine := f.Bool("engine", runtime.GOOS == "linux" || runtime.GOOS == "darwin", "build: link the Gusset engine into the jarvis host, so policy decisions run on it (unix only)")
 	bundles := f.String("bundles", "build/upstream", "directory containing portable upstream Git bundles")
 	serial := f.Bool("serial", false, "test: run the steps one at a time in plan order, instead of one Go and one Rust step at once")
+	version := f.String("version", "", "release version (e.g. v0.3.0) for Info.plist stamping, versioned package archives, and release evidence")
+	out := f.String("out", "", "release-evidence: output path for build verification JSON (default: build/build-verification-<GOOS>-<GOARCH>.json)")
 	if err := f.Parse(os.Args[2:]); err != nil {
 		return err
 	}
@@ -117,7 +119,9 @@ func run() error {
 	case "bundle-sources":
 		return bundleSources(ctx, *manvi, *dc, *gusset, *bundles)
 	case "package":
-		return packageBuild(root)
+		return packageBuild(root, *version)
+	case "release-evidence":
+		return writeBuildVerification(ctx, root, *bundles, *version, *out)
 	case "workspace":
 		return workspace()
 	case "check-pins":
@@ -180,7 +184,7 @@ func run() error {
 			}
 		}
 		if runtime.GOOS == "darwin" {
-			return bundleMacApp(root)
+			return bundleMacApp(root, *version)
 		}
 		return nil
 	case "test":

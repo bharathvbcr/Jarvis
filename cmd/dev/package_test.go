@@ -60,7 +60,7 @@ func packageFixture(t *testing.T) string {
 func TestPackageIncludesCuratedEvidenceAndCompleteRustWorkspace(t *testing.T) {
 	root := packageFixture(t)
 	writeFixture(t, root, "tests/native-platform/local/private-vm/disk.img", []byte("private guest state"))
-	if err := packageBuild(root); err != nil {
+	if err := packageBuild(root, ""); err != nil {
 		t.Fatal(err)
 	}
 	reader, err := zip.OpenReader(filepath.Join(root, "build", "jarvis-"+runtime.GOOS+"-"+runtime.GOARCH+".zip"))
@@ -131,7 +131,7 @@ func TestPackageDoesNotReplaceDestinationCreatedDuringAssembly(t *testing.T) {
 	writeFixture(t, root, "cmd/large-fixture.data", bytes.Repeat([]byte("large fixture input\n"), 2<<20))
 	destination := filepath.Join(root, "build", "jarvis-"+runtime.GOOS+"-"+runtime.GOARCH+".zip")
 	done := make(chan error, 1)
-	go func() { done <- packageBuild(root) }()
+	go func() { done <- packageBuild(root, "") }()
 	deadline := time.After(5 * time.Second)
 	for {
 		staged, err := filepath.Glob(filepath.Join(root, "build", ".package-*.zip"))
@@ -511,5 +511,196 @@ func TestCheckPinsRefusesAGoModuleThatDisagreesWithThePin(t *testing.T) {
 	}
 	if err := checkGoModuleMatchesPin(context.Background(), dir, pin); err == nil {
 		t.Fatal("go.mod without the module accepted")
+	}
+}
+
+func TestPackageVersionedArchiveAndDetachedSHA256(t *testing.T) {
+	root := packageFixture(t)
+	version := "v0.3.0"
+	if err := packageBuild(root, version); err != nil {
+		t.Fatal(err)
+	}
+	archiveName := "jarvis-" + version + "-" + runtime.GOOS + "-" + runtime.GOARCH + ".zip"
+	archivePath := filepath.Join(root, "build", archiveName)
+	shaPath := archivePath + ".sha256"
+
+	archiveBytes, err := os.ReadFile(archivePath)
+	if err != nil {
+		t.Fatalf("versioned archive missing: %v", err)
+	}
+	wantSum := sha256.Sum256(archiveBytes)
+	wantLine := hex.EncodeToString(wantSum[:]) + "  " + archiveName + "\n"
+
+	gotSHA, err := os.ReadFile(shaPath)
+	if err != nil {
+		t.Fatalf("detached .sha256 missing: %v", err)
+	}
+	if string(gotSHA) != wantLine {
+		t.Fatalf("detached .sha256 mismatch:\ngot:  %q\nwant: %q", string(gotSHA), wantLine)
+	}
+
+	unversionedPath := filepath.Join(root, "build", "jarvis-"+runtime.GOOS+"-"+runtime.GOARCH+".zip")
+	if _, err := os.Stat(unversionedPath); !os.IsNotExist(err) {
+		t.Fatalf("unversioned archive should not exist when --version is set: %v", err)
+	}
+
+	for _, bad := range []string{"0.3.0", "../v0.3.0", "v0.3.0;rm -rf /", "v0.3"} {
+		if err := packageBuild(root, bad); err == nil {
+			t.Errorf("invalid version %q accepted by packageBuild", bad)
+		}
+	}
+}
+
+func TestBundleMacAppStampsReleaseVersion(t *testing.T) {
+	plistTemplate, err := os.ReadFile(filepath.Join(sourceRoot(t), "desktop", "packaging", "macos", "Info.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("stamps release version", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixture(t, root, "build/jarvis-workbench", []byte("workbench-bin"))
+		writeFixture(t, root, "desktop/packaging/macos/Info.plist", plistTemplate)
+
+		if err := bundleMacApp(root, "v0.3.0-rc.1"); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(root, "build", "JarvisWorkbench.app", "Contents", "Info.plist"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(got), "<key>CFBundleShortVersionString</key><string>0.3.0-rc.1</string>") {
+			t.Fatalf("Info.plist did not stamp release version:\n%s", got)
+		}
+		if strings.Contains(string(got), "<string>0.2.0</string>") {
+			t.Fatalf("Info.plist retained hardcoded 0.2.0:\n%s", got)
+		}
+	})
+
+	t.Run("preserves template when version omitted", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixture(t, root, "build/jarvis-workbench", []byte("workbench-bin"))
+		writeFixture(t, root, "desktop/packaging/macos/Info.plist", plistTemplate)
+
+		if err := bundleMacApp(root, ""); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(root, "build", "JarvisWorkbench.app", "Contents", "Info.plist"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, plistTemplate) {
+			t.Fatalf("Info.plist modified when version omitted:\ngot:  %s\nwant: %s", got, plistTemplate)
+		}
+	})
+
+	t.Run("rejects invalid version or missing key", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixture(t, root, "build/jarvis-workbench", []byte("workbench-bin"))
+		writeFixture(t, root, "desktop/packaging/macos/Info.plist", []byte("<plist><dict/></plist>"))
+
+		if err := bundleMacApp(root, "0.3.0"); err == nil {
+			t.Error("invalid version accepted by bundleMacApp")
+		}
+		if err := bundleMacApp(root, "v0.3.0"); err == nil {
+			t.Error("Info.plist missing CFBundleShortVersionString accepted when version set")
+		}
+	})
+}
+
+func TestWriteBuildVerificationRecordsPinsAndFileDigests(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	root := t.TempDir()
+	pins := lock{
+		SchemaVersion: 1,
+		Manvi:         source{URL: "https://github.com/bharathvbcr/Manvi.git", Revision: "1111111111111111111111111111111111111111"},
+		DevCouncil:    source{URL: "https://github.com/bharathvbcr/DevCouncil.git", Revision: "2222222222222222222222222222222222222222"},
+		Gusset:        source{URL: "https://github.com/bharathvbcr/gusset.git", Revision: "3333333333333333333333333333333333333333"},
+	}
+	rawPins, err := json.MarshalIndent(pins, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, root, "upstream.lock.json", rawPins)
+
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"add", "upstream.lock.json"},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "initial"},
+	} {
+		if _, err := git(ctx, root, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantCommit, err := git(ctx, root, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	expectedContents := map[string][]byte{
+		"upstream.lock.json": rawPins,
+	}
+	for _, bin := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+		rel := "build/" + bin + suffix
+		data := []byte("binary:" + bin)
+		writeFixture(t, root, rel, data)
+		expectedContents[rel] = data
+	}
+	for _, bundle := range []string{"Manvi.bundle", "DevCouncil.bundle", "gusset.bundle"} {
+		rel := "build/upstream/" + bundle
+		data := []byte("bundle:" + bundle)
+		writeFixture(t, root, rel, data)
+		expectedContents[rel] = data
+	}
+
+	if err := writeBuildVerification(ctx, root, "build/upstream", "v0.3.0", ""); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(root, "build", "build-verification-"+runtime.GOOS+"-"+runtime.GOARCH+".json")
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("build verification manifest missing: %v", err)
+	}
+	var got buildVerification
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("invalid build verification JSON: %v", err)
+	}
+	if got.SchemaVersion != 1 {
+		t.Errorf("schema_version = %d, want 1", got.SchemaVersion)
+	}
+	if got.ReleaseVersion != "v0.3.0" {
+		t.Errorf("release_version = %q, want %q", got.ReleaseVersion, "v0.3.0")
+	}
+	if _, err := time.Parse("2006-01-02", got.RecordedDate); err != nil {
+		t.Errorf("recorded_date %q not YYYY-MM-DD: %v", got.RecordedDate, err)
+	}
+	if got.Platform != runtime.GOOS+"/"+runtime.GOARCH {
+		t.Errorf("platform = %q, want %q", got.Platform, runtime.GOOS+"/"+runtime.GOARCH)
+	}
+	if got.JarvisSourceRevision != wantCommit {
+		t.Errorf("jarvis_source_revision = %q, want %q", got.JarvisSourceRevision, wantCommit)
+	}
+	if got.Upstream.Manvi != pins.Manvi.Revision || got.Upstream.DevCouncil != pins.DevCouncil.Revision || got.Upstream.Gusset != pins.Gusset.Revision {
+		t.Errorf("upstream pins mismatch: got %+v", got.Upstream)
+	}
+	if len(got.Files) != len(expectedContents) {
+		t.Fatalf("file count = %d, want %d", len(got.Files), len(expectedContents))
+	}
+	for _, f := range got.Files {
+		data, ok := expectedContents[f.Path]
+		if !ok {
+			t.Errorf("unexpected file in manifest: %s", f.Path)
+			continue
+		}
+		sum := sha256.Sum256(data)
+		if f.SHA256 != hex.EncodeToString(sum[:]) || f.Bytes != int64(len(data)) {
+			t.Errorf("digest mismatch for %s: got %+v", f.Path, f)
+		}
 	}
 }
