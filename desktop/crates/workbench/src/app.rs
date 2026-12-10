@@ -1,4 +1,5 @@
 use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor, rect_ui};
+use crate::inspector::{self, InspectorMode};
 use crate::model::{
     Action, Capability, Control, Entry, Input, Observation, Record, RunList, RunSnapshot,
     revision_diff,
@@ -25,6 +26,18 @@ enum Tab {
     Evidence,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvidenceFocus {
+    Evidence,
+    Trace,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunInspectorFocus {
+    SelectedRecord,
+    Reconciliation,
+}
+
 struct Pending {
     op: String,
     subject: String,
@@ -38,6 +51,8 @@ struct Job {
     original: Pending,
     next_poll: Instant,
     status: String,
+    display_operation: String,
+    display_status: String,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +60,10 @@ struct JobReply {
     job_id: String,
     operation: String,
     status: String,
+    #[serde(default)]
+    display_operation: String,
+    #[serde(default)]
+    display_status: String,
     result: Option<Value>,
     error: Option<String>,
 }
@@ -115,6 +134,10 @@ pub struct Workbench {
     discovery_id: String,
     discovery: Value,
     discovery_finished: bool,
+    inspector_open: bool,
+    inspector_mode: InspectorMode,
+    evidence_focus: EvidenceFocus,
+    run_inspector_focus: RunInspectorFocus,
 }
 
 impl Workbench {
@@ -195,6 +218,10 @@ impl Workbench {
             discovery_id: String::new(),
             discovery: Value::Null,
             discovery_finished: true,
+            inspector_open: false,
+            inspector_mode: InspectorMode::Summary,
+            evidence_focus: EvidenceFocus::Evidence,
+            run_inspector_focus: RunInspectorFocus::SelectedRecord,
         };
         app.request("hello", json!({"protocol":1,"host":"jarvis-workbench"}), "");
         app
@@ -468,10 +495,17 @@ impl Workbench {
             }
             return match reply.status.as_str() {
                 "pending" | "running" if reply.result.is_none() && reply.error.is_none() => {
+                    let display_op = if reply.display_operation.is_empty() {
+                        job.display_operation.clone()
+                    } else {
+                        reply.display_operation
+                    };
                     self.jobs.insert(
                         reply.job_id,
                         Job {
                             status: reply.status,
+                            display_operation: display_op,
+                            display_status: reply.display_status,
                             ..job
                         },
                     );
@@ -479,17 +513,36 @@ impl Workbench {
                 }
                 "succeeded" if reply.error.is_none() => {
                     let result = reply.result.ok_or("Completed job omitted its result.")?;
-                    self.notice = format!("{} completed.", job.original.op);
+                    let op_label = inspector::display_operation(
+                        if reply.display_operation.is_empty() {
+                            &job.display_operation
+                        } else {
+                            &reply.display_operation
+                        },
+                        &job.original.op,
+                    );
+                    self.notice = format!("{op_label} completed.");
                     Ok(Some((job.original, result)))
                 }
-                "failed" | "cancelled" if reply.result.is_none() => Err(format!(
-                    "{} {}: {}",
-                    job.original.op,
-                    reply.status,
-                    reply
-                        .error
-                        .unwrap_or_else(|| "No successful result was produced.".into())
-                )),
+                "failed" | "cancelled" if reply.result.is_none() => {
+                    let op_label = inspector::display_operation(
+                        if reply.display_operation.is_empty() {
+                            &job.display_operation
+                        } else {
+                            &reply.display_operation
+                        },
+                        &job.original.op,
+                    );
+                    let status_label =
+                        inspector::display_job_status(&reply.display_status, &reply.status);
+                    Err(format!(
+                        "{op_label} {}: {}",
+                        status_label.to_lowercase(),
+                        reply
+                            .error
+                            .unwrap_or_else(|| "No successful result was produced.".into())
+                    ))
+                }
                 _ => Err("Asynchronous job status and result are inconsistent.".into()),
             };
         }
@@ -527,13 +580,27 @@ impl Workbench {
                 "jarvis.evidence.verify" => self.evidence = Value::Null,
                 _ => {}
             }
-            self.notice = format!("{} job pending.", pending.op);
+            let display_operation = value
+                .get("display_operation")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let display_status = value
+                .get("display_status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let op_label = inspector::display_operation(&display_operation, &pending.op);
+            let status_label = inspector::display_job_status(&display_status, "pending");
+            self.notice = format!("{op_label} {}.", status_label.to_lowercase());
             self.jobs.insert(
                 id.into(),
                 Job {
                     original: pending,
                     next_poll: Instant::now() + Duration::from_millis(600),
                     status: "pending".into(),
+                    display_operation,
+                    display_status,
                 },
             );
             Ok(None)
@@ -650,7 +717,12 @@ impl Workbench {
                 self.capability = Some(compiled.capability);
                 self.notice = format!("Compiled revision · {}", self.digest);
             }
-            "jarvis.catalog.history" => self.history = value,
+            "jarvis.catalog.history" => {
+                self.history = value;
+                if self.tab == Tab::Catalog {
+                    self.inspector_open = true;
+                }
+            }
             "jarvis.run.list" => {
                 let list: RunList = decode(value)?;
                 let unique: BTreeSet<_> = list.runs.iter().map(|r| r.run_id.as_str()).collect();
@@ -854,7 +926,11 @@ impl Workbench {
                 captured.observation.screenshot.base64.clear();
                 self.displayed_observation = Some(captured.observation);
             }
-            "jarvis.doctor" => self.doctor = value,
+            "jarvis.doctor" => {
+                self.doctor = value;
+                self.inspector_open = true;
+                self.inspector_mode = InspectorMode::Summary;
+            }
             "jarvis.evidence.verify" => {
                 if pending.subject != self.run_id {
                     return Err(
@@ -862,6 +938,9 @@ impl Workbench {
                     );
                 }
                 self.evidence = value;
+                self.evidence_focus = EvidenceFocus::Evidence;
+                self.inspector_open = true;
+                self.inspector_mode = InspectorMode::Summary;
             }
             "jarvis.evidence.export" => {
                 self.notice = format!(
@@ -873,8 +952,18 @@ impl Workbench {
                         .ok_or("Export response omitted path")?
                 );
             }
-            "jarvis.trace.load" => self.trace = value,
-            "jarvis.trace.replay" => self.trace = value,
+            "jarvis.trace.load" => {
+                self.trace = value;
+                self.evidence_focus = EvidenceFocus::Trace;
+                self.inspector_open = true;
+                self.inspector_mode = InspectorMode::Summary;
+            }
+            "jarvis.trace.replay" => {
+                self.trace = value;
+                self.evidence_focus = EvidenceFocus::Trace;
+                self.inspector_open = true;
+                self.inspector_mode = InspectorMode::Summary;
+            }
             "jarvis.codegen" => {
                 self.generated = value
                     .get("source")
@@ -943,6 +1032,16 @@ impl Workbench {
                         Err(error) => self.error = error,
                     }
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let toggle_label = if self.inspector_open {
+                        "Hide Inspector"
+                    } else {
+                        "Show Inspector"
+                    };
+                    if ui.button(toggle_label).clicked() {
+                        self.inspector_open = !self.inspector_open;
+                    }
+                });
             });
             if !self.error.is_empty() {
                 ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &self.error);
@@ -950,7 +1049,10 @@ impl Workbench {
                 ui.label(&self.notice);
             }
             for job in self.jobs.values() {
-                ui.small(format!("{} · {}", job.original.op, job.status));
+                let op_label =
+                    inspector::display_operation(&job.display_operation, &job.original.op);
+                let status_label = inspector::display_job_status(&job.display_status, &job.status);
+                ui.small(format!("{op_label} · {status_label}"));
             }
         });
         egui::Panel::left("navigation")
@@ -977,6 +1079,24 @@ impl Workbench {
                     ui.small(&run.run_id);
                 }
             });
+        if self.inspector_open {
+            let (subject, value, empty_hint) = self.inspector_payload();
+            egui::Panel::right("inspector")
+                .resizable(true)
+                .default_size(340.0)
+                .min_size(260.0)
+                .max_size(460.0)
+                .show(ui, |ui| {
+                    inspector::render_inspector_panel(
+                        ui,
+                        &mut self.inspector_mode,
+                        &mut self.inspector_open,
+                        &subject,
+                        &value,
+                        empty_hint,
+                    );
+                });
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("page-scroll")
@@ -1039,7 +1159,12 @@ impl Workbench {
         }
         ui.separator();
         ui.heading("Promotion history");
-        json_view(ui, &self.history);
+        self.inspector_strip(
+            ui,
+            &self.history.clone(),
+            "Select a capability or promote a revision to inspect promotion history.",
+            None,
+        );
     }
 
     fn editor_ui(&mut self, ui: &mut egui::Ui) {
@@ -1383,9 +1508,17 @@ impl Workbench {
             if let Some(reconciliation) = &run.reconciliation {
                 ui.heading("Observation after uncertain delivery");
                 ui.label("The action outcome remains unknown and acceptance remains incomplete. A later UI observation does not prove durable application state. This run cannot resume or repeat the action.");
-                if let Ok(value) = serde_json::to_value(reconciliation) {
-                    json_view(ui, &value);
-                }
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Status: {} · acceptance: {}",
+                        reconciliation.status, reconciliation.acceptance
+                    ));
+                    if ui.button("Inspect reconciliation").clicked() {
+                        self.run_inspector_focus = RunInspectorFocus::Reconciliation;
+                        self.inspector_open = true;
+                        self.inspector_mode = InspectorMode::RawJson;
+                    }
+                });
                 if reconciliation.status == "observed"
                     && ui.button("Show reconciliation capture").clicked()
                 {
@@ -1511,7 +1644,7 @@ impl Workbench {
                 egui::CollapsingHeader::new("Typed outputs").show(ui, |ui| {
                     for (name, value) in outputs {
                         ui.label(name);
-                        json_view(ui, value);
+                        inspector::raw_json_view(ui, value);
                     }
                 });
             }
@@ -1521,16 +1654,16 @@ impl Workbench {
                         ui.label("Visual locator: exhaustive exact native matching is required. Semantic candidate scores cannot authorize this target.");
                         let mut selector = matching.selector.clone();
                         if let Some(visual) = selector.get_mut("visual").and_then(Value::as_object_mut) { visual.remove("png_base64"); }
-                        json_view(ui, &selector);
+                        inspector::raw_json_view(ui, &selector);
                         if let Some(visual) = &run.state.observation.visual {
                             ui.label("One native match is bound to this observation.");
-                            if let Ok(value) = serde_json::to_value(visual) { json_view(ui, &value); }
+                            if let Ok(value) = serde_json::to_value(visual) { inspector::raw_json_view(ui, &value); }
                         } else { ui.label("No bound native visual match is available; inspect the recorded refusal."); }
                         return;
                     }
                     ui.label(format!("{} · {} exact matches · {} of {} candidates shown{}", matching.confidence, matching.exact_matches, matching.candidates.len(), matching.total_candidates, if matching.truncated { " · truncated" } else { "" }));
                     ui.label("Score is the fraction of requested semantic fields matched. It is not a probability or an approval.");
-                    json_view(ui, &matching.selector);
+                    inspector::raw_json_view(ui, &matching.selector);
                     egui::ScrollArea::horizontal().id_salt("candidate-scroll").show(ui, |ui| {
                         egui::Grid::new("candidate-table").striped(true).show(ui, |ui| {
                             for heading in ["Control", "Role / name", "Matched", "Score", "Missing", "Enabled / editable"] { ui.strong(heading); } ui.end_row();
@@ -1592,11 +1725,13 @@ impl Workbench {
                 |ui, range| {
                     for index in range {
                         let record = &self.records[index];
+                        let kind_label = inspector::display_record_kind(&record.kind);
+                        let stage_label = inspector::display_record_kind(&record.stage);
                         let label = format!(
                             "{} · {} {} · {} · {} · epoch {}",
                             index + 1,
-                            record.kind,
-                            record.stage,
+                            kind_label,
+                            stage_label,
                             record.action_id,
                             record.actor,
                             record.epoch
@@ -1606,6 +1741,8 @@ impl Workbench {
                             .clicked()
                         {
                             self.selected_record = Some(index);
+                            self.run_inspector_focus = RunInspectorFocus::SelectedRecord;
+                            self.inspector_open = true;
                             self.displayed_observation = None;
                             self.texture = None;
                             if let Some(o) = &record.observation {
@@ -1618,10 +1755,13 @@ impl Workbench {
         if let Some(index) = self.selected_record
             && let Some(record) = self.records.get(index)
         {
-            ui.heading("Selected record / refusal inspector");
-            if let Ok(value) = serde_json::to_value(record) {
-                json_view(ui, &value);
-            }
+            ui.horizontal(|ui| {
+                ui.heading("Selected record / refusal inspector");
+                if ui.button("View in Inspector").clicked() {
+                    self.run_inspector_focus = RunInspectorFocus::SelectedRecord;
+                    self.inspector_open = true;
+                }
+            });
             if let Some(after) = &record.observation {
                 if let Some(before) = self.records[..index]
                     .iter()
@@ -1742,10 +1882,14 @@ impl Workbench {
                         |ui, range| {
                             for index in range {
                                 let run = &self.run_list.runs[index];
+                                let phase_label = inspector::display_phase(
+                                    &run.state.display_phase,
+                                    &run.state.phase,
+                                );
                                 let label = format!(
                                     "{} · {}{} · {} · epoch {}",
                                     run.run_id,
-                                    run.state.phase,
+                                    phase_label,
                                     if run.finished { " (finished)" } else { "" },
                                     run.state.session_id,
                                     run.state.epoch
@@ -1949,7 +2093,12 @@ impl Workbench {
                 "",
             );
         }
-        json_view(ui, &self.discovery);
+        self.inspector_strip(
+            ui,
+            &self.discovery.clone(),
+            "Start a discovery session to inspect live status and published revisions.",
+            None,
+        );
         if !self.discovery_id.is_empty() && ui.button("Inspect live discovery session").clicked() {
             self.select_run(self.discovery_id.clone());
         }
@@ -1997,31 +2146,52 @@ impl Workbench {
     }
 
     fn diagnostics_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Diagnostics");
-        if ui.button("Run doctor").clicked() {
-            self.request("jarvis.doctor", json!({}), "");
-        }
-        json_view(ui, &self.doctor);
-        ui.separator();
-        ui.heading("Gemini credential");
-        ui.label("The backend keeps this credential in memory. Sending it clears this field; request payloads and backend stderr are never logged by this workbench.");
-        editable_text(
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.heading("Diagnostics");
+                ui.label("Verify local permissions, binaries, and session credentials.");
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Run doctor").clicked() {
+                    self.request("jarvis.doctor", json!({}), "");
+                }
+            });
+        });
+        ui.add_space(6.0);
+        self.inspector_strip(
             ui,
-            "Gemini API key",
-            "gemini-key",
-            &mut self.key,
-            16384,
-            true,
+            &self.doctor.clone(),
+            "Run doctor to check local OS permissions and binaries.",
+            None,
         );
-        if ui
-            .add_enabled(
-                !self.key.is_empty() && !self.busy("jarvis.key.set"),
-                egui::Button::new("Set session credential"),
-            )
-            .clicked()
-        {
-            self.send_key();
-        }
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style())
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.heading("Gemini credential");
+                ui.label("Stored in memory for the current session only and cleared when Jarvis quits. Request payloads and backend stderr are never logged by this workbench.");
+                ui.add_space(4.0);
+                editable_text(
+                    ui,
+                    "Gemini API key",
+                    "gemini-key",
+                    &mut self.key,
+                    16384,
+                    true,
+                );
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(
+                        !self.key.is_empty() && !self.busy("jarvis.key.set"),
+                        egui::Button::new("Set session credential"),
+                    )
+                    .clicked()
+                {
+                    self.send_key();
+                }
+            });
     }
 
     fn send_key(&mut self) {
@@ -2044,7 +2214,12 @@ impl Workbench {
             let id = self.run_id.clone();
             self.request("jarvis.evidence.verify", json!({"run_id":id}), &id);
         }
-        json_view(ui, &self.evidence);
+        self.inspector_strip(
+            ui,
+            &self.evidence.clone(),
+            "Verify a finished run to review acceptance criteria and issues in the Inspector.",
+            Some(EvidenceFocus::Evidence),
+        );
         editable_text(
             ui,
             "Export ZIP path",
@@ -2099,11 +2274,123 @@ impl Workbench {
                 Err(error) => self.error = error,
             }
         }
-        json_view(ui, &self.trace);
+        self.inspector_strip(
+            ui,
+            &self.trace.clone(),
+            "Load or replay an offline trace to inspect its summary and outputs in the Inspector.",
+            Some(EvidenceFocus::Trace),
+        );
+    }
+
+    fn inspector_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        value: &Value,
+        empty_label: &str,
+        evidence_focus: Option<EvidenceFocus>,
+    ) {
+        egui::Frame::group(ui.style())
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if value.is_null() {
+                        ui.label(empty_label);
+                    } else if let Some((severity, summary)) = inspector::summary_line(value) {
+                        ui.colored_label(inspector::severity_dot_color(&severity), "●");
+                        ui.label(summary);
+                    } else {
+                        ui.label("Result loaded.");
+                    }
+                    if !value.is_null() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("View in Inspector").clicked() {
+                                if let Some(focus) = evidence_focus {
+                                    self.evidence_focus = focus;
+                                }
+                                self.inspector_open = true;
+                            }
+                        });
+                    }
+                });
+            });
+    }
+
+    fn inspector_payload(&self) -> (String, Value, &'static str) {
+        match self.tab {
+            Tab::Diagnostics => (
+                "Diagnostics".into(),
+                self.doctor.clone(),
+                "Run doctor to inspect local permissions, binaries, and session readiness.",
+            ),
+            Tab::Catalog => (
+                "Promotion history".into(),
+                self.history.clone(),
+                "Open or promote a capability to inspect its promotion history.",
+            ),
+            Tab::Discovery => (
+                "Discovery".into(),
+                self.discovery.clone(),
+                "Start a discovery run to inspect live status and published revisions.",
+            ),
+            Tab::Evidence => match self.evidence_focus {
+                EvidenceFocus::Evidence => (
+                    "Evidence verification".into(),
+                    self.evidence.clone(),
+                    "Verify a finished run to inspect acceptance criteria and issues.",
+                ),
+                EvidenceFocus::Trace => (
+                    "Offline trace & replay".into(),
+                    self.trace.clone(),
+                    "Load or replay an offline trace to inspect reconstructed state.",
+                ),
+            },
+            Tab::Run => match self.run_inspector_focus {
+                RunInspectorFocus::Reconciliation => {
+                    let val = self
+                        .run
+                        .as_ref()
+                        .and_then(|r| r.reconciliation.as_ref())
+                        .and_then(|rec| serde_json::to_value(rec).ok())
+                        .unwrap_or(Value::Null);
+                    (
+                        "Reconciliation".into(),
+                        val,
+                        "No reconciliation capture is attached to this run.",
+                    )
+                }
+                RunInspectorFocus::SelectedRecord => {
+                    let val = self
+                        .selected_record
+                        .and_then(|idx| self.records.get(idx))
+                        .and_then(|rec| serde_json::to_value(rec).ok())
+                        .unwrap_or(Value::Null);
+                    (
+                        "Selected timeline record".into(),
+                        val,
+                        "Select a record in the timeline to inspect its details.",
+                    )
+                }
+            },
+            Tab::Editor => (
+                "Editor".into(),
+                self.history.clone(),
+                "Open Catalog, Discovery, Diagnostics, Run, or Evidence to inspect backend reports.",
+            ),
+        }
     }
 }
 
 fn run_status(run: &RunSnapshot) -> String {
+    let phase_label = inspector::display_phase(
+        if run.display_phase.is_empty() {
+            &run.state.display_phase
+        } else {
+            &run.display_phase
+        },
+        &run.state.phase,
+    );
     if run.finished {
         format!(
             "{} · {}",
@@ -2112,40 +2399,15 @@ fn run_status(run: &RunSnapshot) -> String {
             } else {
                 "Finished with error"
             },
-            run.state.phase
+            phase_label
         )
     } else {
-        run.state.phase.clone()
+        phase_label
     }
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|error| format!("Backend schema mismatch: {error}"))
-}
-fn json_view(ui: &mut egui::Ui, value: &Value) {
-    if value.is_null() {
-        ui.label("No result loaded.");
-        return;
-    }
-    struct Preview(Vec<u8>);
-    impl std::io::Write for Preview {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.0.len() + bytes.len() > 128 * 1024 {
-                return Err(std::io::Error::other("preview limit"));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut preview = Preview(Vec::new());
-    let truncated = serde_json::to_writer_pretty(&mut preview, value).is_err();
-    ui.monospace(String::from_utf8_lossy(&preview.0));
-    if truncated {
-        ui.label("JSON preview stopped at 128 KiB. Export the evidence for the complete data.");
-    }
 }
 
 impl eframe::App for Workbench {
@@ -2943,5 +3205,182 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn inspector_renders_backend_presentation_and_toggles_summary_and_raw_json() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Diagnostics;
+        let doctor = json!({
+            "platform": "darwin",
+            "architecture": "arm64",
+            "gemini_configured": false,
+            "binaries": {"broker": true, "bank": true, "verifier": true},
+            "qualification": "not_tested",
+            "gusset": "not_linked",
+            "presentation": {
+                "title": "Permissions required before native runs",
+                "severity": "error",
+                "summary": "macOS arm64 · 2 permissions need attention",
+                "sections": [
+                    {
+                        "kind": "checklist",
+                        "title": "OS Permissions",
+                        "items": [
+                            {"label": "Screen Recording", "status": "Blocked", "severity": "error", "detail": "Enable JarvisWorkbench.app in System Settings."},
+                            {"label": "Accessibility", "status": "Blocked", "severity": "error", "detail": "Enable accessibility control for this app bundle."}
+                        ]
+                    },
+                    {
+                        "kind": "table",
+                        "title": "Environment & Binaries",
+                        "rows": [
+                            {"cells": ["Broker binary"], "badge": "Ready", "severity": "ok"},
+                            {"cells": ["Policy engine"], "badge": "Not Linked", "severity": "info"}
+                        ]
+                    }
+                ]
+            }
+        });
+        app.apply_result(&pending("jarvis.doctor", ""), doctor)
+            .unwrap();
+        assert!(app.inspector_open);
+
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Inspector").is_some());
+        assert!(
+            harness
+                .query_by_label("▲ Permissions required before native runs")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Screen Recording").is_some());
+        assert!(harness.query_by_label("Broker binary").is_some());
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Set session credential")
+                .is_some()
+        );
+
+        // Toggle to Raw JSON
+        harness.get_by_label("Raw JSON").click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("▲ Permissions required before native runs")
+                .is_none()
+        );
+
+        // Collapse Inspector and re-open via View in Inspector
+        harness.get_by_role_and_label(Role::Button, "×").click();
+        harness.run_steps(3);
+        assert!(!harness.state().inspector_open);
+        harness
+            .get_by_role_and_label(Role::Button, "View in Inspector")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.state().inspector_open);
+    }
+
+    #[test]
+    fn inspector_falls_back_gracefully_for_legacy_backend_responses() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Diagnostics;
+        app.apply_result(
+            &pending("jarvis.doctor", ""),
+            json!({"platform":"linux","architecture":"amd64","qualification":"not_tested"}),
+        )
+        .unwrap();
+        app.resolve_job(
+            pending("jarvis.evidence.verify", "run-1"),
+            json!({"job_id":"job-legacy","status":"pending"}),
+        )
+        .unwrap();
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(960.0, 720.0))
+            .build_ui_state(|ui, app| app.draw(ui), app);
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("Evidence verification · Pending")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label("ℹ Structured summary unavailable")
+                .is_some()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Open Raw JSON")
+            .click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("ℹ Structured summary unavailable")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn approval_gate_ignores_display_phase_and_uses_canonical_wire_fields() {
+        let mut run = snapshot();
+        run.state.phase = "observing".into();
+        run.display_phase = "Awaiting approval".into();
+        run.state.display_phase = "Awaiting approval".into();
+        assert!(
+            run.approval("approve").is_err(),
+            "display_phase must never unlock approval controls"
+        );
+    }
+
+    #[test]
+    fn evidence_and_trace_inspector_focus_switches_cleanly() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Evidence;
+        app.run_id = "run-1".into();
+        app.apply_result(
+            &pending("jarvis.evidence.verify", "run-1"),
+            json!({
+                "ok": true,
+                "verdict": "passed",
+                "run_id": "run-1",
+                "presentation": {
+                    "title": "Evidence verification passed",
+                    "severity": "ok",
+                    "summary": "2 of 2 criteria passed · 0 issue(s)"
+                }
+            }),
+        )
+        .unwrap();
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("● Evidence verification passed")
+                .is_some()
+        );
+
+        harness
+            .state_mut()
+            .apply_result(
+                &pending("jarvis.trace.replay", ""),
+                json!({
+                    "state": {"phase": "completed"},
+                    "display_phase": "Completed",
+                    "presentation": {
+                        "title": "Deterministic replay matched",
+                        "severity": "ok",
+                        "summary": "Reconstructed terminal state matched recorded journal (Completed)."
+                    }
+                }),
+            )
+            .unwrap();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("● Deterministic replay matched")
+                .is_some()
+        );
     }
 }

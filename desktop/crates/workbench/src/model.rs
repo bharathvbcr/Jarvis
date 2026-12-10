@@ -157,6 +157,8 @@ pub struct State {
     pub capability_sha256: String,
     pub sequence: u64,
     pub phase: String,
+    #[serde(default)]
+    pub display_phase: String,
     pub step_index: usize,
     pub observation: WorkflowObservation,
     pub outputs: Option<BTreeMap<String, Value>>,
@@ -271,6 +273,8 @@ pub struct RunSnapshot {
     pub assistance: String,
     #[serde(default)]
     pub assisted: bool,
+    #[serde(default)]
+    pub display_phase: String,
     pub reconciliation: Option<Reconciliation>,
 }
 

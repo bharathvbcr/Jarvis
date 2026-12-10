@@ -124,12 +124,20 @@ func (a *App) Configure(r *serve.Router) error {
 		"jarvis.catalog.history": handler(func(_ context.Context, p struct {
 			ID string `json:"id"`
 		}) (struct {
-			History []promotion `json:"history"`
+			History      []promotion   `json:"history"`
+			Presentation *Presentation `json:"presentation,omitempty"`
 		}, error) {
 			h, err := a.history(p.ID)
+			if err != nil {
+				return struct {
+					History      []promotion   `json:"history"`
+					Presentation *Presentation `json:"presentation,omitempty"`
+				}{}, err
+			}
 			return struct {
-				History []promotion `json:"history"`
-			}{h}, err
+				History      []promotion   `json:"history"`
+				Presentation *Presentation `json:"presentation,omitempty"`
+			}{History: h, Presentation: catalogHistoryPresentation(p.ID, h)}, nil
 		}),
 		"jarvis.run.start":     handler(func(_ context.Context, p StartRequest) (runID, error) { id, err := a.Start(p); return runID{id}, err }),
 		"jarvis.run.list":      handler(func(_ context.Context, _ empty) (RunList, error) { return a.ListRuns(), nil }),
@@ -210,18 +218,29 @@ func (a *App) Configure(r *serve.Router) error {
 				Configured bool `json:"configured"`
 			}{true}, nil
 		}),
-		"jarvis.evidence.verify": asyncHandler(a, "jarvis.evidence.verify", 15*time.Second, func(ctx context.Context, p runID) (evidence.Report, error) {
+		"jarvis.evidence.verify": asyncHandler(a, "jarvis.evidence.verify", 15*time.Second, func(ctx context.Context, p runID) (struct {
+			evidence.Report
+			Presentation *Presentation `json:"presentation,omitempty"`
+		}, error) {
+			type verifyOut struct {
+				evidence.Report
+				Presentation *Presentation `json:"presentation,omitempty"`
+			}
 			e, err := a.entry(p.RunID)
 			if err != nil {
-				return evidence.Report{}, err
+				return verifyOut{}, err
 			}
 			e.mu.Lock()
 			expected, finished := e.expected, e.view.Finished
 			e.mu.Unlock()
 			if !finished {
-				return evidence.Report{}, errors.New("run is still active")
+				return verifyOut{}, errors.New("run is still active")
 			}
-			return evidence.Verify(ctx, expected)
+			report, err := evidence.Verify(ctx, expected)
+			if err != nil {
+				return verifyOut{}, err
+			}
+			return verifyOut{Report: report, Presentation: evidencePresentation(report)}, nil
 		}),
 		"jarvis.codegen": handler(func(_ context.Context, p struct {
 			CapabilityPath string `json:"capability_path"`
@@ -272,31 +291,42 @@ func (a *App) Configure(r *serve.Router) error {
 			if err == nil && !json.Valid(b) {
 				err = errors.New("invalid trace JSON")
 			}
-			return json.RawMessage(b), err
+			if err != nil {
+				return nil, err
+			}
+			return attachTracePresentation(b, traceLoadPresentation(p.Path, b)), nil
 		}),
 		"jarvis.trace.replay": handler(func(_ context.Context, p struct {
 			Path           string                    `json:"path"`
 			CapabilityPath string                    `json:"capability_path"`
 			Inputs         map[string]workflow.Value `json:"inputs"`
 		}) (struct {
-			State workflow.State `json:"state"`
+			State        workflow.State `json:"state"`
+			DisplayPhase string         `json:"display_phase,omitempty"`
+			Presentation *Presentation  `json:"presentation,omitempty"`
 		}, error) {
+			type replayOut struct {
+				State        workflow.State `json:"state"`
+				DisplayPhase string         `json:"display_phase,omitempty"`
+				Presentation *Presentation  `json:"presentation,omitempty"`
+			}
 			raw, err := readBounded(a.resolve(p.Path), 16<<20)
 			if err != nil {
-				return struct {
-					State workflow.State `json:"state"`
-				}{}, err
+				return replayOut{}, err
 			}
 			program, err := a.Compile(p.CapabilityPath)
 			if err != nil {
-				return struct {
-					State workflow.State `json:"state"`
-				}{}, err
+				return replayOut{}, err
 			}
 			state, err := offline.Replay(program.Bytes(), raw, p.Inputs)
-			return struct {
-				State workflow.State `json:"state"`
-			}{state}, err
+			if err != nil {
+				return replayOut{}, err
+			}
+			return replayOut{
+				State:        state,
+				DisplayPhase: displayPhase(state.Phase),
+				Presentation: traceReplayPresentation(p.Path, state),
+			}, nil
 		}),
 	}
 	for name, h := range ops {

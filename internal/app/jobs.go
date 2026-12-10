@@ -18,11 +18,13 @@ const maxRetainedJobBytes = 64 << 20
 const jobRetention = 5 * time.Minute
 
 type JobView struct {
-	JobID     string          `json:"job_id"`
-	Operation string          `json:"operation"`
-	Status    string          `json:"status"`
-	Result    json.RawMessage `json:"result,omitempty"`
-	Error     string          `json:"error,omitempty"`
+	JobID            string          `json:"job_id"`
+	Operation        string          `json:"operation"`
+	Status           string          `json:"status"`
+	DisplayOperation string          `json:"display_operation,omitempty"`
+	DisplayStatus    string          `json:"display_status,omitempty"`
+	Result           json.RawMessage `json:"result,omitempty"`
+	Error            string          `json:"error,omitempty"`
 }
 type backgroundJob struct {
 	view     JobView
@@ -86,13 +88,20 @@ func (j *jobRegistry) start(parent context.Context, operation string, limit time
 		}
 	}
 	ctx, cancel := context.WithTimeout(parent, limit)
-	initial := JobView{JobID: id, Operation: operation, Status: "pending"}
+	initial := JobView{
+		JobID:            id,
+		Operation:        operation,
+		Status:           "pending",
+		DisplayOperation: displayOperation(operation),
+		DisplayStatus:    displayJobStatus("pending"),
+	}
 	job := &backgroundJob{view: initial, ctx: ctx, running: true}
 	j.jobs[id] = job
 	go func() {
 		defer cancel()
 		j.mu.Lock()
 		job.view.Status = "running"
+		job.view.DisplayStatus = displayJobStatus("running")
 		j.mu.Unlock()
 		var result json.RawMessage
 		var failure error
@@ -123,17 +132,20 @@ func (j *jobRegistry) start(parent context.Context, operation string, limit time
 			if errors.Is(failure, context.Canceled) {
 				job.view.Status = "cancelled"
 			}
+			job.view.DisplayStatus = displayJobStatus(job.view.Status)
 			job.view.Error = failure.Error()
 			return
 		}
 		for j.retained+len(result) > maxRetainedJobBytes {
 			if !j.evictOldest(id) {
 				job.view.Status = "failed"
+				job.view.DisplayStatus = displayJobStatus(job.view.Status)
 				job.view.Error = "background result retention limit reached"
 				return
 			}
 		}
 		job.view.Status = "succeeded"
+		job.view.DisplayStatus = displayJobStatus(job.view.Status)
 		job.view.Result = bytes.Clone(result)
 		j.retained += len(result)
 	}()
@@ -160,6 +172,8 @@ func (j *jobRegistry) get(id string) (JobView, error) {
 			view.Error = err.Error()
 		}
 	}
+	view.DisplayOperation = displayOperation(view.Operation)
+	view.DisplayStatus = displayJobStatus(view.Status)
 	view.Result = bytes.Clone(view.Result)
 	return view, nil
 }

@@ -43,7 +43,14 @@ func (a *App) configureDiscovery(r *serve.Router) error {
 	})); err != nil {
 		return err
 	}
-	return r.Register("jarvis.discovery.get", handler(func(_ context.Context, p runID) (RunView, error) { return a.Get(p.RunID) }))
+	return r.Register("jarvis.discovery.get", handler(func(_ context.Context, p runID) (RunView, error) {
+		v, err := a.Get(p.RunID)
+		if err != nil {
+			return RunView{}, err
+		}
+		v.Presentation = discoveryPresentation(v)
+		return v, nil
+	}))
 }
 func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if err := a.ctx.Err(); err != nil {

@@ -73,6 +73,8 @@ type RunView struct {
 	Operator       string                     `json:"operator,omitempty"`
 	Reconciliation *Reconciliation            `json:"reconciliation,omitempty"`
 	Matching       *computer.MatchDiagnostics `json:"matching,omitempty"`
+	DisplayPhase   string                     `json:"display_phase,omitempty"`
+	Presentation   *Presentation              `json:"presentation,omitempty"`
 }
 type runEntry struct {
 	mu        sync.Mutex
@@ -571,6 +573,7 @@ func (a *App) GetSince(id string, cursor int) (RunView, error) {
 	}
 	// The copy is the last step, after every live value is in v, so nothing the
 	// caller can reach is owned by the run, whether or not the run copied it.
+	v.DisplayPhase = displayPhase(v.State.Phase)
 	return ownedCopy(v), nil
 }
 
@@ -600,9 +603,10 @@ type RunSummary struct {
 	EvidenceDir string          `json:"evidence_dir"`
 }
 type RunStateSummary struct {
-	SessionID string         `json:"session_id"`
-	Epoch     uint64         `json:"epoch"`
-	Phase     workflow.Phase `json:"phase"`
+	SessionID    string         `json:"session_id"`
+	Epoch        uint64         `json:"epoch"`
+	Phase        workflow.Phase `json:"phase"`
+	DisplayPhase string         `json:"display_phase,omitempty"`
 }
 
 func (a *App) ListRuns() RunList {
@@ -620,7 +624,7 @@ func (a *App) ListRuns() RunList {
 		if e.run != nil {
 			s = e.run.Snapshot()
 		}
-		out.Runs = append(out.Runs, RunSummary{RunID: e.view.RunID, StartedAt: e.startedAt, State: RunStateSummary{SessionID: s.SessionID, Epoch: s.Epoch, Phase: s.Phase}, Finished: e.view.Finished, Error: e.view.Error, EvidenceDir: e.view.EvidenceDir})
+		out.Runs = append(out.Runs, RunSummary{RunID: e.view.RunID, StartedAt: e.startedAt, State: RunStateSummary{SessionID: s.SessionID, Epoch: s.Epoch, Phase: s.Phase, DisplayPhase: displayPhase(s.Phase)}, Finished: e.view.Finished, Error: e.view.Error, EvidenceDir: e.view.EvidenceDir})
 		e.mu.Unlock()
 	}
 	sort.Slice(out.Runs, func(i, j int) bool {
@@ -679,7 +683,8 @@ type Diagnostic struct {
 	// Gusset is the in-process Rust policy engine: "ok", "not_linked" (a
 	// cgo-off build, which is what `dev build` ships), or the failure. A
 	// not_linked engine is a fact about the build, not a fault.
-	Gusset string `json:"gusset"`
+	Gusset       string        `json:"gusset"`
+	Presentation *Presentation `json:"presentation,omitempty"`
 }
 
 // gussetStatus renders the result of gussetcheck.SelfTest for the doctor report.
@@ -708,6 +713,7 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	c, err := a.broker()
 	if err != nil {
 		d.Error = err.Error()
+		d.Presentation = doctorPresentation(d)
 		return d
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -716,5 +722,6 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	if err != nil {
 		d.Error = err.Error()
 	}
+	d.Presentation = doctorPresentation(d)
 	return d
 }
