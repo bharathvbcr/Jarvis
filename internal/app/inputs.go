@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -51,6 +52,12 @@ type inputsKeyRequest struct {
 
 type inputsListRequest struct {
 	Application string `json:"application"`
+}
+
+type inputsProfileInfo struct {
+	Application string               `json:"application"`
+	Tenant      string               `json:"tenant"`
+	Parameters  []workflow.Parameter `json:"parameters"`
 }
 
 // An inputs profile is identified by kind "inputs". It is not north or south,
@@ -266,12 +273,6 @@ func (a *App) inputsGet(ctx context.Context, application, key string) (workflow.
 	if _, ok := parameterByName(binding.Profile.Parameters, key); !ok {
 		return workflow.Value{}, errors.New("unknown inputs parameter")
 	}
-	// A missing bank executable is not an empty catalog. Fail the read before
-	// looking at the store so the caller cannot mistake "the binary is absent"
-	// for "this key has no value".
-	if err = a.requireBankExecutable(); err != nil {
-		return workflow.Value{}, err
-	}
 	a.inputsMu.Lock()
 	defer a.inputsMu.Unlock()
 	if err = ctx.Err(); err != nil {
@@ -305,9 +306,6 @@ func (a *App) inputsList(ctx context.Context, application string) ([]string, err
 	if err != nil {
 		return nil, err
 	}
-	if err = a.requireBankExecutable(); err != nil {
-		return nil, err
-	}
 	a.inputsMu.Lock()
 	defer a.inputsMu.Unlock()
 	if err = ctx.Err(); err != nil {
@@ -334,12 +332,82 @@ func (a *App) inputsList(ctx context.Context, application string) ([]string, err
 	return keys, nil
 }
 
-func (a *App) requireBankExecutable() error {
-	info, err := os.Lstat(a.cfg.Bank)
-	if err != nil || !info.Mode().IsRegular() {
-		return errors.New("inputs read failed: bank executable is missing")
+func (a *App) inputsDelete(ctx context.Context, application, key string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	return nil
+	binding, err := a.inputsProfile(application)
+	if err != nil {
+		return false, err
+	}
+	if _, ok := parameterByName(binding.Profile.Parameters, key); !ok {
+		return false, errors.New("unknown inputs parameter")
+	}
+	a.inputsMu.Lock()
+	defer a.inputsMu.Unlock()
+	if err = ctx.Err(); err != nil {
+		return false, err
+	}
+	doc, err := a.readInputsStore(application)
+	if errors.Is(err, os.ErrNotExist) {
+		if err = a.appendInputsLog(inputsLogLine("delete", application, key, a.actor())); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err = doc.matches(application, binding.Profile.Parameters); err != nil {
+		return false, err
+	}
+	_, existed := doc.Values[key]
+	if existed {
+		delete(doc.Values, key)
+		if err = a.writeInputsStore(application, doc); err != nil {
+			return false, err
+		}
+	}
+	if err = a.appendInputsLog(inputsLogLine("delete", application, key, a.actor())); err != nil {
+		return false, err
+	}
+	return existed, nil
+}
+
+func (a *App) inputsProfiles(ctx context.Context) ([]inputsProfileInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(filepath.Join(a.cfg.Root, "profiles"))
+	if errors.Is(err, os.ErrNotExist) {
+		return []inputsProfileInfo{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]inputsProfileInfo, 0, len(entries))
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		application := strings.TrimSuffix(name, ".json")
+		binding, err := a.inputsProfile(application)
+		if err != nil {
+			continue
+		}
+		params := append([]workflow.Parameter(nil), binding.Profile.Parameters...)
+		out = append(out, inputsProfileInfo{
+			Application: binding.Profile.Application,
+			Tenant:      binding.Profile.Tenant,
+			Parameters:  params,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Application < out[j].Application })
+	return out, nil
 }
 
 func parameterByName(params []workflow.Parameter, name string) (workflow.Parameter, bool) {
@@ -403,7 +471,7 @@ func (a *App) actor() string {
 }
 
 func inputsLogLine(op, application, key, actor string) string {
-	line := fmt.Sprintf("op=%s actor=%s application=%s key=%s", op, actor, application, key)
+	line := fmt.Sprintf("ts=%s op=%s actor=%s application=%s key=%s", time.Now().UTC().Format(time.RFC3339), op, actor, application, key)
 	if op != "list-keys" {
 		line += " value=[redacted]"
 	}
@@ -416,12 +484,30 @@ func (a *App) appendInputsLog(line string) error {
 		return err
 	}
 	path := filepath.Join(dir, "serve.log")
+	backup := filepath.Join(dir, "serve.log.1")
 	if info, err := os.Lstat(path); err == nil {
 		if !info.Mode().IsRegular() {
 			return errors.New("inputs serve log is not a regular file")
 		}
 		if info.Size() > 1<<20 {
-			if err = os.Remove(path); err != nil {
+			if binfo, berr := os.Lstat(backup); berr == nil {
+				if !binfo.Mode().IsRegular() {
+					return errors.New("inputs serve log backup is not a regular file")
+				}
+			} else if !errors.Is(berr, os.ErrNotExist) {
+				return berr
+			}
+			if err = os.Rename(path, backup); err != nil {
+				return err
+			}
+			binfo, berr := os.Lstat(backup)
+			if berr != nil {
+				return berr
+			}
+			if !binfo.Mode().IsRegular() {
+				return errors.New("inputs serve log backup is not a regular file")
+			}
+			if err = os.Chmod(backup, 0600); err != nil {
 				return err
 			}
 		}
@@ -433,6 +519,11 @@ func (a *App) appendInputsLog(line string) error {
 		return err
 	}
 	defer f.Close()
+	if finfo, err := f.Stat(); err != nil {
+		return err
+	} else if !finfo.Mode().IsRegular() {
+		return errors.New("inputs serve log is not a regular file")
+	}
 	if err = f.Chmod(0600); err != nil {
 		return err
 	}
@@ -452,6 +543,14 @@ func (a *App) configureInputs(r *serve.Router) error {
 				Stored bool `json:"stored"`
 			}{err == nil}, err
 		}),
+		"jarvis.inputs.delete": handler(func(ctx context.Context, p inputsKeyRequest) (struct {
+			Deleted bool `json:"deleted"`
+		}, error) {
+			deleted, err := a.inputsDelete(ctx, p.Application, p.Key)
+			return struct {
+				Deleted bool `json:"deleted"`
+			}{deleted}, err
+		}),
 		"jarvis.inputs.list-keys": handler(func(ctx context.Context, p inputsListRequest) (struct {
 			Keys []string `json:"keys"`
 		}, error) {
@@ -459,6 +558,14 @@ func (a *App) configureInputs(r *serve.Router) error {
 			return struct {
 				Keys []string `json:"keys"`
 			}{keys}, err
+		}),
+		"jarvis.inputs.profiles": handler(func(ctx context.Context, _ empty) (struct {
+			Profiles []inputsProfileInfo `json:"profiles"`
+		}, error) {
+			profiles, err := a.inputsProfiles(ctx)
+			return struct {
+				Profiles []inputsProfileInfo `json:"profiles"`
+			}{profiles}, err
 		}),
 		"jarvis.inputs.get": handler(func(ctx context.Context, p inputsKeyRequest) (struct {
 			Key   string         `json:"key"`

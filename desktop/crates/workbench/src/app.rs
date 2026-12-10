@@ -1,7 +1,7 @@
 use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor, rect_ui};
 use crate::model::{
-    Action, Capability, Control, Entry, Input, Observation, Record, RunList, RunSnapshot,
-    revision_diff,
+    Action, Capability, Control, Entry, Input, InputsProfile, Observation, Record, RunList,
+    RunSnapshot, revision_diff,
 };
 use crate::transport::{Backend, Frame, MAX_PENDING, Message, Request, Response};
 use eframe::egui;
@@ -19,6 +19,7 @@ const MAX_RECORDS: usize = 4096;
 enum Tab {
     Catalog,
     Editor,
+    Inputs,
     Run,
     Discovery,
     Diagnostics,
@@ -115,6 +116,10 @@ pub struct Workbench {
     discovery_id: String,
     discovery: Value,
     discovery_finished: bool,
+    inputs_profiles: Vec<InputsProfile>,
+    selected_inputs_app: String,
+    stored_input_keys: BTreeSet<String>,
+    inputs_drafts: BTreeMap<String, String>,
 }
 
 impl Workbench {
@@ -195,6 +200,10 @@ impl Workbench {
             discovery_id: String::new(),
             discovery: Value::Null,
             discovery_finished: true,
+            inputs_profiles: Vec::new(),
+            selected_inputs_app: String::new(),
+            stored_input_keys: BTreeSet::new(),
+            inputs_drafts: BTreeMap::new(),
         };
         app.request("hello", json!({"protocol":1,"host":"jarvis-workbench"}), "");
         app
@@ -382,14 +391,19 @@ impl Workbench {
             ) {
                 self.control_pending = None;
             }
-            let message = if pending.op == "jarvis.key.set" {
-                "Credential configuration was refused. The credential was cleared from the editor."
-                    .into()
-            } else {
-                response.error.map_or_else(
+            let message = match pending.op.as_str() {
+                "jarvis.key.set" => {
+                    "Credential configuration was refused. The credential was cleared from the editor."
+                        .into()
+                }
+                "jarvis.inputs.put" => {
+                    "Saving the input value was refused. The input field was cleared.".into()
+                }
+                "jarvis.inputs.delete" => "Deleting the input value was refused.".into(),
+                _ => response.error.map_or_else(
                     || "Backend failed without a structured reason.".into(),
                     |e| format!("{}: {}", e.code, e.message),
-                )
+                ),
             };
             if pending.op == "jarvis.capability.compile" {
                 self.compiler_error = message.clone();
@@ -559,6 +573,9 @@ impl Workbench {
                 self.notice =
                     "Connected · native runs require explicit invocation and approval".into();
                 self.request("jarvis.catalog.list", json!({}), "");
+                if self.ops.contains("jarvis.inputs.profiles") {
+                    self.request("jarvis.inputs.profiles", json!({}), "");
+                }
             }
             "jarvis.catalog.list" => {
                 #[derive(Deserialize)]
@@ -888,6 +905,76 @@ impl Workbench {
                 }
                 self.notice = "Credential configured in backend memory.".into();
             }
+            "jarvis.inputs.profiles" => {
+                #[derive(Deserialize)]
+                struct ProfilesReply {
+                    profiles: Vec<InputsProfile>,
+                }
+                let reply: ProfilesReply = decode(value)?;
+                if reply.profiles.len() > 512 {
+                    return Err("Inputs profile catalog exceeds 512 entries.".into());
+                }
+                self.inputs_profiles = reply.profiles;
+                let keep = !self.selected_inputs_app.is_empty()
+                    && self
+                        .inputs_profiles
+                        .iter()
+                        .any(|p| p.application == self.selected_inputs_app);
+                if !keep {
+                    self.selected_inputs_app = self
+                        .inputs_profiles
+                        .first()
+                        .map(|p| p.application.clone())
+                        .unwrap_or_default();
+                    self.stored_input_keys.clear();
+                    self.inputs_drafts.clear();
+                }
+                if !self.selected_inputs_app.is_empty()
+                    && self.ops.contains("jarvis.inputs.list-keys")
+                    && !self.busy("jarvis.inputs.list-keys")
+                {
+                    let app = self.selected_inputs_app.clone();
+                    self.request("jarvis.inputs.list-keys", json!({"application":app}), &app);
+                }
+            }
+            "jarvis.inputs.list-keys" => {
+                #[derive(Deserialize)]
+                struct KeysReply {
+                    keys: Vec<String>,
+                }
+                let reply: KeysReply = decode(value)?;
+                if pending.subject == self.selected_inputs_app {
+                    self.stored_input_keys = reply.keys.into_iter().collect();
+                }
+            }
+            "jarvis.inputs.put" => {
+                if value.get("stored") != Some(&Value::Bool(true)) {
+                    return Err("Input value was not stored.".into());
+                }
+                self.notice = format!("Input {} stored.", pending.subject);
+                if !self.selected_inputs_app.is_empty()
+                    && self.ops.contains("jarvis.inputs.list-keys")
+                    && !self.busy("jarvis.inputs.list-keys")
+                {
+                    let app = self.selected_inputs_app.clone();
+                    self.request("jarvis.inputs.list-keys", json!({"application":app}), &app);
+                }
+            }
+            "jarvis.inputs.delete" => {
+                let deleted = value.get("deleted") == Some(&Value::Bool(true));
+                self.notice = if deleted {
+                    format!("Input {} deleted.", pending.subject)
+                } else {
+                    format!("Input {} was not stored.", pending.subject)
+                };
+                if !self.selected_inputs_app.is_empty()
+                    && self.ops.contains("jarvis.inputs.list-keys")
+                    && !self.busy("jarvis.inputs.list-keys")
+                {
+                    let app = self.selected_inputs_app.clone();
+                    self.request("jarvis.inputs.list-keys", json!({"application":app}), &app);
+                }
+            }
             "jarvis.discovery.start" => {
                 self.discovery_id = value
                     .get("run_id")
@@ -961,6 +1048,7 @@ impl Workbench {
                 for (tab, label) in [
                     (Tab::Catalog, "Catalog"),
                     (Tab::Editor, "Editor & invocation"),
+                    (Tab::Inputs, "Inputs"),
                     (Tab::Run, "Run & takeover"),
                     (Tab::Discovery, "Discovery"),
                     (Tab::Diagnostics, "Diagnostics"),
@@ -983,6 +1071,7 @@ impl Workbench {
                 .show(ui, |ui| match self.tab {
                     Tab::Catalog => self.catalog_ui(ui),
                     Tab::Editor => self.editor_ui(ui),
+                    Tab::Inputs => self.inputs_ui(ui),
                     Tab::Run => self.run_ui(ui),
                     Tab::Discovery => self.discovery_ui(ui),
                     Tab::Diagnostics => self.diagnostics_ui(ui),
@@ -2029,6 +2118,121 @@ impl Workbench {
         self.request("jarvis.key.set", json!({"key":key}), "");
     }
 
+    fn inputs_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Inputs");
+        ui.label("Manage non-bank sensitive input catalogs stored on the host. Stored values are never displayed in plaintext; saving clears the masked field immediately.");
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.busy("jarvis.inputs.profiles"),
+                    egui::Button::new("Refresh profiles"),
+                )
+                .clicked()
+            {
+                self.request("jarvis.inputs.profiles", json!({}), "");
+            }
+            if !self.selected_inputs_app.is_empty()
+                && ui
+                    .add_enabled(
+                        !self.busy("jarvis.inputs.list-keys"),
+                        egui::Button::new("Refresh keys"),
+                    )
+                    .clicked()
+            {
+                let app = self.selected_inputs_app.clone();
+                self.request("jarvis.inputs.list-keys", json!({"application":app}), &app);
+            }
+        });
+        if self.inputs_profiles.is_empty() {
+            ui.label("No inputs profiles discovered.");
+            return;
+        }
+        let previous_app = self.selected_inputs_app.clone();
+        ui.horizontal(|ui| {
+            ui.label("Profile");
+            for profile in &self.inputs_profiles {
+                ui.selectable_value(
+                    &mut self.selected_inputs_app,
+                    profile.application.clone(),
+                    &profile.application,
+                );
+            }
+        });
+        if self.selected_inputs_app != previous_app {
+            self.stored_input_keys.clear();
+            self.inputs_drafts.clear();
+            let app = self.selected_inputs_app.clone();
+            if !app.is_empty() {
+                self.request("jarvis.inputs.list-keys", json!({"application":app}), &app);
+            }
+        }
+        let Some(profile) = self
+            .inputs_profiles
+            .iter()
+            .find(|p| p.application == self.selected_inputs_app)
+            .cloned()
+        else {
+            return;
+        };
+        let put_busy = self.busy("jarvis.inputs.put");
+        let delete_busy = self.busy("jarvis.inputs.delete");
+        let mut to_put: Option<(String, String, String)> = None;
+        let mut to_delete: Option<String> = None;
+        for param in &profile.parameters {
+            let stored = self.stored_input_keys.contains(&param.name);
+            let draft = self.inputs_drafts.entry(param.name.clone()).or_default();
+            ui.push_id(&param.name, |ui| {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(&param.name);
+                        ui.small(&param.kind);
+                        ui.label(if stored { "Stored" } else { "Unset" });
+                    });
+                    editable_text(ui, &param.name, "inputs-secret", draft, 65536, true);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !draft.trim().is_empty() && !put_busy,
+                                egui::Button::new("Save"),
+                            )
+                            .clicked()
+                        {
+                            let secret = std::mem::take(draft);
+                            to_put = Some((param.name.clone(), param.kind.clone(), secret));
+                        }
+                        if ui
+                            .add_enabled(stored && !delete_busy, egui::Button::new("Delete"))
+                            .clicked()
+                        {
+                            to_delete = Some(param.name.clone());
+                        }
+                    });
+                });
+            });
+        }
+        if let Some((key, kind, secret)) = to_put {
+            self.request(
+                "jarvis.inputs.put",
+                json!({
+                    "application": profile.application,
+                    "key": key,
+                    "value": { "type": kind, "text": secret }
+                }),
+                &key,
+            );
+        }
+        if let Some(key) = to_delete {
+            self.request(
+                "jarvis.inputs.delete",
+                json!({
+                    "application": profile.application,
+                    "key": key
+                }),
+                &key,
+            );
+        }
+    }
+
     fn evidence_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Acceptance evidence");
         if let Some(run) = &self.run {
@@ -2190,6 +2394,10 @@ mod tests {
             "jarvis.trace.load",
             "jarvis.run.assist",
             "jarvis.job.get",
+            "jarvis.inputs.profiles",
+            "jarvis.inputs.list-keys",
+            "jarvis.inputs.put",
+            "jarvis.inputs.delete",
         ]
         .into_iter()
         .map(String::from)
@@ -2943,5 +3151,181 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn inputs_tab_discovers_profiles_and_lists_keys_without_calling_inputs_get() {
+        let (mut app, input, _output) = app();
+        app.ready = false;
+        app.ops.clear();
+        app.apply_result(
+            &pending("hello", ""),
+            json!({
+                "protocol": 1,
+                "ops": [
+                    "jarvis.catalog.list",
+                    "jarvis.inputs.profiles",
+                    "jarvis.inputs.list-keys",
+                    "jarvis.inputs.put",
+                    "jarvis.inputs.delete",
+                    "jarvis.inputs.get"
+                ]
+            }),
+        )
+        .unwrap();
+        let first: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        let second: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(first["op"], "jarvis.catalog.list");
+        assert_eq!(second["op"], "jarvis.inputs.profiles");
+        assert!(input.try_recv().is_err());
+
+        app.apply_result(
+            &pending("jarvis.inputs.profiles", ""),
+            json!({
+                "profiles": [{
+                    "application": "vani",
+                    "tenant": "vani",
+                    "parameters": [
+                        {"name": "email", "type": "string", "sensitive": true},
+                        {"name": "phone", "type": "string", "sensitive": true}
+                    ]
+                }]
+            }),
+        )
+        .unwrap();
+        let list_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(list_req["op"], "jarvis.inputs.list-keys");
+        assert_eq!(list_req["params"]["application"], "vani");
+        assert!(input.try_recv().is_err());
+
+        app.apply_result(
+            &pending("jarvis.inputs.list-keys", "vani"),
+            json!({"keys": ["email"]}),
+        )
+        .unwrap();
+        app.tab = Tab::Inputs;
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Stored").is_some());
+        assert!(harness.query_by_label("Unset").is_some());
+        assert!(
+            input.try_recv().is_err(),
+            "rendering Inputs tab must never call jarvis.inputs.get"
+        );
+    }
+
+    #[test]
+    fn inputs_tab_save_clears_buffer_and_redacts_errors() {
+        let (mut app, input, output) = app();
+        app.tab = Tab::Inputs;
+        app.apply_result(
+            &pending("jarvis.inputs.profiles", ""),
+            json!({
+                "profiles": [{
+                    "application": "vani",
+                    "tenant": "vani",
+                    "parameters": [
+                        {"name": "email", "type": "string", "sensitive": true}
+                    ]
+                }]
+            }),
+        )
+        .unwrap();
+        let _ = input.try_recv().unwrap(); // jarvis.inputs.list-keys
+        app.pending.clear();
+        app.inputs_drafts
+            .insert("email".into(), "secret-contact@example.com".into());
+
+        let mut harness = harness(app);
+        harness.get_by_role_and_label(Role::Button, "Save").click();
+        harness.run_steps(3);
+
+        assert!(
+            harness
+                .state()
+                .inputs_drafts
+                .get("email")
+                .is_none_or(String::is_empty),
+            "secret buffer must clear immediately on submit"
+        );
+        let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(request["op"], "jarvis.inputs.put");
+        assert_eq!(request["params"]["application"], "vani");
+        assert_eq!(request["params"]["key"], "email");
+        assert_eq!(
+            request["params"]["value"],
+            json!({"type": "string", "text": "secret-contact@example.com"})
+        );
+
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: request["id"].as_str().unwrap().into(),
+                    ok: false,
+                    result: None,
+                    error: Some(ApiError {
+                        code: "E_JARVIS".into(),
+                        message: "secret-contact@example.com failed".into(),
+                    }),
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        assert!(!harness.state().error.contains("secret-contact@example.com"));
+        assert!(harness.state().error.contains("cleared"));
+    }
+
+    #[test]
+    fn inputs_tab_delete_dispatches_delete_and_redacts_errors() {
+        let (mut app, input, output) = app();
+        app.tab = Tab::Inputs;
+        app.apply_result(
+            &pending("jarvis.inputs.profiles", ""),
+            json!({
+                "profiles": [{
+                    "application": "vani",
+                    "tenant": "vani",
+                    "parameters": [
+                        {"name": "email", "type": "string", "sensitive": true}
+                    ]
+                }]
+            }),
+        )
+        .unwrap();
+        let _ = input.try_recv().unwrap(); // jarvis.inputs.list-keys
+        app.pending.clear();
+        app.stored_input_keys.insert("email".into());
+
+        let mut harness = harness(app);
+        harness
+            .get_by_role_and_label(Role::Button, "Delete")
+            .click();
+        harness.run_steps(3);
+
+        let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(request["op"], "jarvis.inputs.delete");
+        assert_eq!(request["params"]["application"], "vani");
+        assert_eq!(request["params"]["key"], "email");
+
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: request["id"].as_str().unwrap().into(),
+                    ok: false,
+                    result: None,
+                    error: Some(ApiError {
+                        code: "E_JARVIS".into(),
+                        message: "secret-delete-leak".into(),
+                    }),
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        assert!(!harness.state().error.contains("secret-delete-leak"));
+        assert!(harness.state().error.contains("refused"));
     }
 }
