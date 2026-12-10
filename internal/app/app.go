@@ -319,69 +319,44 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		e.mu.Unlock()
 		close(e.done)
 	}()
-	client, err := a.broker()
+	var extraArgs []string
+	if req.Fault != "" && req.Fault != "none" {
+		extraArgs = append(extraArgs, "--fault", req.Fault)
+	}
+	if req.Variant != "" && req.Variant != "none" {
+		extraArgs = append(extraArgs, "--variant", req.Variant)
+	}
+	bs, err := a.openBankSession(ctx, bankSessionOptions{
+		RunID:           e.view.RunID,
+		Tenant:          req.Tenant,
+		PID:             req.PID,
+		BankDirName:     e.view.RunID,
+		ExtraArgs:       extraArgs,
+		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
+		ExpectedTitle:   binding.Profile.WindowTitle,
+		OnAdmission: func(admission computer.AttachmentReadiness) {
+			e.mu.Lock()
+			e.view.Admission = admission
+			e.mu.Unlock()
+		},
+		MismatchError: func(string) error {
+			return errors.New("attached window does not match the bank profile")
+		},
+	})
 	if err != nil {
 		failure = err
 		return
 	}
-	pid := req.PID
-	var bank *ownedBank
-	if pid == 0 {
-		bankDir := filepath.Join(a.cfg.Root, ".local", "bank", e.view.RunID)
-		if err = os.MkdirAll(bankDir, 0700); err != nil {
-			failure = err
-			return
-		}
-		args := []string{"--tenant", req.Tenant, "--state", filepath.Join(bankDir, "state.json")}
-		if req.Fault != "" && req.Fault != "none" {
-			args = append(args, "--fault", req.Fault)
-		}
-		if req.Variant != "" && req.Variant != "none" {
-			args = append(args, "--variant", req.Variant)
-		}
-		bank, err = startOwnedBank(ctx, a.cfg.Bank, args...)
-		if err != nil {
-			failure = err
-			return
-		}
-		pid = uint32(bank.cmd.Process.Pid)
-		defer func() {
-			failure = errors.Join(failure, bank.stop())
-		}()
-
-	}
-	// No deadline of Jarvis's own: AttachFocusedReady bounds itself (25 s) and
-	// lets an attempt in flight finish, where a shorter deadline here would cut
-	// it off and retire the broker for a slow window instead of reporting it.
-	session, admission, err := client.AttachFocusedReady(ctx, e.view.RunID, pid, binding.Profile.ReadOnlyTargets)
-	e.mu.Lock()
-	e.view.Admission = admission
-	e.mu.Unlock()
-	if err != nil {
-		err = bank.admissionError(err)
-		failure = errors.Join(err, a.discardBroker(client))
-		return
-	}
-	defer func() {
+	defer bs.close(&failure, func() computer.Session {
 		e.mu.Lock()
 		s := e.session
 		if e.run != nil {
 			s.Epoch = e.run.Snapshot().Epoch
 		}
 		e.mu.Unlock()
-		if s.ID == "" {
-			s = session
-		}
-		c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if _, err := client.Control(c, s, "detach"); err != nil && failure == nil {
-			failure = err
-		}
-	}()
-	if session.Window.Title != binding.Profile.WindowTitle {
-		failure = errors.New("attached window does not match the bank profile")
-		return
-	}
+		return s
+	})
+	client, session := bs.client, bs.session
 	recorder, err := NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
 	if err != nil {
 		failure = err

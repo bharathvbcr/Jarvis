@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +21,13 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if os.Getenv("JARVIS_OWNED_BANK_FIXTURE") == "1" && len(os.Args) > 1 && os.Args[1] == "bank-fixture" {
+	if os.Getenv("JARVIS_OWNED_BANK_FIXTURE") == "1" && len(os.Args) > 1 && (os.Args[1] == "bank-fixture" || os.Args[1] == "--tenant") {
+		if path := os.Getenv("JARVIS_OWNED_BANK_ARGS_LOG"); path != "" {
+			_ = os.WriteFile(path, []byte(strings.Join(os.Args[1:], "\n")+"\n"), 0600)
+		}
+		if os.Getenv("JARVIS_OWNED_BANK_EXIT_FAST") == "1" {
+			os.Exit(1)
+		}
 		time.Sleep(time.Minute)
 		os.Exit(0)
 	}
@@ -41,9 +48,10 @@ func TestMain(m *testing.M) {
 	attachAttempts := 0
 	for scanner.Scan() {
 		var r struct {
-			ID, Op string
-			RunID  string `json:"run_id"`
-			Epoch  uint64 `json:"epoch"`
+			ID, Op  string
+			RunID   string          `json:"run_id"`
+			Epoch   uint64          `json:"epoch"`
+			Payload json.RawMessage `json:"payload"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &r) != nil {
 			os.Exit(2)
@@ -68,6 +76,21 @@ func TestMain(m *testing.M) {
 			result = []byte(`{"qualification":"fixture"}`)
 		case "attach":
 			attachAttempts++
+			if os.Getenv("JARVIS_DIAGNOSTIC_ATTACH_FAIL") == "1" {
+				if raw := os.Getenv("JARVIS_DIAGNOSTIC_ATTACH_DELAY_MS"); raw != "" {
+					if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+						time.Sleep(time.Duration(ms) * time.Millisecond)
+					}
+				}
+				if encoder.Encode(struct {
+					ID    string               `json:"id"`
+					OK    bool                 `json:"ok"`
+					Error computer.BrokerError `json:"error"`
+				}{r.ID, false, computer.BrokerError{Code: "attach_denied", Delivery: "not_sent", Message: "fixture attach failure"}}) != nil {
+					os.Exit(3)
+				}
+				continue
+			}
 			if os.Getenv("JARVIS_DIAGNOSTIC_TRANSIENT_ATTACH") == "1" && attachAttempts == 1 {
 				if encoder.Encode(struct {
 					ID    string               `json:"id"`
@@ -78,7 +101,14 @@ func TestMain(m *testing.M) {
 				}
 				continue
 			}
-			result, encodeErr = json.Marshal(computer.Session{ID: "s", RunID: r.RunID, Epoch: 1, Window: window})
+			w := window
+			var attachReq struct {
+				PID uint32 `json:"pid"`
+			}
+			if json.Unmarshal(r.Payload, &attachReq) == nil && attachReq.PID != 0 {
+				w.PID = attachReq.PID
+			}
+			result, encodeErr = json.Marshal(computer.Session{ID: "s", RunID: r.RunID, Epoch: 1, Window: w})
 		case "observe":
 			if os.Getenv("JARVIS_DIAGNOSTIC_BLOCK") == "1" {
 				time.Sleep(10 * time.Second)
@@ -89,6 +119,33 @@ func TestMain(m *testing.M) {
 				TargetID string        `json:"target_id"`
 				Node     computer.Node `json:"node"`
 			}{"balance", nodes[1]})
+		case "detach":
+			if path := os.Getenv("JARVIS_DIAGNOSTIC_DETACH_EPOCH_LOG"); path != "" {
+				f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+				if err != nil {
+					os.Exit(4)
+				}
+				_, writeErr := f.WriteString(strconv.FormatUint(r.Epoch, 10) + "\n")
+				if err := f.Close(); err != nil || writeErr != nil {
+					os.Exit(4)
+				}
+			}
+			if raw := os.Getenv("JARVIS_DIAGNOSTIC_DETACH_DELAY_MS"); raw != "" {
+				if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+					time.Sleep(time.Duration(ms) * time.Millisecond)
+				}
+			}
+			if os.Getenv("JARVIS_DIAGNOSTIC_DETACH_FAIL") == "1" {
+				if encoder.Encode(struct {
+					ID    string               `json:"id"`
+					OK    bool                 `json:"ok"`
+					Error computer.BrokerError `json:"error"`
+				}{r.ID, false, computer.BrokerError{Code: "detach_failed", Delivery: "not_sent", Message: "fixture detach failure"}}) != nil {
+					os.Exit(3)
+				}
+				continue
+			}
+			result = []byte(`{"epoch":2}`)
 		default:
 			result = []byte(`{"epoch":2}`)
 		}
