@@ -214,13 +214,13 @@ func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocu
 		if step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait" {
 			continue
 		}
-		if step.Effect == "change" {
-			continue
-		}
 		if step.Kind == "set_value" || step.Kind == "type_text" {
 			if !policyAllowsEditableLadder(policy, selector) {
 				return errors.New("binding permits value entry only in reviewed editable fields")
 			}
+		}
+		if step.Effect == "change" {
+			continue
 		}
 		if !profileAllowsReadLadder(profile, selector) {
 			return fmt.Errorf("read-effect step %s lacks a trusted profile binding", step.ID)
