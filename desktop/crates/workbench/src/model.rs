@@ -248,6 +248,18 @@ pub struct Record {
     pub reason: String,
 }
 
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AssistanceReadiness {
+    pub eligible: bool,
+    pub running: bool,
+    pub used: bool,
+    #[serde(default, deserialize_with = "null_vec")]
+    pub eligible_targets: Vec<String>,
+    #[serde(default, deserialize_with = "null_vec")]
+    pub blocking_reasons: Vec<String>,
+}
+
 #[derive(Clone, Deserialize)]
 pub struct RunSnapshot {
     pub run_id: String,
@@ -271,6 +283,8 @@ pub struct RunSnapshot {
     pub assistance: String,
     #[serde(default)]
     pub assisted: bool,
+    #[serde(default)]
+    pub assistance_readiness: AssistanceReadiness,
     pub reconciliation: Option<Reconciliation>,
 }
 

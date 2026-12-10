@@ -18,6 +18,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
@@ -37,8 +38,9 @@ type App struct {
 	inputsMu    sync.Mutex
 	active      string
 	runs        map[string]*runEntry
-	client      *computer.Client
-	credentials *credentials.Resolver
+	client         *computer.Client
+	credentials    *credentials.Resolver
+	assistProvider func() llm.Provider
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -50,24 +52,33 @@ type StartRequest struct {
 	Variant        string                    `json:"variant,omitempty"`
 	Assisted       bool                      `json:"assisted,omitempty"`
 }
+type AssistanceReadiness struct {
+	Eligible        bool     `json:"eligible"`
+	Running         bool     `json:"running"`
+	Used            bool     `json:"used"`
+	EligibleTargets []string `json:"eligible_targets"`
+	BlockingReasons []string `json:"blocking_reasons"`
+}
+
 type RunView struct {
-	Admission         computer.AttachmentReadiness   `json:"admission"`
-	RunID             string                         `json:"run_id"`
-	State             workflow.State                 `json:"state"`
-	PendingActionID   string                         `json:"pending_action_id"`
-	ProgramGeneration uint64                         `json:"program_generation"`
-	Capability        workflow.Capability            `json:"capability"`
-	EvidenceDir       string                         `json:"evidence_dir"`
-	Finished          bool                           `json:"finished"`
-	Error             string                         `json:"error,omitempty"`
-	Report            *evidence.Report               `json:"report,omitempty"`
-	Observation       *computer.Observation          `json:"observation,omitempty"`
-	Records           []computer.Record              `json:"records"`
-	TotalRecords      int                            `json:"total_records"`
-	Assistance        string                         `json:"assistance,omitempty"`
-	Assisted          bool                           `json:"assisted"`
-	Controller        string                         `json:"controller,omitempty"`
-	Interventions     []computer.InterventionRequest `json:"interventions,omitempty"`
+	Admission           computer.AttachmentReadiness   `json:"admission"`
+	RunID               string                         `json:"run_id"`
+	State               workflow.State                 `json:"state"`
+	PendingActionID     string                         `json:"pending_action_id"`
+	ProgramGeneration   uint64                         `json:"program_generation"`
+	Capability          workflow.Capability            `json:"capability"`
+	EvidenceDir         string                         `json:"evidence_dir"`
+	Finished            bool                           `json:"finished"`
+	Error               string                         `json:"error,omitempty"`
+	Report              *evidence.Report               `json:"report,omitempty"`
+	Observation         *computer.Observation          `json:"observation,omitempty"`
+	Records             []computer.Record              `json:"records"`
+	TotalRecords        int                            `json:"total_records"`
+	Assistance          string                         `json:"assistance,omitempty"`
+	Assisted            bool                           `json:"assisted"`
+	AssistanceReadiness AssistanceReadiness            `json:"assistance_readiness"`
+	Controller          string                         `json:"controller,omitempty"`
+	Interventions       []computer.InterventionRequest `json:"interventions,omitempty"`
 	// Operator is "agent" for a run an agent operated in yolo mode. Such a run
 	// is never evidence of a human approval.
 	Operator       string                     `json:"operator,omitempty"`
@@ -92,6 +103,7 @@ type runEntry struct {
 	assisted          bool
 	assistanceRunning bool
 	assistanceUsed    bool
+	assistCancel      context.CancelFunc
 }
 
 func New(ctx context.Context, cfg Config) (*App, error) {
@@ -540,6 +552,7 @@ func (a *App) GetSince(id string, cursor int) (RunView, error) {
 	if err != nil {
 		return RunView{}, err
 	}
+	geminiConfigured := a.geminiConfigured()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if cursor < 0 || cursor > len(e.view.Records) {
@@ -560,6 +573,7 @@ func (a *App) GetSince(id string, cursor int) (RunView, error) {
 		v.Controller = live.Controller()
 		v.Interventions = live.Interventions()
 	}
+	v.AssistanceReadiness = computeAssistanceReadiness(e, v.State, v.Observation, live != nil, geminiConfigured)
 	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
 		if e.program != nil {
 			v.PendingActionID = v.State.ActionID(e.program)
@@ -646,6 +660,12 @@ func (a *App) Control(ctx context.Context, id string, c computer.Control) error 
 	if c.Kind == "cancel" {
 		if run != nil && c.Epoch != run.Snapshot().Epoch {
 			return errors.New("stale control epoch")
+		}
+		e.mu.Lock()
+		assistCancel := e.assistCancel
+		e.mu.Unlock()
+		if assistCancel != nil {
+			assistCancel()
 		}
 		e.cancel()
 		return nil
