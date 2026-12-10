@@ -39,3 +39,20 @@ To add a sign-off to existing commits on your branch:
 git commit --amend -s --no-edit          # single commit
 git rebase --signoff main                # multiple commits
 ```
+
+#### Local Git Hook & Verification
+
+Activate the repository's tracked `commit-msg` hook once per clone to catch
+missing sign-offs before commits land locally:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+To verify all non-merge commits on your branch against `main` locally (matching
+the `.github/workflows/dco.yml` CI check):
+
+```bash
+git log --no-merges --format='%H %s%n%(trailers:key=Signed-off-by,unfold)' main..HEAD
+```
+

@@ -38,5 +38,6 @@ Important surfaces:
 - Prefer Cargo automatic GC, Go automatic expiry, npm cache verify, uv cache prune and pnpm store prune for shared caches. Explain download and rebuild costs; never silently change global target/cache configuration.
 - Agents must not enable or widen cleanup schedules. Only execute a user's saved scope and limits, with fresh checks immediately before mutation; stop when files, policy or activity change.
 - Record what was measured, removed, skipped and failed, including incomplete scans and logical versus physical bytes. Cancellation does not restore entries already removed.
+- Activate the tracked DCO `commit-msg` hook once per worktree (`git config core.hooksPath .githooks`) and sign every commit with `git commit -s` (per `CONTRIBUTING.md` and `DCO.txt`). Before opening or updating a pull request, verify local DCO compliance across non-merge commits with `git log --no-merges --format='%H %s%n%(trailers:key=Signed-off-by,unfold)' main..HEAD` to match `.github/workflows/dco.yml`.
 
 If the map and source disagree, trust the source and re-run `devmap build --manifest`.
