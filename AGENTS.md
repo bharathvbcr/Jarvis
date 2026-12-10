@@ -39,4 +39,11 @@ Important surfaces:
 - Agents must not enable or widen cleanup schedules. Only execute a user's saved scope and limits, with fresh checks immediately before mutation; stop when files, policy or activity change.
 - Record what was measured, removed, skipped and failed, including incomplete scans and logical versus physical bytes. Cancellation does not restore entries already removed.
 
+## Local DCO verification
+
+- Every non-merge commit must include a DCO 1.1 `Signed-off-by: Name <email>` trailer (`git commit -s`), matching `CONTRIBUTING.md` and `.github/dco.yml`.
+- Install Lefthook (pinned recommended version: `v2.3.2`) via `brew install lefthook` or `go install github.com/evilmartians/lefthook/v2@v2.3.2`, then run `lefthook install` to enable the POSIX `commit-msg` hook in `lefthook.yml`.
+- Before pushing, verify all non-merge commits in `main..HEAD` carry a valid sign-off trailer:
+  `git log --no-merges --format='%H %s' main..HEAD | while read -r sha subject; do git show -s --format='%B' "$sha" | grep -Eq '^Signed-off-by: [^[:space:]].* <[^[:space:]<>@]+@[^[:space:]<>@]+>[[:space:]]*$' || { echo "Missing DCO Signed-off-by trailer: $sha $subject" >&2; exit 1; }; done`
+
 If the map and source disagree, trust the source and re-run `devmap build --manifest`.

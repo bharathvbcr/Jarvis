@@ -1,0 +1,23 @@
+# Developer Certificate of Origin (DCO 1.1) verification configuration for the
+# official DCO GitHub App (https://github.com/apps/dco).
+#
+# Policy (see DCO.txt and CONTRIBUTING.md):
+# - Every non-merge human commit on pull requests targeting main must include a
+#   valid `Signed-off-by: Name <email>` trailer certifying DCO 1.1.
+# - Merge commits (commits with more than one parent) and verified bot commits
+#   are automatically exempted by the DCO GitHub App so GitHub merge commits do
+#   not require a personal sign-off trailer.
+# - Maintainers may approve legitimate exceptions (such as automated commits)
+#   using the "Set DCO to pass" action in the GitHub Checks UI, recording an
+#   audited override without weakening branch protection.
+
+require:
+  # Enforce DCO sign-off for all contributors, including repository owners and
+  # organization members.
+  members: true
+
+allowRemediationCommits:
+  # Require direct commit sign-offs (git commit -s / git rebase --signoff main)
+  # rather than follow-up remediation commits.
+  individual: false
+  thirdParty: false

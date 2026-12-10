@@ -1,0 +1,39 @@
+# Managed Git hooks for Jarvis (https://github.com/evilmartians/lefthook).
+# Pinned recommended version: v2.3.2
+# Install:
+#   brew install lefthook
+#   # or:
+#   go install github.com/evilmartians/lefthook/v2@v2.3.2
+# Activate in this checkout:
+#   lefthook install
+#
+# Future Go and Rust pre-commit hooks can be added alongside this hook.
+
+commit-msg:
+  commands:
+    dco-signoff:
+      run: |
+        set -eu
+        msg_file="{1}"
+        # Merge commits (more than one parent) are exempted under DCO 1.1 policy.
+        if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then
+          exit 0
+        fi
+        # Strip git commit -v diff content after the scissor line, then check for
+        # a valid DCO 1.1 Signed-off-by trailer.
+        if sed '/^# ---* >8 ---*$/,$d' "$msg_file" | grep -Eq '^Signed-off-by: [^[:space:]].* <[^[:space:]<>@]+@[^[:space:]<>@]+>[[:space:]]*$'; then
+          exit 0
+        fi
+        printf '%s\n' \
+          'ERROR: Commit message is missing a valid DCO 1.1 Signed-off-by trailer.' \
+          '' \
+          'Every commit in Jarvis must certify Developer Certificate of Origin 1.1 (see DCO.txt):' \
+          '  Signed-off-by: Your Name <your.email@example.com>' \
+          '' \
+          'To sign off this commit automatically, run:' \
+          '  git commit -s' \
+          '' \
+          'To sign off existing commits on your branch:' \
+          '  git commit --amend -s --no-edit' \
+          '  git rebase --signoff main' >&2
+        exit 1
