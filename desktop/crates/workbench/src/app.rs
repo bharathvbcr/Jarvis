@@ -1,8 +1,10 @@
+use crate::draft::{DraftTab, MAX_TABS};
 use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor, rect_ui};
 use crate::model::{
     Action, Capability, Control, Entry, Input, Observation, Record, RunList, RunSnapshot,
     revision_diff,
 };
+use crate::recovery::{self, SavedDraft};
 use crate::transport::{Backend, Frame, MAX_PENDING, Message, Request, Response};
 use eframe::egui;
 use jarvis_desktop_ui::editable_text;
@@ -14,6 +16,13 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 const MAX_RECORDS: usize = 4096;
+const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(800);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingClose {
+    Tab(u64),
+    Window,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -32,6 +41,7 @@ struct Pending {
     source: Option<String>,
     cursor: usize,
     run_binding: Option<String>,
+    tab_id: Option<u64>,
 }
 
 struct Job {
@@ -64,18 +74,14 @@ pub struct Workbench {
     entries: Vec<Entry>,
     history: Value,
     selected_id: String,
-    source: String,
-    editor: Option<Document>,
-    editor_error: String,
-    baseline: String,
-    compiled_source: String,
-    compiler_error: String,
-    capability: Option<Capability>,
-    digest: String,
-    capability_path: String,
-    compiled_path: String,
-    contract_path: String,
-    inputs: Vec<Input>,
+    tabs: Vec<DraftTab>,
+    active_tab: usize,
+    next_tab_id: u64,
+    pending_close: Option<PendingClose>,
+    allow_close: bool,
+    recoverable_drafts: Vec<SavedDraft>,
+    autosave_dirty: bool,
+    last_edit_at: Option<Instant>,
     tenant: String,
     pid: String,
     assisted: bool,
@@ -119,6 +125,7 @@ pub struct Workbench {
 
 impl Workbench {
     pub fn new(backend: Backend, backend_path: PathBuf, root: PathBuf) -> Self {
+        let recoverable_drafts = recovery::load_drafts(&root);
         let mut app = Self {
             backend,
             backend_path,
@@ -134,18 +141,14 @@ impl Workbench {
             entries: Vec::new(),
             history: Value::Null,
             selected_id: String::new(),
-            source: String::new(),
-            editor: None,
-            editor_error: String::new(),
-            baseline: String::new(),
-            compiled_source: String::new(),
-            compiler_error: String::new(),
-            capability: None,
-            digest: String::new(),
-            capability_path: String::new(),
-            compiled_path: String::new(),
-            contract_path: String::new(),
-            inputs: Vec::new(),
+            tabs: vec![DraftTab::new(1)],
+            active_tab: 0,
+            next_tab_id: 2,
+            pending_close: None,
+            allow_close: false,
+            recoverable_drafts,
+            autosave_dirty: false,
+            last_edit_at: None,
             tenant: "north".into(),
             pid: String::new(),
             assisted: false,
@@ -200,24 +203,209 @@ impl Workbench {
         app
     }
 
+    fn active_tab(&self) -> &DraftTab {
+        &self.tabs[self.active_tab]
+    }
+
+    fn active_tab_mut(&mut self) -> &mut DraftTab {
+        &mut self.tabs[self.active_tab]
+    }
+
+    fn tab_by_id(&self, tab_id: u64) -> Option<&DraftTab> {
+        self.tabs.iter().find(|tab| tab.id == tab_id)
+    }
+
+    fn tab_by_id_mut(&mut self, tab_id: u64) -> Option<&mut DraftTab> {
+        self.tabs.iter_mut().find(|tab| tab.id == tab_id)
+    }
+
+    fn alloc_tab_id(&mut self) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        id
+    }
+
+    fn has_dirty_tabs(&self) -> bool {
+        self.tabs.iter().any(DraftTab::is_dirty)
+    }
+
+    fn has_pending_for_tab(&self, tab_id: u64) -> bool {
+        self.pending.values().any(|p| p.tab_id == Some(tab_id))
+            || self
+                .jobs
+                .values()
+                .any(|job| job.original.tab_id == Some(tab_id))
+    }
+
+    fn mark_autosave_dirty(&mut self) {
+        self.autosave_dirty = true;
+        self.last_edit_at = Some(Instant::now());
+    }
+
+    fn flush_autosave(&mut self) {
+        if !self.recoverable_drafts.is_empty() || !self.autosave_dirty {
+            return;
+        }
+        let _ = recovery::save_drafts(&self.root, &self.tabs);
+        self.autosave_dirty = false;
+        self.last_edit_at = None;
+    }
+
+    fn open_or_focus_tab(&mut self, path: &str) -> Option<(u64, bool)> {
+        if !path.is_empty()
+            && let Some(index) = self
+                .tabs
+                .iter()
+                .position(|tab| tab.capability_path == path && !tab.is_dirty())
+        {
+            self.active_tab = index;
+            let tab = &self.tabs[index];
+            let needs_read = tab.source.is_empty();
+            return Some((tab.id, needs_read));
+        }
+        let active_id = self.active_tab().id;
+        if self.active_tab().is_pristine_empty() && !self.has_pending_for_tab(active_id) {
+            self.active_tab_mut().capability_path = path.into();
+            return Some((active_id, true));
+        }
+        if self.tabs.len() >= MAX_TABS {
+            self.error = format!(
+                "Maximum of {MAX_TABS} open tabs reached. Close a tab before opening another."
+            );
+            return None;
+        }
+        let id = self.alloc_tab_id();
+        let mut tab = DraftTab::new(id);
+        tab.capability_path = path.into();
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        Some((id, true))
+    }
+
+    fn new_blank_tab(&mut self) -> Option<u64> {
+        if self.tabs.len() >= MAX_TABS {
+            self.error = format!(
+                "Maximum of {MAX_TABS} open tabs reached. Close a tab before opening another."
+            );
+            return None;
+        }
+        let id = self.alloc_tab_id();
+        self.tabs.push(DraftTab::new(id));
+        self.active_tab = self.tabs.len() - 1;
+        Some(id)
+    }
+
+    fn close_tab(&mut self, tab_id: u64) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if self.tabs.len() == 1 {
+            let id = self.alloc_tab_id();
+            self.tabs[0] = DraftTab::new(id);
+            self.active_tab = 0;
+        } else {
+            self.tabs.remove(index);
+            if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            } else if index < self.active_tab {
+                self.active_tab -= 1;
+            }
+        }
+        self.mark_autosave_dirty();
+    }
+
+    fn request_close_tab(&mut self, tab_id: u64) {
+        if self.tab_by_id(tab_id).is_some_and(DraftTab::is_dirty) {
+            self.pending_close = Some(PendingClose::Tab(tab_id));
+        } else {
+            self.close_tab(tab_id);
+        }
+    }
+
+    fn restore_recovered_drafts(&mut self) {
+        let drafts = std::mem::take(&mut self.recoverable_drafts);
+        if drafts.is_empty() {
+            return;
+        }
+        if self.tabs.len() == 1
+            && self.tabs[0].is_pristine_empty()
+            && !self.has_pending_for_tab(self.tabs[0].id)
+        {
+            self.tabs.clear();
+        }
+        let mut restored = 0usize;
+        for draft in drafts {
+            if self.tabs.len() >= MAX_TABS {
+                break;
+            }
+            let id = self.alloc_tab_id();
+            self.tabs.push(recovery::restore_tab(id, draft));
+            restored += 1;
+        }
+        if self.tabs.is_empty() {
+            let id = self.alloc_tab_id();
+            self.tabs.push(DraftTab::new(id));
+        }
+        self.active_tab = self.tabs.len() - 1;
+        self.tab = Tab::Editor;
+        self.notice = format!("Restored {restored} unsaved draft(s) from local recovery.");
+        self.mark_autosave_dirty();
+    }
+
+    fn discard_recovered_drafts(&mut self) {
+        self.recoverable_drafts.clear();
+        recovery::clear_drafts(&self.root);
+        self.notice = "Discarded local recovery drafts.".into();
+    }
+
     fn busy(&self, op: &str) -> bool {
         self.pending.values().any(|p| p.op == op)
             || self.jobs.values().any(|job| job.original.op == op)
     }
 
+    fn busy_for(&self, op: &str, tab_id: Option<u64>) -> bool {
+        if is_tab_scoped(op) && tab_id.is_some() {
+            self.pending
+                .values()
+                .any(|p| p.op == op && p.tab_id == tab_id)
+                || self
+                    .jobs
+                    .values()
+                    .any(|job| job.original.op == op && job.original.tab_id == tab_id)
+        } else {
+            self.busy(op)
+        }
+    }
+
     fn request(&mut self, op: &str, params: Value, subject: &str) -> bool {
+        let tab_id = is_tab_scoped(op).then(|| self.active_tab().id);
+        self.request_for_tab(op, params, subject, tab_id)
+    }
+
+    fn request_for_tab(
+        &mut self,
+        op: &str,
+        params: Value,
+        subject: &str,
+        tab_id: Option<u64>,
+    ) -> bool {
         if op != "hello" && (!self.ready || !self.ops.contains(op)) {
             self.error = format!("The connected backend does not advertise {op}.");
             return false;
         }
-        if self.pending.len() >= MAX_PENDING || self.busy(op) {
+        if self.pending.len() >= MAX_PENDING || self.busy_for(op, tab_id) {
             self.error = "A matching request is already pending or the queue is full.".into();
             return false;
         }
         self.next += 1;
         let id = format!("workbench-{}", self.next);
         let source = matches!(op, "jarvis.capability.compile" | "jarvis.anchor.create")
-            .then(|| self.source.clone());
+            .then(|| {
+                tab_id
+                    .and_then(|tab_id| self.tab_by_id(tab_id))
+                    .map(|tab| tab.source.clone())
+                    .unwrap_or_else(|| self.active_tab().source.clone())
+            });
         let run_binding = params
             .get("run_id")
             .and_then(Value::as_str)
@@ -237,6 +425,7 @@ impl Workbench {
                         source,
                         cursor: self.records.len(),
                         run_binding,
+                        tab_id,
                     },
                 );
                 if !matches!(
@@ -344,6 +533,14 @@ impl Workbench {
             self.next_list_poll = Instant::now() + Duration::from_secs(1);
             self.request("jarvis.run.list", json!({}), "");
         }
+        if self.recoverable_drafts.is_empty()
+            && self.autosave_dirty
+            && self
+                .last_edit_at
+                .is_some_and(|at| at.elapsed() >= AUTOSAVE_DEBOUNCE)
+        {
+            self.flush_autosave();
+        }
     }
 
     fn reply(
@@ -391,8 +588,12 @@ impl Workbench {
                     |e| format!("{}: {}", e.code, e.message),
                 )
             };
-            if pending.op == "jarvis.capability.compile" {
-                self.compiler_error = message.clone();
+            if pending.op == "jarvis.capability.compile"
+                && let Some(tab) = pending
+                    .tab_id
+                    .and_then(|tab_id| self.tab_by_id_mut(tab_id))
+            {
+                tab.compiler_error = message.clone();
             }
             self.error = message;
             return;
@@ -579,76 +780,107 @@ impl Workbench {
                     source: Option<String>,
                     path: Option<String>,
                 }
+                let target_tab_id = pending.tab_id.unwrap_or_else(|| self.active_tab().id);
+                let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == target_tab_id)
+                else {
+                    return Ok(());
+                };
                 let compiled: Compiled = decode(value)?;
                 if compiled.capability.schema_version != 1 {
                     return Err("Unsupported capability schema.".into());
                 }
-                if let Some(submitted) = &pending.source {
-                    if submitted != &self.source {
-                        return Err(
-                            "Editor changed while compiling. Compile the current revision again."
-                                .into(),
-                        );
-                    }
-                } else {
-                    if pending.subject != self.capability_path {
-                        return Err(
-                            "Capability path changed while loading; the response was discarded."
-                                .into(),
-                        );
-                    }
-                    let source = compiled.source.ok_or("Capability read omitted source")?;
-                    if source.len() > 1024 * 1024 {
-                        return Err("Capability exceeds 1 MiB.".into());
-                    }
-                    self.source = source.clone();
-                    self.baseline = source;
-                    self.capability_path = pending.subject.clone();
-                }
-                self.compiled_source = self.source.clone();
-                match Document::from_compiled_source(&self.source) {
-                    Ok(document) => {
-                        self.editor = Some(document);
-                        self.editor_error.clear();
-                    }
-                    Err(error) => {
-                        self.editor = None;
-                        self.editor_error =
-                            format!("Structured editor cannot preserve this document: {error}");
-                    }
-                }
-                self.compiler_error.clear();
-                self.digest = compiled.digest;
-                if let Some(path) = compiled.path {
-                    self.capability_path = path;
-                } else if pending.op == "jarvis.capability.compile" && self.source != self.baseline
+                let registered_path = compiled.path.clone();
+                let mut should_autosave = false;
                 {
-                    self.capability_path.clear();
+                    let tab = &mut self.tabs[tab_index];
+                    if let Some(submitted) = &pending.source {
+                        if submitted != &tab.source {
+                            return Err(
+                                "Editor changed while compiling. Compile the current revision again."
+                                    .into(),
+                            );
+                        }
+                    } else {
+                        if pending.subject != tab.capability_path {
+                            return Err(
+                                "Capability path changed while loading; the response was discarded."
+                                    .into(),
+                            );
+                        }
+                        if tab.is_dirty() {
+                            return Err(
+                                "Tab has unsaved edits; capability read response was discarded."
+                                    .into(),
+                            );
+                        }
+                        let source = compiled.source.ok_or("Capability read omitted source")?;
+                        if source.len() > 1024 * 1024 {
+                            return Err("Capability exceeds 1 MiB.".into());
+                        }
+                        tab.source = source.clone();
+                        tab.baseline = source;
+                        tab.capability_path = pending.subject.clone();
+                        tab.history.clear();
+                    }
+                    tab.compiled_source = tab.source.clone();
+                    match Document::from_compiled_source(&tab.source) {
+                        Ok(document) => {
+                            tab.editor = Some(document);
+                            tab.editor_stale = false;
+                            tab.editor_error.clear();
+                        }
+                        Err(error) => {
+                            tab.editor = None;
+                            tab.editor_stale = false;
+                            tab.editor_error =
+                                format!("Structured editor cannot preserve this document: {error}");
+                        }
+                    }
+                    tab.compiler_error.clear();
+                    tab.digest = compiled.digest;
+                    if let Some(path) = registered_path {
+                        tab.capability_path = path;
+                        if pending.op == "jarvis.capability.compile" {
+                            tab.baseline = tab.source.clone();
+                            should_autosave = true;
+                        }
+                    } else if pending.op == "jarvis.capability.compile"
+                        && tab.source != tab.baseline
+                    {
+                        tab.capability_path.clear();
+                    }
+                    tab.compiled_path = tab.capability_path.clone();
+                    tab.inputs = compiled
+                        .capability
+                        .parameters
+                        .iter()
+                        .map(|p| {
+                            let mut input = tab
+                                .inputs
+                                .iter()
+                                .find(|i| i.parameter.name == p.name && i.parameter.kind == p.kind)
+                                .cloned()
+                                .unwrap_or(Input {
+                                    parameter: p.clone(),
+                                    text: String::new(),
+                                    currency: "USD".into(),
+                                    boolean: false,
+                                });
+                            input.parameter = p.clone();
+                            input
+                        })
+                        .collect();
+                    let cap_id = compiled.capability.id.clone();
+                    let digest = tab.digest.clone();
+                    tab.capability = Some(compiled.capability);
+                    if tab_index == self.active_tab {
+                        self.selected_id = cap_id;
+                    }
+                    self.notice = format!("Compiled revision · {digest}");
                 }
-                self.compiled_path = self.capability_path.clone();
-                self.selected_id = compiled.capability.id.clone();
-                self.inputs = compiled
-                    .capability
-                    .parameters
-                    .iter()
-                    .map(|p| {
-                        let mut input = self
-                            .inputs
-                            .iter()
-                            .find(|i| i.parameter.name == p.name && i.parameter.kind == p.kind)
-                            .cloned()
-                            .unwrap_or(Input {
-                                parameter: p.clone(),
-                                text: String::new(),
-                                currency: "USD".into(),
-                                boolean: false,
-                            });
-                        input.parameter = p.clone();
-                        input
-                    })
-                    .collect();
-                self.capability = Some(compiled.capability);
-                self.notice = format!("Compiled revision · {}", self.digest);
+                if should_autosave {
+                    self.mark_autosave_dirty();
+                }
             }
             "jarvis.catalog.history" => self.history = value,
             "jarvis.run.list" => {
@@ -670,25 +902,47 @@ impl Workbench {
                 struct Created {
                     visual: VisualAnchor,
                 }
+                let target_tab_id = pending.tab_id.unwrap_or_else(|| self.active_tab().id);
+                let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == target_tab_id)
+                else {
+                    return Ok(());
+                };
                 if pending.run_binding.as_deref() != Some(self.run_id.as_str()) {
                     return Err("Run selection changed while creating the anchor; the template was discarded.".into());
                 }
-                if pending.source.as_deref() != Some(self.source.as_str()) {
+                if pending.source.as_deref() != Some(self.tabs[tab_index].source.as_str()) {
                     return Err("The editor changed while creating the anchor; the returned template was discarded.".into());
                 }
                 let created: Created = decode(value)?;
-                let document = self
-                    .editor
-                    .as_ref()
-                    .ok_or("Compile a capability before inserting an anchor")?;
-                let mut next = document.clone();
-                next.insert_visual(&pending.subject, created.visual)?;
-                let source = next.source()?;
-                self.editor = Some(next);
-                self.source = source;
-                self.compiler_error.clear();
+                {
+                    let tab = &mut self.tabs[tab_index];
+                    if tab.editor_stale {
+                        return Err(
+                            "Fix raw JSON errors before inserting a visual anchor.".into(),
+                        );
+                    }
+                    let document = tab
+                        .editor
+                        .as_ref()
+                        .ok_or("Compile a capability before inserting an anchor")?;
+                    let before_doc = document.clone();
+                    let before_source = tab.source.clone();
+                    let mut next = document.clone();
+                    next.insert_visual(&pending.subject, created.visual)?;
+                    let source = next.source()?;
+                    tab.apply_visual_anchor(
+                        pending.subject.clone(),
+                        before_doc,
+                        before_source,
+                        next,
+                        source,
+                    );
+                }
+                self.mark_autosave_dirty();
                 self.notice = "Anchor added from the coordinator's sanitized capture. Choose a click step with effect change and compile the edited revision.".into();
-                self.tab = Tab::Editor;
+                if tab_index == self.active_tab {
+                    self.tab = Tab::Editor;
+                }
             }
             "jarvis.catalog.promote" => {
                 self.notice = "Promotion recorded by the catalog.".into();
@@ -913,6 +1167,14 @@ impl Workbench {
 
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.poll(ui.ctx());
+        if ui.ctx().input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.has_dirty_tabs()
+        {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_close = Some(PendingClose::Window);
+        }
         egui::Panel::top("heading").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Jarvis");
@@ -948,6 +1210,22 @@ impl Workbench {
                 ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &self.error);
             } else {
                 ui.label(&self.notice);
+            }
+            if !self.recoverable_drafts.is_empty() {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(format!(
+                            "Recovered {} unsaved draft(s) from a previous session.",
+                            self.recoverable_drafts.len()
+                        ));
+                        if ui.button("Restore drafts").clicked() {
+                            self.restore_recovered_drafts();
+                        }
+                        if ui.button("Discard recovery").clicked() {
+                            self.discard_recovered_drafts();
+                        }
+                    });
+                });
             }
             for job in self.jobs.values() {
                 ui.small(format!("{} · {}", job.original.op, job.status));
@@ -989,7 +1267,120 @@ impl Workbench {
                     Tab::Evidence => self.evidence_ui(ui),
                 });
         });
+        self.close_modal_ui(ui.ctx());
         ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn close_modal_ui(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_close else {
+            return;
+        };
+        let mut keep = false;
+        let mut discard = false;
+        egui::Window::new("Unsaved changes")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                match pending {
+                    PendingClose::Tab(tab_id) => {
+                        let title = self
+                            .tab_by_id(tab_id)
+                            .map(DraftTab::title)
+                            .unwrap_or_else(|| "Untitled".into());
+                        ui.label(format!(
+                            "Tab \"{title}\" has unsaved changes. Discard your edits or keep editing?"
+                        ));
+                    }
+                    PendingClose::Window => {
+                        let dirty_count =
+                            self.tabs.iter().filter(|tab| tab.is_dirty()).count();
+                        ui.label(format!(
+                            "{dirty_count} open tab(s) have unsaved changes. Discard edits and exit?"
+                        ));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Keep editing").clicked() {
+                        keep = true;
+                    }
+                    if ui.button("Discard changes").clicked() {
+                        discard = true;
+                    }
+                });
+            });
+        if keep {
+            self.pending_close = None;
+        } else if discard {
+            self.pending_close = None;
+            match pending {
+                PendingClose::Tab(tab_id) => {
+                    self.close_tab(tab_id);
+                    self.flush_autosave();
+                }
+                PendingClose::Window => {
+                    recovery::clear_drafts(&self.root);
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn tab_strip_ui(&mut self, ui: &mut egui::Ui) {
+        let mut activate = None;
+        let mut close = None;
+        let mut new_tab = false;
+        egui::ScrollArea::horizontal()
+            .id_salt("draft-tab-strip")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (index, tab) in self.tabs.iter().enumerate() {
+                        ui.push_id(tab.id, |ui| {
+                            let title = tab.title();
+                            let label = if tab.is_dirty() {
+                                format!("{title} *")
+                            } else {
+                                title.clone()
+                            };
+                            if ui
+                                .selectable_label(index == self.active_tab, label)
+                                .clicked()
+                            {
+                                activate = Some(index);
+                            }
+                            let close_btn = ui
+                                .small_button("×")
+                                .on_hover_text(format!("Close {title}"));
+                            ui.ctx().accesskit_node_builder(close_btn.id, |node| {
+                                node.set_label(format!("Close {title}"));
+                            });
+                            if close_btn.clicked() {
+                                close = Some(tab.id);
+                            }
+                            ui.separator();
+                        });
+                    }
+                    if ui
+                        .add_enabled(self.tabs.len() < MAX_TABS, egui::Button::new("+ New"))
+                        .clicked()
+                    {
+                        new_tab = true;
+                    }
+                });
+            });
+        if let Some(index) = activate {
+            self.active_tab = index;
+            if let Some(capability) = &self.tabs[index].capability {
+                self.selected_id = capability.id.clone();
+            }
+        }
+        if let Some(tab_id) = close {
+            self.request_close_tab(tab_id);
+        }
+        if new_tab {
+            self.new_blank_tab();
+        }
     }
 
     fn catalog_ui(&mut self, ui: &mut egui::Ui) {
@@ -1028,14 +1419,18 @@ impl Workbench {
         }
         if let Some(entry) = selected {
             self.selected_id = entry.id.clone();
-            self.capability_path = entry.path.clone();
-            self.request(
-                "jarvis.capability.read",
-                json!({"path":entry.path}),
-                &entry.path,
-            );
-            self.request("jarvis.catalog.history", json!({"id":entry.id}), &entry.id);
-            self.tab = Tab::Editor;
+            if let Some((tab_id, needs_read)) = self.open_or_focus_tab(&entry.path) {
+                if needs_read {
+                    self.request_for_tab(
+                        "jarvis.capability.read",
+                        json!({"path":entry.path}),
+                        &entry.path,
+                        Some(tab_id),
+                    );
+                }
+                self.request("jarvis.catalog.history", json!({"id":entry.id}), &entry.id);
+                self.tab = Tab::Editor;
+            }
         }
         ui.separator();
         ui.heading("Promotion history");
@@ -1043,159 +1438,296 @@ impl Workbench {
     }
 
     fn editor_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Capability editor");
-        editable_text(
-            ui,
-            "Capability path",
-            "capability-path",
-            &mut self.capability_path,
-            4096,
-            false,
-        );
-        if ui.button("Load capability").clicked() {
-            let path = self.capability_path.clone();
-            self.request("jarvis.capability.read", json!({"path":path}), &path);
-        }
-        if let Some(document) = &mut self.editor {
-            if document.ui(ui) {
-                self.notice =
-                    "Capability source changed. Compile before invoking or promoting.".into();
-                match document.source() {
-                    Ok(source) => {
-                        self.source = source;
-                        self.compiler_error.clear();
-                        self.editor_error.clear();
-                    }
-                    Err(error) => {
-                        self.editor_error = error;
-                    }
+        self.tab_strip_ui(ui);
+        ui.separator();
+        let mut do_undo = false;
+        let mut do_redo = false;
+        let mut do_revert = false;
+        if self.pending_close.is_none() {
+            ui.ctx().input_mut(|input| {
+                let redo_cmd = egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::Z,
+                );
+                let redo_ctrl = egui::KeyboardShortcut::new(
+                    egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                    egui::Key::Z,
+                );
+                let undo_cmd =
+                    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
+                let undo_ctrl = egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Z);
+                if input.consume_shortcut(&redo_cmd) || input.consume_shortcut(&redo_ctrl) {
+                    do_redo = true;
+                } else if input.consume_shortcut(&undo_cmd) || input.consume_shortcut(&undo_ctrl) {
+                    do_undo = true;
                 }
-            }
-        } else {
-            ui.label("Load or compile a capability to open its structured forms. Raw edits require canonical compilation before forms can preserve them.");
-        }
-        if !self.editor_error.is_empty() {
-            ui.colored_label(egui::Color32::RED, &self.editor_error);
-        }
-        let label = ui.label("Capability JSON");
-        let changed = ui
-            .add(
-                egui::TextEdit::multiline(&mut self.source)
-                    .code_editor()
-                    .desired_rows(16)
-                    .desired_width(f32::INFINITY)
-                    .char_limit(1024 * 1024),
-            )
-            .labelled_by(label.id)
-            .changed();
-        if changed {
-            self.compiler_error.clear();
-            self.editor = None;
-            self.notice = "Capability source changed. Compile before invoking or promoting.".into();
+            });
         }
         ui.horizontal(|ui| {
-            if ui.button("Compile").clicked() {
-                self.request(
-                    "jarvis.capability.compile",
-                    json!({"source":self.source,"register":false}),
-                    "",
-                );
-            }
-            if ui.button("Compile & register revision").clicked() {
-                self.request(
-                    "jarvis.capability.compile",
-                    json!({"source":self.source,"register":true}),
-                    "",
-                );
+            ui.heading("Capability editor");
+            let can_undo = self.active_tab().history.can_undo();
+            let can_redo = self.active_tab().history.can_redo();
+            let is_dirty = self.active_tab().is_dirty();
+            if ui
+                .add_enabled(can_undo, egui::Button::new("Undo"))
+                .on_hover_text("Undo (Ctrl+Z)")
+                .clicked()
+            {
+                do_undo = true;
             }
             if ui
+                .add_enabled(can_redo, egui::Button::new("Redo"))
+                .on_hover_text("Redo (Ctrl+Shift+Z)")
+                .clicked()
+            {
+                do_redo = true;
+            }
+            if ui
+                .add_enabled(is_dirty, egui::Button::new("Revert to baseline"))
+                .clicked()
+            {
+                do_revert = true;
+            }
+            ui.small(if is_dirty { "Unsaved changes" } else { "Clean" });
+        });
+        if do_undo {
+            if let Some(label) = self.active_tab_mut().undo() {
+                self.notice = format!("Undid {label}.");
+                self.mark_autosave_dirty();
+            }
+        } else if do_redo {
+            if let Some(label) = self.active_tab_mut().redo() {
+                self.notice = format!("Redid {label}.");
+                self.mark_autosave_dirty();
+            }
+        } else if do_revert && self.active_tab_mut().revert_to_baseline() {
+            self.notice = "Reverted draft to baseline.".into();
+            self.mark_autosave_dirty();
+        }
+        let active_tab_id = self.active_tab().id;
+        let mut load_path = None;
+        let mut compile_action = None;
+        let mut promote_params = None;
+        let mut start_run = false;
+        let mut codegen_params = None;
+        let mut autosave_needed = false;
+        let mut notice_update = None;
+        ui.push_id(active_tab_id, |ui| {
+            {
+                let tab = &mut self.tabs[self.active_tab];
+                editable_text(
+                    ui,
+                    "Capability path",
+                    "capability-path",
+                    &mut tab.capability_path,
+                    4096,
+                    false,
+                );
+                if ui.button("Load capability").clicked() {
+                    load_path = Some(tab.capability_path.clone());
+                }
+                if let Some(document) = &mut tab.editor {
+                    if tab.editor_stale {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(175, 110, 0),
+                            "Structured forms are read-only (stale) while raw JSON has syntax or schema errors. Fix the JSON below to resync.",
+                        );
+                        ui.add_enabled_ui(false, |ui| {
+                            let _ = document.ui(ui);
+                        });
+                    } else {
+                        let before_doc = document.clone();
+                        let before_source = tab.source.clone();
+                        if document.ui(ui) {
+                            notice_update = Some(
+                                "Capability source changed. Compile before invoking or promoting."
+                                    .into(),
+                            );
+                            match document.source() {
+                                Ok(after_source) => {
+                                    let after_doc = document.clone();
+                                    tab.apply_structured_edit(
+                                        before_doc,
+                                        before_source,
+                                        after_doc,
+                                        after_source,
+                                    );
+                                    autosave_needed = true;
+                                }
+                                Err(error) => {
+                                    *document = before_doc;
+                                    tab.editor_error = error;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    ui.label("Load or compile a capability to open its structured forms. Raw edits require canonical compilation before forms can preserve them.");
+                }
+                if !tab.editor_error.is_empty() {
+                    ui.colored_label(egui::Color32::RED, &tab.editor_error);
+                }
+                let label = ui.label("Capability JSON");
+                let before_raw = tab.source.clone();
+                let changed = ui
+                    .add(
+                        egui::TextEdit::multiline(&mut tab.source)
+                            .code_editor()
+                            .desired_rows(16)
+                            .desired_width(f32::INFINITY)
+                            .char_limit(1024 * 1024),
+                    )
+                    .labelled_by(label.id)
+                    .changed();
+                if changed {
+                    let after_raw = tab.source.clone();
+                    tab.apply_raw_json_edit(before_raw, after_raw);
+                    autosave_needed = true;
+                    notice_update = Some(
+                        "Capability source changed. Compile before invoking or promoting.".into(),
+                    );
+                }
+                let current_compiled = tab.current_compilation();
+                ui.horizontal(|ui| {
+                    if ui.button("Compile").clicked() {
+                        compile_action = Some((tab.source.clone(), false));
+                    }
+                    if ui.button("Compile & register revision").clicked() {
+                        compile_action = Some((tab.source.clone(), true));
+                    }
+                    if ui
+                        .add_enabled(
+                            current_compiled && !tab.capability_path.is_empty(),
+                            egui::Button::new("Promote revision"),
+                        )
+                        .clicked()
+                        && let Some(capability) = &tab.capability
+                    {
+                        promote_params =
+                            Some(json!({"id":capability.id,"revision":capability.revision}));
+                    }
+                });
+                if !tab.compiler_error.is_empty() {
+                    ui.colored_label(egui::Color32::RED, &tab.compiler_error);
+                }
+                if current_compiled {
+                    ui.small(format!("Compiled SHA-256: {}", tab.digest));
+                } else {
+                    ui.label("Compile the current source before invoking or promoting it.");
+                }
+                egui::CollapsingHeader::new("Revision comparison").show(ui, |ui| {
+                    ui.label("Equal-position line comparison against the last loaded immutable revision.");
+                    for line in revision_diff(&tab.baseline, &tab.source) {
+                        ui.monospace(line);
+                    }
+                });
+            }
+            ui.separator();
+            ui.heading("Typed invocation");
+            self.target_inputs_ui(ui);
+            editable_text(
+                ui,
+                "Acceptance contract path",
+                "contract-path",
+                &mut self.tabs[self.active_tab].contract_path,
+                4096,
+                false,
+            );
+            self.parameters_ui(ui);
+            ui.checkbox(
+                &mut self.assisted,
+                "Allow assisted recovery for this invocation",
+            );
+            ui.label(
+                "Assisted recovery is requested explicitly while paused and leaves resumption to you.",
+            );
+            let can_start = self.current_compilation()
+                && self.run_list.desktop_owner.is_empty()
+                && !self.active_tab().capability_path.is_empty()
+                && !self.active_tab().contract_path.is_empty()
+                && !self.busy("jarvis.run.start")
+                && self.discovery_finished
+                && self.run.as_ref().is_none_or(|r| r.finished);
+            if ui
+                .add_enabled(can_start, egui::Button::new("Start native run"))
+                .clicked()
+            {
+                start_run = true;
+            }
+            ui.separator();
+            ui.heading("Generated Go binding");
+            editable_text(
+                ui,
+                "Go package",
+                "go-package",
+                &mut self.package_name,
+                96,
+                false,
+            );
+            if ui
                 .add_enabled(
-                    self.current_compilation() && !self.capability_path.is_empty(),
-                    egui::Button::new("Promote revision"),
+                    self.current_compilation() && !self.active_tab().capability_path.is_empty(),
+                    egui::Button::new("Generate Go binding"),
                 )
                 .clicked()
-                && let Some(capability) = &self.capability
             {
-                let params = json!({"id":capability.id,"revision":capability.revision});
-                self.request("jarvis.catalog.promote", params, "");
+                codegen_params = Some(json!({
+                    "capability_path": self.active_tab().capability_path,
+                    "package_name": self.package_name
+                }));
+            }
+            if !self.generated.is_empty() {
+                if ui.button("Copy generated source").clicked() {
+                    ui.ctx().copy_text(self.generated.clone());
+                }
+                egui::CollapsingHeader::new("Generated source").show(ui, |ui| {
+                    ui.monospace(&self.generated);
+                });
             }
         });
-        if !self.compiler_error.is_empty() {
-            ui.colored_label(egui::Color32::RED, &self.compiler_error);
+        if let Some(notice) = notice_update {
+            self.notice = notice;
         }
-        if self.current_compilation() {
-            ui.small(format!("Compiled SHA-256: {}", self.digest));
-        } else {
-            ui.label("Compile the current source before invoking or promoting it.");
+        if autosave_needed {
+            self.mark_autosave_dirty();
         }
-        egui::CollapsingHeader::new("Revision comparison").show(ui, |ui| {
-            ui.label("Equal-position line comparison against the last loaded immutable revision.");
-            for line in revision_diff(&self.baseline, &self.source) {
-                ui.monospace(line);
+        if let Some(path) = load_path {
+            if self.active_tab().is_dirty() {
+                if let Some((tab_id, needs_read)) = self.open_or_focus_tab(&path)
+                    && needs_read
+                {
+                    self.request_for_tab(
+                        "jarvis.capability.read",
+                        json!({"path":path}),
+                        &path,
+                        Some(tab_id),
+                    );
+                }
+            } else {
+                self.request_for_tab(
+                    "jarvis.capability.read",
+                    json!({"path":path}),
+                    &path,
+                    Some(active_tab_id),
+                );
             }
-        });
-        ui.separator();
-        ui.heading("Typed invocation");
-        self.target_inputs_ui(ui);
-        editable_text(
-            ui,
-            "Acceptance contract path",
-            "contract-path",
-            &mut self.contract_path,
-            4096,
-            false,
-        );
-        self.parameters_ui(ui);
-        ui.checkbox(
-            &mut self.assisted,
-            "Allow assisted recovery for this invocation",
-        );
-        ui.label(
-            "Assisted recovery is requested explicitly while paused and leaves resumption to you.",
-        );
-        let can_start = self.current_compilation()
-            && self.run_list.desktop_owner.is_empty()
-            && !self.capability_path.is_empty()
-            && !self.contract_path.is_empty()
-            && !self.busy("jarvis.run.start")
-            && self.discovery_finished
-            && self.run.as_ref().is_none_or(|r| r.finished);
-        if ui
-            .add_enabled(can_start, egui::Button::new("Start native run"))
-            .clicked()
-        {
-            self.start_run();
         }
-        ui.separator();
-        ui.heading("Generated Go binding");
-        editable_text(
-            ui,
-            "Go package",
-            "go-package",
-            &mut self.package_name,
-            96,
-            false,
-        );
-        if ui
-            .add_enabled(
-                self.current_compilation() && !self.capability_path.is_empty(),
-                egui::Button::new("Generate Go binding"),
-            )
-            .clicked()
-        {
-            self.request(
-                "jarvis.codegen",
-                json!({"capability_path":self.capability_path,"package_name":self.package_name}),
+        if let Some((source, register)) = compile_action {
+            self.request_for_tab(
+                "jarvis.capability.compile",
+                json!({"source":source,"register":register}),
                 "",
+                Some(active_tab_id),
             );
         }
-        if !self.generated.is_empty() {
-            if ui.button("Copy generated source").clicked() {
-                ui.ctx().copy_text(self.generated.clone());
-            }
-            egui::CollapsingHeader::new("Generated source").show(ui, |ui| {
-                ui.monospace(&self.generated);
-            });
+        if let Some(params) = promote_params {
+            self.request("jarvis.catalog.promote", params, "");
+        }
+        if start_run {
+            self.start_run();
+        }
+        if let Some(params) = codegen_params {
+            self.request("jarvis.codegen", params, "");
         }
     }
 
@@ -1205,45 +1737,53 @@ impl Workbench {
         } else {
             "examples/balance.json"
         };
-        self.capability_path = path.into();
-        self.contract_path = if subaccount {
+        let contract = if subaccount {
             "scenarios/subaccount.contract.json"
         } else {
             "scenarios/balance-m1001.contract.json"
-        }
-        .into();
-        self.inputs = vec![Input {
-            parameter: crate::model::Parameter {
-                name: "member_id".into(),
-                kind: "string".into(),
-                sensitive: true,
-            },
-            text: "M-1001".into(),
-            currency: "USD".into(),
-            boolean: false,
-        }];
-        if subaccount {
-            self.inputs.push(Input {
+        };
+        let Some((tab_id, needs_read)) = self.open_or_focus_tab(path) else {
+            return;
+        };
+        if needs_read {
+            let mut inputs = vec![Input {
                 parameter: crate::model::Parameter {
-                    name: "subaccount_name".into(),
+                    name: "member_id".into(),
                     kind: "string".into(),
-                    sensitive: false,
+                    sensitive: true,
                 },
-                text: "Travel".into(),
+                text: "M-1001".into(),
                 currency: "USD".into(),
                 boolean: false,
-            });
+            }];
+            if subaccount {
+                inputs.push(Input {
+                    parameter: crate::model::Parameter {
+                        name: "subaccount_name".into(),
+                        kind: "string".into(),
+                        sensitive: false,
+                    },
+                    text: "Travel".into(),
+                    currency: "USD".into(),
+                    boolean: false,
+                });
+            }
+            if let Some(tab) = self.tab_by_id_mut(tab_id) {
+                tab.contract_path = contract.into();
+                tab.inputs = inputs;
+            }
+            self.request_for_tab(
+                "jarvis.capability.read",
+                json!({"path":path}),
+                path,
+                Some(tab_id),
+            );
         }
-        self.request("jarvis.capability.read", json!({"path":path}), path);
         self.tab = Tab::Editor;
     }
 
     fn current_compilation(&self) -> bool {
-        self.capability.is_some()
-            && self.editor_error.is_empty()
-            && !self.digest.is_empty()
-            && self.source == self.compiled_source
-            && self.capability_path == self.compiled_path
+        self.active_tab().current_compilation()
     }
 
     fn target_inputs_ui(&mut self, ui: &mut egui::Ui) {
@@ -1263,7 +1803,7 @@ impl Workbench {
     }
 
     fn parameters_ui(&mut self, ui: &mut egui::Ui) {
-        for input in &mut self.inputs {
+        for input in &mut self.tabs[self.active_tab].inputs {
             ui.push_id(&input.parameter.name, |ui| {
                 ui.small(format!(
                     "{} · {}{}",
@@ -1297,7 +1837,7 @@ impl Workbench {
 
     fn invocation(&self) -> Result<Value, String> {
         let mut inputs = BTreeMap::new();
-        for input in &self.inputs {
+        for input in &self.active_tab().inputs {
             inputs.insert(input.parameter.name.clone(), input.value()?);
         }
         let mut params = json!({"tenant":self.tenant,"inputs":inputs});
@@ -1317,8 +1857,8 @@ impl Workbench {
     fn start_run(&mut self) {
         match self.invocation() {
             Ok(mut params) => {
-                params["capability_path"] = json!(self.capability_path);
-                params["contract_path"] = json!(self.contract_path);
+                params["capability_path"] = json!(self.active_tab().capability_path);
+                params["contract_path"] = json!(self.active_tab().contract_path);
                 params["assisted"] = json!(self.assisted);
                 if self.request("jarvis.run.start", params, "") {
                     self.run_assisted = self.assisted;
@@ -1875,10 +2415,26 @@ impl Workbench {
                 let label = ui.label("Click Y inside template");
                 ui.add(egui::DragValue::new(&mut self.anchor_click.y).range(0..=127)).labelled_by(label.id);
             });
-            if self.editor.is_none() { ui.label("Load or compile a capability to receive this target."); }
-            if ui.add_enabled(self.editor.is_some() && !self.busy("jarvis.anchor.create"), egui::Button::new("Create and insert visual anchor")).clicked() {
+            let active_tab_id = self.active_tab().id;
+            let editor_ready =
+                self.active_tab().editor.is_some() && !self.active_tab().editor_stale;
+            if !editor_ready {
+                ui.label("Load or compile a capability with valid JSON to receive this target.");
+            }
+            if ui
+                .add_enabled(
+                    editor_ready && !self.busy_for("jarvis.anchor.create", Some(active_tab_id)),
+                    egui::Button::new("Create and insert visual anchor"),
+                )
+                .clicked()
+            {
                 let key = self.anchor_key.clone();
-                self.request("jarvis.anchor.create", json!({"run_id":run_id,"observation_id":observation_id,"epoch":epoch,"crop":self.anchor_crop,"search":self.anchor_search,"click":self.anchor_click}), &key);
+                self.request_for_tab(
+                    "jarvis.anchor.create",
+                    json!({"run_id":run_id,"observation_id":observation_id,"epoch":epoch,"crop":self.anchor_crop,"search":self.anchor_search,"click":self.anchor_click}),
+                    &key,
+                    Some(active_tab_id),
+                );
             }
         });
     }
@@ -1963,13 +2519,16 @@ impl Workbench {
         });
         if let Some(entry) = published
             && ui.button("Review discovered revision in editor").clicked()
+            && let Some((tab_id, needs_read)) = self.open_or_focus_tab(&entry.path)
         {
-            self.capability_path = entry.path.clone();
-            self.request(
-                "jarvis.capability.read",
-                json!({"path":entry.path}),
-                &entry.path,
-            );
+            if needs_read {
+                self.request_for_tab(
+                    "jarvis.capability.read",
+                    json!({"path":entry.path}),
+                    &entry.path,
+                    Some(tab_id),
+                );
+            }
             self.tab = Tab::Editor;
         }
     }
@@ -2086,7 +2645,7 @@ impl Workbench {
         if ui
             .add_enabled(
                 self.current_compilation()
-                    && !self.capability_path.is_empty()
+                    && !self.active_tab().capability_path.is_empty()
                     && !self.trace_path.is_empty(),
                 egui::Button::new("Replay trace & compare final state"),
             )
@@ -2094,13 +2653,21 @@ impl Workbench {
         {
             match self.invocation() {
                 Ok(params) => {
-                    self.request("jarvis.trace.replay", json!({"path":self.trace_path,"capability_path":self.capability_path,"inputs":params["inputs"]}), "");
+                    let capability_path = self.active_tab().capability_path.clone();
+                    self.request("jarvis.trace.replay", json!({"path":self.trace_path,"capability_path":capability_path,"inputs":params["inputs"]}), "");
                 }
                 Err(error) => self.error = error,
             }
         }
         json_view(ui, &self.trace);
     }
+}
+
+fn is_tab_scoped(op: &str) -> bool {
+    matches!(
+        op,
+        "jarvis.capability.read" | "jarvis.capability.compile" | "jarvis.anchor.create"
+    )
 }
 
 fn run_status(run: &RunSnapshot) -> String {
@@ -2226,6 +2793,7 @@ mod tests {
             source: None,
             cursor: 0,
             run_binding: None,
+            tab_id: None,
         }
     }
 
@@ -2234,14 +2802,18 @@ mod tests {
         let (mut app, input, _output) = app();
         let source = include_str!("../../../../examples/balance.json");
         app.tab = Tab::Editor;
-        app.source = source.into();
-        app.compiled_source = source.into();
-        app.capability_path = "balance.json".into();
-        app.compiled_path = app.capability_path.clone();
-        app.digest = "old-compiled-digest".into();
+        {
+            let tab = app.active_tab_mut();
+            tab.source = source.into();
+            tab.baseline = source.into();
+            tab.compiled_source = source.into();
+            tab.capability_path = "balance.json".into();
+            tab.compiled_path = tab.capability_path.clone();
+            tab.digest = "old-compiled-digest".into();
+            tab.capability = Some(serde_json::from_str(source).unwrap());
+            tab.editor = Some(crate::editor::Document::from_compiled_source(source).unwrap());
+        }
         app.notice = "Compiled revision · old-compiled-digest".into();
-        app.capability = Some(serde_json::from_str(source).unwrap());
-        app.editor = Some(crate::editor::Document::from_compiled_source(source).unwrap());
         assert!(app.current_compilation());
         let mut harness = harness(app);
         harness.run_steps(3);
@@ -2262,7 +2834,7 @@ mod tests {
             },
         ));
         harness.run_steps(3);
-        let edited: Value = serde_json::from_str(&harness.state().source).unwrap();
+        let edited: Value = serde_json::from_str(&harness.state().active_tab().source).unwrap();
         assert_eq!(edited["revision"], "2");
         assert_eq!(edited["steps"][0]["input"]["key"], "member_id");
         assert!(!harness.state().current_compilation());
@@ -2274,14 +2846,15 @@ mod tests {
             input.try_recv().is_err(),
             "form editing cannot compile, invoke or approve implicitly"
         );
-        let params = json!({"source":harness.state().source,"register":false});
+        let params = json!({"source":harness.state().active_tab().source,"register":false});
         harness
             .state_mut()
             .request("jarvis.capability.compile", params, "");
         let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
         assert_eq!(request["op"], "jarvis.capability.compile");
         assert_eq!(
-            serde_json::from_str::<Value>(request["params"]["source"].as_str().unwrap()).unwrap()["revision"],
+            serde_json::from_str::<Value>(request["params"]["source"].as_str().unwrap()).unwrap()
+                ["revision"],
             "2"
         );
     }
@@ -2289,7 +2862,7 @@ mod tests {
     #[test]
     fn anchor_creation_cannot_replace_a_changed_editor() {
         let (mut app, _input, _output) = app();
-        app.source = "changed".into();
+        app.active_tab_mut().source = "changed".into();
         let mut request = pending("jarvis.anchor.create", "visual");
         request.source = Some("original".into());
         request.run_binding = Some(app.run_id.clone());
@@ -2297,8 +2870,8 @@ mod tests {
             .apply_result(&request, json!({"visual":{}}))
             .unwrap_err();
         assert!(error.contains("editor changed"));
-        assert_eq!(app.source, "changed");
-        assert!(app.editor.is_none());
+        assert_eq!(app.active_tab().source, "changed");
+        assert!(app.active_tab().editor.is_none());
     }
 
     #[test]
@@ -2560,7 +3133,7 @@ mod tests {
     fn canonical_compiler_error_reaches_editor_without_local_substitution() {
         let (mut app, input, output) = app();
         app.tab = Tab::Editor;
-        app.source = "{\"invalid\":true}".into();
+        app.active_tab_mut().source = "{\"invalid\":true}".into();
         let mut harness = harness(app);
         harness
             .get_by_role_and_label(Role::Button, "Compile")
@@ -2585,7 +3158,7 @@ mod tests {
             .unwrap();
         harness.run_steps(3);
         assert_eq!(
-            harness.state().compiler_error,
+            harness.state().active_tab().compiler_error,
             "E_COMPILE: step save uses output before definition"
         );
         assert!(!harness.state().current_compilation());
@@ -2594,21 +3167,28 @@ mod tests {
     #[test]
     fn changed_path_invalidates_compiled_identity_and_stale_load_is_discarded() {
         let (mut app, _, _) = app();
-        app.capability = Some(serde_json::from_value::<Capability>(json!({"schema_version":1,"id":"test","revision":"1","description":"","parameters":[],"steps":[]})).unwrap());
-        app.source = "original".into();
-        app.compiled_source = "original".into();
-        app.digest = "hash".into();
-        app.capability_path = "/a.json".into();
-        app.compiled_path = "/a.json".into();
+        {
+            let tab = app.active_tab_mut();
+            tab.capability = Some(
+                serde_json::from_value::<Capability>(json!({"schema_version":1,"id":"test","revision":"1","description":"","parameters":[],"steps":[]}))
+                    .unwrap(),
+            );
+            tab.source = "original".into();
+            tab.baseline = "original".into();
+            tab.compiled_source = "original".into();
+            tab.digest = "hash".into();
+            tab.capability_path = "/a.json".into();
+            tab.compiled_path = "/a.json".into();
+        }
         assert!(app.current_compilation());
-        app.capability_path = "/b.json".into();
+        app.active_tab_mut().capability_path = "/b.json".into();
         assert!(!app.current_compilation());
         let response = json!({"source":"replacement","digest":"other","capability":{"schema_version":1,"id":"test","revision":"2","description":"","parameters":[],"steps":[]}});
         assert!(
             app.apply_result(&pending("jarvis.capability.read", "/a.json"), response)
                 .is_err()
         );
-        assert_eq!(app.source, "original");
+        assert_eq!(app.active_tab().source, "original");
     }
 
     #[test]
@@ -2943,5 +3523,623 @@ mod tests {
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
+    }
+
+    fn load_tab_fixture(app: &mut Workbench, path: &str, source: &str) {
+        let tab = app.active_tab_mut();
+        tab.capability_path = path.into();
+        tab.compiled_path = path.into();
+        tab.source = source.into();
+        tab.baseline = source.into();
+        tab.compiled_source = source.into();
+        tab.digest = format!("digest-{path}");
+        tab.capability = Some(serde_json::from_str(source).unwrap());
+        tab.editor = Some(crate::editor::Document::from_compiled_source(source).unwrap());
+        tab.editor_stale = false;
+        tab.editor_error.clear();
+        tab.compiler_error.clear();
+        tab.history.clear();
+    }
+
+    #[test]
+    fn multi_tab_opening_isolates_drafts_reuses_clean_tabs_and_caps_at_16() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.capability.read".into());
+        app.ops.insert("jarvis.catalog.history".into());
+        let balance_src = include_str!("../../../../examples/balance.json");
+        let subaccount_src = include_str!("../../../../examples/create-subaccount.json");
+        app.entries = vec![
+            crate::model::Entry {
+                id: "bank.balance".into(),
+                revision: "1".into(),
+                sha256: "aaa".into(),
+                path: "examples/balance.json".into(),
+                promoted: true,
+                description: "Balance".into(),
+            },
+            crate::model::Entry {
+                id: "bank.create_subaccount".into(),
+                revision: "1".into(),
+                sha256: "bbb".into(),
+                path: "examples/create-subaccount.json".into(),
+                promoted: false,
+                description: "Subaccount".into(),
+            },
+        ];
+        app.tab = Tab::Catalog;
+        let mut harness = harness(app);
+        harness
+            .get_by_role_and_label(Role::Button, "Load balance example")
+            .click();
+        harness.run_steps(3);
+        let req1: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req1["op"], "jarvis.capability.read");
+        assert_eq!(req1["params"]["path"], "examples/balance.json");
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: req1["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({
+                        "source": balance_src,
+                        "digest": "dig-balance",
+                        "capability": serde_json::from_str::<Value>(balance_src).unwrap(),
+                    })),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        assert_eq!(harness.state().tabs.len(), 1);
+        assert!(!harness.state().active_tab().is_dirty());
+
+        // Edit tab 1 so it becomes dirty.
+        let (target_node, target_tree) = harness
+            .get_by_role_and_label(Role::TextInput, "Revision")
+            .accesskit_node()
+            .locate();
+        harness.event(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_node,
+                target_tree,
+                data: Some(egui::accesskit::ActionData::Value("draft-2".into())),
+            },
+        ));
+        harness.run_steps(3);
+        assert!(harness.state().tabs[0].is_dirty());
+        let tab1_source = harness.state().tabs[0].source.clone();
+        let tab1_baseline = harness.state().tabs[0].baseline.clone();
+
+        // Open subaccount example from Catalog; must create tab 2 without modifying tab 1.
+        harness.state_mut().tab = Tab::Catalog;
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Load subaccount example")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().tabs.len(), 2);
+        assert_eq!(harness.state().active_tab, 1);
+        assert_eq!(harness.state().tabs[0].source, tab1_source);
+        assert_eq!(harness.state().tabs[0].baseline, tab1_baseline);
+        let req2: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req2["op"], "jarvis.capability.read");
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: req2["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({
+                        "source": subaccount_src,
+                        "digest": "dig-sub",
+                        "capability": serde_json::from_str::<Value>(subaccount_src).unwrap(),
+                    })),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        assert!(!harness.state().tabs[1].is_dirty());
+
+        // Clicking Open in Catalog for clean subaccount reuses tab 2 instead of duplicating.
+        harness.state_mut().tab = Tab::Catalog;
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Open bank.create_subaccount / 1")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().tabs.len(), 2);
+        assert_eq!(harness.state().active_tab, 1);
+        // Drain history request.
+        let _ = input.try_recv();
+
+        // Opening balance again while tab 1 is dirty creates tab 3 rather than overwriting tab 1.
+        harness.state_mut().tab = Tab::Catalog;
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Load balance example")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().tabs.len(), 3);
+        assert_eq!(harness.state().active_tab, 2);
+        assert_eq!(harness.state().tabs[0].source, tab1_source);
+        let _ = input.try_recv();
+
+        // Discovery review also opens a new tab without modifying tab 1.
+        harness.state_mut().discovery = json!({
+            "capability": { "id": "bank.balance", "revision": "1" }
+        });
+        harness.state_mut().tab = Tab::Discovery;
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Review discovered revision in editor")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().tabs[0].source, tab1_source);
+
+        // Cap at 16 tabs.
+        while harness.state().tabs.len() < crate::draft::MAX_TABS {
+            assert!(harness.state_mut().new_blank_tab().is_some());
+        }
+        assert_eq!(harness.state().tabs.len(), 16);
+        assert!(harness.state_mut().new_blank_tab().is_none());
+        assert!(harness.state().error.contains("Maximum of 16"));
+    }
+
+    #[test]
+    fn dirty_tab_close_and_window_exit_require_confirmation_modal() {
+        let (mut app, _input, _output) = app();
+        let balance_src = include_str!("../../../../examples/balance.json");
+        let subaccount_src = include_str!("../../../../examples/create-subaccount.json");
+        app.tab = Tab::Editor;
+        load_tab_fixture(&mut app, "examples/balance.json", balance_src);
+        assert!(app.new_blank_tab().is_some());
+        load_tab_fixture(&mut app, "examples/create-subaccount.json", subaccount_src);
+        let before = app.active_tab().source.clone();
+        let mut parsed: Value = serde_json::from_str(&before).unwrap();
+        parsed["revision"] = json!("dirty-99");
+        let after = serde_json::to_string_pretty(&parsed).unwrap();
+        app.active_tab_mut().apply_raw_json_edit(before, after);
+        assert!(!app.tabs[0].is_dirty());
+        assert!(app.tabs[1].is_dirty());
+
+        let mut harness = harness(app);
+        harness.run_steps(3);
+
+        // Closing clean tab 0 closes immediately without a confirmation modal.
+        let clean_title = harness.state().tabs[0].title();
+        harness
+            .get_by_role_and_label(Role::Button, &format!("Close {clean_title}"))
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().tabs.len(), 1);
+        assert!(harness.state().pending_close.is_none());
+
+        // Closing dirty remaining tab opens confirmation modal.
+        let dirty_title = harness.state().tabs[0].title();
+        harness
+            .get_by_role_and_label(Role::Button, &format!("Close {dirty_title}"))
+            .click();
+        harness.run_steps(3);
+        assert!(harness.state().pending_close.is_some());
+        assert!(harness.query_by_label("Keep editing").is_some());
+        assert!(harness.query_by_label("Discard changes").is_some());
+
+        // Keep editing preserves dirty tab.
+        harness
+            .get_by_role_and_label(Role::Button, "Keep editing")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.state().pending_close.is_none());
+        assert!(harness.state().active_tab().is_dirty());
+
+        // Window close request with dirty tab cancels close and opens modal.
+        harness
+            .input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().pending_close,
+            Some(super::PendingClose::Window)
+        );
+        assert!(!harness.state().allow_close);
+
+        // Confirming discard on window close allows exit.
+        harness
+            .get_by_role_and_label(Role::Button, "Discard changes")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().allow_close);
+    }
+
+    #[test]
+    fn per_tab_typed_command_undo_redo_and_revert_across_all_edit_types() {
+        let (mut app, _input, _output) = app();
+        let balance_src = include_str!("../../../../examples/balance.json");
+        let subaccount_src = include_str!("../../../../examples/create-subaccount.json");
+        app.tab = Tab::Editor;
+        app.run_id = "run-1".into();
+        load_tab_fixture(&mut app, "examples/balance.json", balance_src);
+        let tab1_id = app.active_tab().id;
+        assert!(app.new_blank_tab().is_some());
+        load_tab_fixture(&mut app, "examples/create-subaccount.json", subaccount_src);
+        let tab2_baseline = app.active_tab().source.clone();
+        app.active_tab = 0;
+
+        let mut harness = harness(app);
+        harness.run_steps(3);
+
+        // 1. Structured form edit on tab 1.
+        let (target_node, target_tree) = harness
+            .get_by_role_and_label(Role::TextInput, "Revision")
+            .accesskit_node()
+            .locate();
+        harness.event(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_node,
+                target_tree,
+                data: Some(egui::accesskit::ActionData::Value("2".into())),
+            },
+        ));
+        harness.run_steps(3);
+        let after_structured = harness.state().tabs[0].source.clone();
+        assert_eq!(
+            serde_json::from_str::<Value>(&after_structured).unwrap()["revision"],
+            "2"
+        );
+
+        // 2. Visual anchor insertion on tab 1.
+        let mut anchor_req = pending("jarvis.anchor.create", "confirm_icon");
+        anchor_req.tab_id = Some(tab1_id);
+        anchor_req.run_binding = Some("run-1".into());
+        anchor_req.source = Some(after_structured.clone());
+        let anchor_val = json!({
+            "visual": {
+                "png_base64": "AAAA",
+                "sha256": "a".repeat(64),
+                "width": 16,
+                "height": 16,
+                "frame_width": 64,
+                "frame_height": 64,
+                "window_width": 64.0,
+                "window_height": 64.0,
+                "scale": 1.0,
+                "search": { "x": 0, "y": 0, "width": 32, "height": 32 },
+                "click": { "x": 8, "y": 8 }
+            }
+        });
+        harness
+            .state_mut()
+            .apply_result(&anchor_req, anchor_val)
+            .unwrap();
+        let after_anchor = harness.state().tabs[0].source.clone();
+        assert!(after_anchor.contains("confirm_icon"));
+
+        // 3. Raw JSON patch on tab 1.
+        let after_raw = after_anchor.replace("\"revision\": \"2\"", "\"revision\": \"3\"");
+        harness
+            .state_mut()
+            .active_tab_mut()
+            .apply_raw_json_edit(after_anchor.clone(), after_raw.clone());
+        harness.run_steps(2);
+        assert_eq!(
+            serde_json::from_str::<Value>(&harness.state().tabs[0].source).unwrap()["revision"],
+            "3"
+        );
+
+        // 4. Revert to baseline via toolbar button.
+        harness
+            .get_by_role_and_label(Role::Button, "Revert to baseline")
+            .click();
+        harness.run_steps(3);
+        assert!(!harness.state().tabs[0].is_dirty());
+        assert_eq!(harness.state().tabs[0].source, balance_src);
+
+        // Ctrl+Z undoes Revert to baseline -> back to raw JSON revision 3.
+        let press_key = |h: &mut Harness<'static, Workbench>, modifiers: egui::Modifiers| {
+            h.event(egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            h.run_steps(2);
+        };
+        press_key(&mut harness, egui::Modifiers::CTRL);
+        assert_eq!(harness.state().tabs[0].source, after_raw);
+
+        // Ctrl+Z undoes raw JSON -> back to anchor.
+        press_key(&mut harness, egui::Modifiers::CTRL);
+        assert_eq!(harness.state().tabs[0].source, after_anchor);
+
+        // Ctrl+Z undoes visual anchor -> back to structured edit.
+        press_key(&mut harness, egui::Modifiers::CTRL);
+        assert_eq!(harness.state().tabs[0].source, after_structured);
+        assert!(!harness.state().tabs[0].source.contains("confirm_icon"));
+
+        // Ctrl+Z undoes structured edit -> back to baseline.
+        press_key(&mut harness, egui::Modifiers::CTRL);
+        assert_eq!(harness.state().tabs[0].source, balance_src);
+
+        // Ctrl+Shift+Z redoes structured edit.
+        press_key(
+            &mut harness,
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+        );
+        assert_eq!(harness.state().tabs[0].source, after_structured);
+
+        // Tab 2 remained completely isolated.
+        assert_eq!(harness.state().tabs[1].source, tab2_baseline);
+        assert!(!harness.state().tabs[1].history.can_undo());
+    }
+
+    #[test]
+    fn invalid_raw_json_keeps_structured_forms_readonly_stale_and_resyncs_on_fix() {
+        let (mut app, _input, _output) = app();
+        let balance_src = include_str!("../../../../examples/balance.json");
+        app.tab = Tab::Editor;
+        load_tab_fixture(&mut app, "examples/balance.json", balance_src);
+
+        // Introduce invalid JSON syntax.
+        let before = app.active_tab().source.clone();
+        app.active_tab_mut()
+            .apply_raw_json_edit(before, "{ invalid json".into());
+        assert!(app.active_tab().editor.is_some());
+        assert!(app.active_tab().editor_stale);
+        assert!(!app.active_tab().editor_error.is_empty());
+
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        // Structured form remains visible in read-only disabled mode.
+        assert!(
+            harness
+                .get_by_role_and_label(Role::TextInput, "Revision")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        // Fix raw JSON with updated revision -> resyncs Document and exits stale mode.
+        let fixed = balance_src.replace("\"revision\": \"1\"", "\"revision\": \"7\"");
+        let stale_src = harness.state().active_tab().source.clone();
+        harness
+            .state_mut()
+            .active_tab_mut()
+            .apply_raw_json_edit(stale_src, fixed);
+        harness.run_steps(3);
+        assert!(!harness.state().active_tab().editor_stale);
+        assert!(harness.state().active_tab().editor_error.is_empty());
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::TextInput, "Revision")
+                .accesskit_node()
+                .is_disabled()
+        );
+    }
+
+    #[test]
+    fn async_compile_and_anchor_replies_bind_strictly_to_originating_tab_and_discard_closed() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.anchor.create".into());
+        let balance_src = include_str!("../../../../examples/balance.json");
+        let subaccount_src = include_str!("../../../../examples/create-subaccount.json");
+        app.tab = Tab::Editor;
+        app.run_id = "run-1".into();
+        load_tab_fixture(&mut app, "examples/balance.json", balance_src);
+        let tab1_id = app.active_tab().id;
+        app.active_tab_mut().digest.clear();
+        assert!(app.new_blank_tab().is_some());
+        load_tab_fixture(&mut app, "examples/create-subaccount.json", subaccount_src);
+        let tab2_id = app.active_tab().id;
+        let tab2_source_before = app.active_tab().source.clone();
+
+        // Issue compile for tab 1 while tab 2 is active.
+        assert!(app.request_for_tab(
+            "jarvis.capability.compile",
+            json!({"source": balance_src, "register": false}),
+            "",
+            Some(tab1_id),
+        ));
+        let req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(app.active_tab, 1);
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: req["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({
+                        "digest": "compiled-tab-1-sha",
+                        "capability": serde_json::from_str::<Value>(balance_src).unwrap(),
+                    })),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        app.poll(&egui::Context::default());
+        assert_eq!(app.tab_by_id(tab1_id).unwrap().digest, "compiled-tab-1-sha");
+        assert_eq!(
+            app.tab_by_id(tab2_id).unwrap().digest,
+            "digest-examples/create-subaccount.json"
+        );
+
+        // Issue anchor creation for tab 1 while tab 2 is active.
+        assert!(app.request_for_tab(
+            "jarvis.anchor.create",
+            json!({"run_id": "run-1"}),
+            "tab1_anchor",
+            Some(tab1_id),
+        ));
+        let anchor_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: anchor_req["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({
+                        "visual": {
+                            "png_base64": "AAAA",
+                            "sha256": "b".repeat(64),
+                            "width": 16,
+                            "height": 16,
+                            "frame_width": 64,
+                            "frame_height": 64,
+                            "window_width": 64.0,
+                            "window_height": 64.0,
+                            "scale": 1.0,
+                            "search": { "x": 0, "y": 0, "width": 32, "height": 32 },
+                            "click": { "x": 8, "y": 8 }
+                        }
+                    })),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        app.poll(&egui::Context::default());
+        assert!(app.tab_by_id(tab1_id).unwrap().source.contains("tab1_anchor"));
+        assert_eq!(app.tab_by_id(tab2_id).unwrap().source, tab2_source_before);
+
+        // Issue compile for tab 2, then close tab 2 before the reply arrives.
+        assert!(app.request_for_tab(
+            "jarvis.capability.compile",
+            json!({"source": subaccount_src, "register": false}),
+            "",
+            Some(tab2_id),
+        ));
+        let req2: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        app.close_tab(tab2_id);
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: req2["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({
+                        "digest": "stale-closed-tab-sha",
+                        "capability": serde_json::from_str::<Value>(subaccount_src).unwrap(),
+                    })),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        app.poll(&egui::Context::default());
+        assert!(app.error.is_empty());
+        assert_eq!(app.tab_by_id(tab1_id).unwrap().digest, "compiled-tab-1-sha");
+    }
+
+    #[test]
+    fn autosave_and_startup_recovery_never_persist_sensitive_inputs_or_api_keys() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "jarvis-workbench-recovery-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+
+        let balance_src = include_str!("../../../../examples/balance.json");
+        let edited_src = balance_src.replace("\"revision\": \"1\"", "\"revision\": \"unsaved-42\"");
+
+        {
+            let (backend, _input, _output) = Backend::test_pair();
+            let mut app = Workbench::new(
+                backend,
+                PathBuf::from("unused-test-backend"),
+                temp_root.clone(),
+            );
+            app.key = "super-secret-api-key-999".into();
+            load_tab_fixture(&mut app, "examples/balance.json", balance_src);
+            app.active_tab_mut().contract_path = "scenarios/balance-m1001.contract.json".into();
+            app.active_tab_mut().inputs = vec![
+                Input {
+                    parameter: Parameter {
+                        name: "member_id".into(),
+                        kind: "string".into(),
+                        sensitive: true,
+                    },
+                    text: "SENSITIVE-MEMBER-SECRET".into(),
+                    currency: "USD".into(),
+                    boolean: false,
+                },
+                Input {
+                    parameter: Parameter {
+                        name: "subaccount_name".into(),
+                        kind: "string".into(),
+                        sensitive: false,
+                    },
+                    text: "Travel".into(),
+                    currency: "USD".into(),
+                    boolean: false,
+                },
+            ];
+            app.active_tab_mut()
+                .apply_raw_json_edit(balance_src.into(), edited_src.clone());
+            app.mark_autosave_dirty();
+            app.flush_autosave();
+        }
+
+        // Verify disk contents never contain API key or sensitive parameter value.
+        let disk_path = crate::recovery::recovery_file(&temp_root);
+        let raw_disk = std::fs::read_to_string(&disk_path).unwrap();
+        assert!(raw_disk.contains("unsaved-42"));
+        assert!(raw_disk.contains("Travel"));
+        assert!(!raw_disk.contains("super-secret-api-key-999"));
+        assert!(!raw_disk.contains("SENSITIVE-MEMBER-SECRET"));
+
+        // Reopen Workbench and restore drafts via startup banner.
+        let (backend, _input, _output) = Backend::test_pair();
+        let mut reopened = Workbench::new(
+            backend,
+            PathBuf::from("unused-test-backend"),
+            temp_root.clone(),
+        );
+        reopened.pending.clear();
+        reopened.ready = true;
+        reopened.next_poll = Instant::now() + Duration::from_secs(600);
+        assert_eq!(reopened.recoverable_drafts.len(), 1);
+
+        let mut harness = harness(reopened);
+        harness.run_steps(3);
+        harness
+            .get_by_role_and_label(Role::Button, "Restore drafts")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.state().recoverable_drafts.is_empty());
+        assert_eq!(harness.state().active_tab().source, edited_src);
+        assert!(harness.state().active_tab().is_dirty());
+        assert_eq!(
+            harness.state().active_tab().capability_path,
+            "examples/balance.json"
+        );
+        assert!(
+            harness
+                .state()
+                .active_tab()
+                .inputs
+                .iter()
+                .any(|i| i.parameter.name == "subaccount_name" && i.text == "Travel")
+        );
+        assert!(
+            !harness
+                .state()
+                .active_tab()
+                .inputs
+                .iter()
+                .any(|i| i.text == "SENSITIVE-MEMBER-SECRET")
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

@@ -228,6 +228,10 @@ struct Limits {
 }
 
 impl Document {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn insert_visual(&mut self, key: &str, visual: VisualAnchor) -> Result<(), String> {
         if key.is_empty()
             || key.len() > 96
