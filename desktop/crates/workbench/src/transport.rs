@@ -301,7 +301,7 @@ fn frame_observation(result: &Value) -> Option<&Value> {
     }
 }
 
-pub fn decode_frame(observation: &Observation) -> Result<Frame, String> {
+fn decode_frame(observation: &Observation) -> Result<Frame, String> {
     let shot = &observation.screenshot;
     if !observation.complete
         || observation.observation_id.is_empty()
