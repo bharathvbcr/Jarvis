@@ -589,12 +589,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn supervisor_records_nonzero_child_exit_code_on_disconnect() {
+        use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
-        let backend = Backend::spawn(
-            std::path::Path::new("/bin/false"),
-            std::path::Path::new("/tmp"),
-        )
-        .unwrap();
+
+        let dir =
+            std::env::temp_dir().join(format!("jarvis-transport-exit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("exit-1.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let backend = Backend::spawn(&script, &dir).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         let message = loop {
             assert!(
@@ -603,7 +611,7 @@ mod tests {
             );
             match backend.poll() {
                 Ok(super::Message::Disconnected(msg)) => break msg,
-                Ok(super::Message::Reply { .. }) => panic!("unexpected reply from /bin/false"),
+                Ok(super::Message::Reply { .. }) => panic!("unexpected reply from exiting backend"),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -617,6 +625,7 @@ mod tests {
         assert!(message.contains("jarvis logs --tail 50"));
         drop(backend);
         super::finish_shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
