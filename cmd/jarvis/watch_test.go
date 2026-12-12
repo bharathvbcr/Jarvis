@@ -28,6 +28,7 @@ type fakeHost struct {
 	finished       bool
 	finalPhase     workflow.Phase
 	controls       []computer.Control
+	actSpecs       []string
 }
 
 func view(phase workflow.Phase, epoch uint64, action, observation string) app.RunView {
@@ -90,7 +91,10 @@ func (f *fakeHost) Handback(context.Context, string) error {
 	f.record(computer.Control{Kind: "handback"})
 	return nil
 }
-func (f *fakeHost) ActHuman(context.Context, string, string) error {
+func (f *fakeHost) ActHuman(_ context.Context, _ string, spec string) error {
+	f.mu.Lock()
+	f.actSpecs = append(f.actSpecs, spec)
+	f.mu.Unlock()
 	f.record(computer.Control{Kind: "act"})
 	return nil
 }
@@ -222,5 +226,164 @@ func TestGateKeysOfDifferentGatesDiffer(t *testing.T) {
 	b := view(workflow.AwaitingApproval, 2, "a", "1")
 	if gateKey(a) == gateKey(b) {
 		t.Fatalf("two gates share the key %q", gateKey(a))
+	}
+}
+
+func TestInteractiveGatePromptIncludesStepTargetAndMatchContext(t *testing.T) {
+	v := view(workflow.AwaitingApproval, 5, "act-submit", "obs-12")
+	v.Controller = "agent"
+	v.State.Reason = "external side effect"
+	v.State.StepIndex = 1
+	v.Capability = workflow.Capability{
+		Steps: []workflow.Step{
+			{ID: "fill_amount", Kind: "type", Target: "amount_input"},
+			{ID: "submit_transfer", Kind: "press", Effect: "external", Target: "submit_btn"},
+		},
+		Targets: map[string]workflow.Selector{
+			"submit_btn": {
+				Role:       "button",
+				Name:       "Submit Transfer",
+				Identifier: "btn-submit",
+			},
+		},
+	}
+	v.Matching = &computer.MatchDiagnostics{
+		Confidence:      "high",
+		ExactMatches:    1,
+		TotalCandidates: 3,
+		Candidates: []computer.MatchCandidate{
+			{NodeID: "n1", Role: "button", Name: "Submit Transfer"},
+			{NodeID: "n2", Role: "button", Name: "Cancel"},
+		},
+	}
+
+	h := &fakeHost{finishOnCancel: true, views: []app.RunView{v}}
+	input := make(chan string, 1)
+	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Send cancel after the gate has been prompted.
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		input <- "cancel"
+	}()
+
+	if err := watchRun(ctx, h, "run-1", watchOptions{
+		lines:       input,
+		stdinTTY:    true,
+		stdout:      &stdout,
+		stderr:      &stderr,
+		poll:        2 * time.Millisecond,
+		cancelGrace: time.Second,
+	}); err != nil {
+		t.Fatalf("watchRun: %v", err)
+	}
+
+	got := stderr.String()
+	for _, want := range []string{
+		"awaiting_approval: action=act-submit observation=obs-12 epoch=5 controller=agent reason=external side effect",
+		"step: id=submit_transfer kind=press effect=external target=submit_btn",
+		`target: role=button name="Submit Transfer" identifier=btn-submit`,
+		`match: confidence=high exact=1 candidates=3 top_role=button top_name="Submit Transfer"`,
+		"Type approve, deny, cancel, pause, takeover, act <kind name>, handback, refresh, focus, or resume.",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("gate prompt missing %q\ngot:\n%s", want, got)
+		}
+	}
+}
+
+func TestFormatGatePromptFallbackWhenMetadataMissing(t *testing.T) {
+	t.Run("out_of_range_step_and_nil_matching", func(t *testing.T) {
+		v := view(workflow.AwaitingApproval, 2, "act-1", "obs-1")
+		v.Controller = "agent"
+		v.State.Reason = "approval required"
+		v.State.StepIndex = 99
+		v.Capability.Steps = []workflow.Step{{ID: "only_step", Kind: "press"}}
+
+		got := formatGatePrompt(v)
+		wantHeader := "awaiting_approval: action=act-1 observation=obs-1 epoch=2 controller=agent reason=approval required\n"
+		wantHelp := "Type approve, deny, cancel, pause, takeover, act <kind name>, handback, refresh, focus, or resume.\n"
+		if got != wantHeader+wantHelp {
+			t.Fatalf("unexpected fallback prompt:\ngot:\n%s\nwant:\n%s", got, wantHeader+wantHelp)
+		}
+	})
+
+	t.Run("negative_step_index", func(t *testing.T) {
+		v := view(workflow.Paused, 1, "", "obs-0")
+		v.State.StepIndex = -1
+		v.Capability.Steps = []workflow.Step{{ID: "s1", Kind: "press", Target: "t1"}}
+
+		got := formatGatePrompt(v)
+		if strings.Contains(got, "step:") || strings.Contains(got, "target:") || strings.Contains(got, "match:") {
+			t.Fatalf("negative StepIndex should omit step/target/match lines; got:\n%s", got)
+		}
+	})
+
+	t.Run("missing_target_and_empty_candidates", func(t *testing.T) {
+		v := view(workflow.AwaitingApproval, 3, "act-2", "obs-2")
+		v.State.StepIndex = 0
+		v.Capability = workflow.Capability{
+			Steps:   []workflow.Step{{ID: "click_ok", Kind: "press", Target: "missing_target"}},
+			Targets: map[string]workflow.Selector{},
+		}
+		v.Matching = &computer.MatchDiagnostics{
+			Confidence:      "none",
+			ExactMatches:    0,
+			TotalCandidates: 0,
+			Candidates:      nil,
+		}
+
+		got := formatGatePrompt(v)
+		if !strings.Contains(got, "step: id=click_ok kind=press target=missing_target") {
+			t.Errorf("expected step line in prompt; got:\n%s", got)
+		}
+		if strings.Contains(got, "target:") {
+			t.Errorf("missing target key should omit target line; got:\n%s", got)
+		}
+		if !strings.Contains(got, "match: confidence=none exact=0 candidates=0") {
+			t.Errorf("expected match line without top candidate; got:\n%s", got)
+		}
+		if strings.Contains(got, "top_role=") || strings.Contains(got, "top_name=") {
+			t.Errorf("empty candidates should omit top candidate fields; got:\n%s", got)
+		}
+	})
+}
+
+func TestOperatorLineIgnoresBlankLines(t *testing.T) {
+	h, stderr := operatorRun(t, true, "", "   ", "\t", "cancel")
+	if got := strings.Join(h.kinds(), ","); got != "cancel" {
+		t.Fatalf("controls = %q, want only cancel", got)
+	}
+	if strings.Contains(stderr, "unknown command") || strings.Contains(stderr, "act needs") {
+		t.Fatalf("blank lines should not emit errors; got:\n%s", stderr)
+	}
+}
+
+func TestOperatorLineValidatesActSpec(t *testing.T) {
+	h, stderr := operatorRun(t, true, "act", "act   ", "ACT", "act press Submit", "cancel")
+	if got := strings.Join(h.kinds(), ","); got != "act,cancel" {
+		t.Fatalf("controls = %q, want act,cancel", got)
+	}
+	if len(h.actSpecs) != 1 || h.actSpecs[0] != "press Submit" {
+		t.Fatalf("actSpecs = %v, want [press Submit]", h.actSpecs)
+	}
+	if got := strings.Count(stderr, "act needs a spec"); got != 3 {
+		t.Fatalf("expected 3 act usage messages on stderr, got %d:\n%s", got, stderr)
+	}
+}
+
+func TestOperatorLineRejectsMistypedCommands(t *testing.T) {
+	h, stderr := operatorRun(t, true, "y", "yes", "aprove", "cancel")
+	if got := strings.Join(h.kinds(), ","); got != "cancel" {
+		t.Fatalf("mistyped commands sent controls %q, want only cancel", got)
+	}
+	const validList = "use approve, deny, cancel, pause, resume, refresh, focus, takeover, handback, act or assist"
+	for _, bad := range []string{"y", "yes", "aprove"} {
+		want := `unknown command "` + bad + `"; ` + validList
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr missing %q\ngot:\n%s", want, stderr)
+		}
 	}
 }
