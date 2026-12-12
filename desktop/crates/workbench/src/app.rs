@@ -8,12 +8,45 @@ use eframe::egui;
 use jarvis_desktop_ui::editable_text;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 const MAX_RECORDS: usize = 4096;
+const MAX_EXPIRED_REQUESTS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpClass {
+    ReadOnly,
+    BackgroundJob,
+    Mutating,
+}
+
+fn classify_op(op: &str) -> OpClass {
+    match op {
+        "jarvis.catalog.list"
+        | "jarvis.catalog.history"
+        | "jarvis.capability.read"
+        | "jarvis.run.list"
+        | "jarvis.run.get"
+        | "jarvis.discovery.get"
+        | "jarvis.intervention.list"
+        | "jarvis.inputs.list-keys"
+        | "jarvis.inputs.get"
+        | "jarvis.job.get"
+        | "jarvis.job.cancel"
+        | "jarvis.trace.load"
+        | "jarvis.trace.replay"
+        | "jarvis.codegen" => OpClass::ReadOnly,
+        "jarvis.doctor"
+        | "jarvis.evidence.verify"
+        | "jarvis.frame.get"
+        | "jarvis.evidence.export"
+        | "jarvis.anchor.create" => OpClass::BackgroundJob,
+        _ => OpClass::Mutating,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -58,6 +91,7 @@ pub struct Workbench {
     ops: BTreeSet<String>,
     next: u64,
     pending: BTreeMap<String, Pending>,
+    expired_requests: VecDeque<String>,
     jobs: BTreeMap<String, Job>,
     tab: Tab,
     notice: String,
@@ -132,6 +166,7 @@ impl Workbench {
             ops: BTreeSet::new(),
             next: 0,
             pending: BTreeMap::new(),
+            expired_requests: VecDeque::new(),
             jobs: BTreeMap::new(),
             tab: Tab::Catalog,
             notice: "Connecting to the local backend…".into(),
@@ -214,12 +249,100 @@ impl Workbench {
             || self.jobs.values().any(|job| job.original.op == op)
     }
 
+    fn record_expired_request(&mut self, id: String) {
+        if self.expired_requests.iter().any(|existing| existing == &id) {
+            return;
+        }
+        if self.expired_requests.len() >= MAX_EXPIRED_REQUESTS {
+            self.expired_requests.pop_front();
+        }
+        self.expired_requests.push_back(id);
+    }
+
+    fn reset_session_state(&mut self) {
+        self.ready = false;
+        self.ops.clear();
+        self.pending.clear();
+        self.expired_requests.clear();
+        self.jobs.clear();
+        self.run_assisted = false;
+        self.run_id.clear();
+        self.run = None;
+        self.run_list = RunList::default();
+        self.run_list_updated = None;
+        self.next_list_poll = Instant::now();
+        self.snapshot_valid = false;
+        self.records.clear();
+        self.total_records = 0;
+        self.selected_record = None;
+        self.next_poll = Instant::now();
+        self.control_pending = None;
+        self.selected_node.clear();
+        self.human_text.clear();
+        self.displayed_observation = None;
+        self.texture = None;
+        self.image_error.clear();
+        self.doctor = Value::Null;
+        self.evidence = Value::Null;
+        self.discovery_id.clear();
+        self.discovery = Value::Null;
+        self.discovery_finished = true;
+    }
+
+    fn reconnect_backend(&mut self) {
+        self.reset_session_state();
+        match Backend::spawn(&self.backend_path, &self.root) {
+            Ok(backend) => {
+                self.backend = backend;
+                self.notice = "Connecting to the local backend…".into();
+                self.request("hello", json!({"protocol":1,"host":"jarvis-workbench"}), "");
+            }
+            Err(error) => self.error = error,
+        }
+    }
+
+    fn cancel_job(&mut self, job_id: &str, timed_out: bool) {
+        let Some(job) = self.jobs.remove(job_id) else {
+            return;
+        };
+        let stale_polls: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.op == "jarvis.job.get" && p.subject == job_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for req_id in stale_polls {
+            self.pending.remove(&req_id);
+            self.record_expired_request(req_id);
+        }
+        if self.ready && self.ops.contains("jarvis.job.cancel") {
+            let sent = self.request("jarvis.job.cancel", json!({"id": job_id}), job_id);
+            if sent {
+                self.notice = if timed_out {
+                    format!(
+                        "{} exceeded its 45s deadline; cancellation requested.",
+                        job.original.op
+                    )
+                } else {
+                    format!("Cancelling {}…", job.original.op)
+                };
+            }
+        }
+    }
+
     fn request(&mut self, op: &str, params: Value, subject: &str) -> bool {
         if op != "hello" && (!self.ready || !self.ops.contains(op)) {
             self.error = format!("The connected backend does not advertise {op}.");
             return false;
         }
-        if self.pending.len() >= MAX_PENDING || self.busy(op) {
+        let duplicate = if op == "jarvis.job.cancel" {
+            self.pending
+                .values()
+                .any(|p| p.op == op && p.subject == subject)
+        } else {
+            self.busy(op)
+        };
+        if self.pending.len() >= MAX_PENDING || duplicate {
             self.error = "A matching request is already pending or the queue is full.".into();
             return false;
         }
@@ -254,6 +377,7 @@ impl Workbench {
                         | "jarvis.run.list"
                         | "jarvis.discovery.get"
                         | "jarvis.job.get"
+                        | "jarvis.job.cancel"
                 ) {
                     self.error.clear();
                 }
@@ -277,6 +401,7 @@ impl Workbench {
                 Ok(Message::Disconnected(error)) => {
                     self.ready = false;
                     self.pending.clear();
+                    self.expired_requests.clear();
                     self.jobs.clear();
                     self.error = error;
                 }
@@ -287,25 +412,62 @@ impl Workbench {
                     }
                     self.ready = false;
                     self.pending.clear();
+                    self.expired_requests.clear();
                     self.jobs.clear();
                     break;
                 }
             }
         }
-        if self
-            .pending
-            .values()
-            .any(|p| p.sent.elapsed() > Duration::from_secs(30))
-            || self
-                .jobs
-                .values()
-                .any(|job| job.original.sent.elapsed() > Duration::from_secs(45))
-        {
+        let mutating_timeout = self.pending.values().any(|p| {
+            classify_op(&p.op) == OpClass::Mutating && p.sent.elapsed() > Duration::from_secs(30)
+        });
+        if mutating_timeout {
             self.backend.stop();
             self.ready = false;
             self.pending.clear();
+            self.expired_requests.clear();
             self.jobs.clear();
-            self.error = "Backend request or job exceeded its deadline. Connection stopped; no operation was retried. Reconcile the run before starting another.".into();
+            self.error = "Backend request exceeded its deadline. Connection stopped; no operation was retried. Reconcile the run before starting another.".into();
+        } else {
+            let expired_ids: Vec<(String, String)> = self
+                .pending
+                .iter()
+                .filter(|(_, p)| {
+                    classify_op(&p.op) != OpClass::Mutating
+                        && p.sent.elapsed() > Duration::from_secs(30)
+                })
+                .map(|(id, p)| (id.clone(), p.op.clone()))
+                .collect();
+            for (id, op) in expired_ids {
+                self.pending.remove(&id);
+                self.record_expired_request(id);
+                if op == "jarvis.run.get" {
+                    self.snapshot_valid = false;
+                }
+                self.error = format!(
+                    "Request {op} exceeded its 30s deadline and was expired locally; backend remains connected."
+                );
+            }
+            let expired_jobs: Vec<String> = self
+                .jobs
+                .iter()
+                .filter(|(_, job)| job.original.sent.elapsed() > Duration::from_secs(45))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !expired_jobs.is_empty() {
+                if self.ready && self.ops.contains("jarvis.job.cancel") {
+                    for job_id in expired_jobs {
+                        self.cancel_job(&job_id, true);
+                    }
+                } else {
+                    self.backend.stop();
+                    self.ready = false;
+                    self.pending.clear();
+                    self.expired_requests.clear();
+                    self.jobs.clear();
+                    self.error = "Backend job exceeded its deadline. Connection stopped; no operation was retried. Reconcile the run before starting another.".into();
+                }
+            }
         }
         if self.ready && !self.busy("jarvis.job.get") {
             let due = self
@@ -363,6 +525,14 @@ impl Workbench {
         image_error: Option<String>,
     ) {
         let Some(pending) = self.pending.remove(&response.id) else {
+            if let Some(pos) = self
+                .expired_requests
+                .iter()
+                .position(|id| id == &response.id)
+            {
+                self.expired_requests.remove(pos);
+                return;
+            }
             self.error = "Received an uncorrelated backend response; connection stopped.".into();
             self.backend.stop();
             self.ready = false;
@@ -382,7 +552,7 @@ impl Workbench {
             return;
         }
         if !response.ok {
-            if pending.op == "jarvis.job.get" {
+            if matches!(pending.op.as_str(), "jarvis.job.get" | "jarvis.job.cancel") {
                 self.jobs.remove(&pending.subject);
             }
             if pending.op == "jarvis.run.get" {
@@ -993,6 +1163,11 @@ impl Workbench {
                     self.request("jarvis.catalog.list", json!({}), "");
                 }
             }
+            "jarvis.job.cancel" => {
+                let reply: JobReply = decode(value)?;
+                self.jobs.remove(&reply.job_id);
+                self.notice = format!("{} {}.", reply.operation, reply.status);
+            }
             _ => return Err("Unhandled backend operation response.".into()),
         }
         Ok(())
@@ -1016,28 +1191,40 @@ impl Workbench {
                     self.jobs.len()
                 ));
                 if !self.ready && ui.button("Reconnect backend").clicked() {
-                    match Backend::spawn(&self.backend_path, &self.root) {
-                        Ok(backend) => {
-                            self.backend = backend;
-                            self.pending.clear();
-                            self.jobs.clear();
-                            self.request(
-                                "hello",
-                                json!({"protocol":1,"host":"jarvis-workbench"}),
-                                "",
-                            );
-                        }
-                        Err(error) => self.error = error,
-                    }
+                    self.reconnect_backend();
                 }
             });
             if !self.error.is_empty() {
-                ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &self.error);
+                let mut dismiss = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &self.error);
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(self.error.clone());
+                    }
+                    if ui.small_button("Dismiss").clicked() {
+                        dismiss = true;
+                    }
+                });
+                if dismiss {
+                    self.error.clear();
+                }
             } else {
                 ui.label(&self.notice);
             }
-            for job in self.jobs.values() {
-                ui.small(format!("{} · {}", job.original.op, job.status));
+            let can_cancel = self.ready && self.ops.contains("jarvis.job.cancel");
+            let mut cancel_job_id = None;
+            for (job_id, job) in &self.jobs {
+                ui.push_id(job_id, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.small(format!("{} · {}", job.original.op, job.status));
+                        if can_cancel && ui.small_button("Cancel").clicked() {
+                            cancel_job_id = Some(job_id.clone());
+                        }
+                    });
+                });
+            }
+            if let Some(job_id) = cancel_job_id {
+                self.cancel_job(&job_id, false);
             }
         });
         egui::Panel::left("navigation")
@@ -2147,6 +2334,27 @@ impl Workbench {
             .clicked()
         {
             self.send_key();
+        }
+        ui.separator();
+        ui.heading("Backend stderr (in-memory)");
+        ui.label("Recent backend stderr lines are kept in a bounded in-memory ring buffer (up to 200 lines / 16 KiB) and are never written to disk.");
+        let stderr_lines = self.backend.stderr_lines();
+        if ui
+            .add_enabled(!stderr_lines.is_empty(), egui::Button::new("Copy stderr"))
+            .clicked()
+        {
+            ui.ctx().copy_text(stderr_lines.join("\n"));
+        }
+        if stderr_lines.is_empty() {
+            ui.small("No backend stderr output recorded.");
+        } else {
+            let text = stderr_lines.join("\n");
+            egui::ScrollArea::vertical()
+                .id_salt("backend-stderr")
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    ui.monospace(text);
+                });
         }
     }
 
@@ -3267,6 +3475,7 @@ mod tests {
         app.pending.insert("uncertain".into(), request);
         app.poll(&egui::Context::default());
         assert!(!app.ready);
+        assert!(app.backend.is_stopped());
         assert!(app.pending.is_empty());
         assert!(app.error.contains("no operation was retried"));
         assert!(input.try_recv().is_err());
@@ -3446,5 +3655,193 @@ mod tests {
         harness.run_steps(3);
         assert!(!harness.state().error.contains("secret-delete-leak"));
         assert!(harness.state().error.contains("refused"));
+    }
+
+    #[test]
+    fn job_timeout_issues_cancel_and_keeps_backend_connected() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.job.cancel".into());
+        let mut original = pending("jarvis.evidence.export", "run-1");
+        original.sent = Instant::now() - Duration::from_secs(46);
+        app.resolve_job(original, json!({"job_id":"job-1","status":"pending"}))
+            .unwrap();
+        app.poll(&egui::Context::default());
+        assert!(app.ready);
+        assert!(!app.backend.is_stopped());
+        assert!(app.jobs.is_empty());
+        let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(request["op"], "jarvis.job.cancel");
+        assert_eq!(request["params"], json!({"id":"job-1"}));
+        assert!(input.try_recv().is_err());
+        app.reply(
+            &egui::Context::default(),
+            Response {
+                id: request["id"].as_str().unwrap().into(),
+                ok: true,
+                result: Some(json!({
+                    "job_id": "job-1",
+                    "operation": "jarvis.evidence.export",
+                    "status": "cancelled",
+                    "error": "context canceled"
+                })),
+                error: None,
+            },
+            None,
+            None,
+        );
+        assert!(app.ready);
+        assert!(app.notice.contains("cancelled"));
+    }
+
+    #[test]
+    fn cancel_button_on_job_row_issues_cancel_rpc() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.job.cancel".into());
+        app.resolve_job(
+            pending("jarvis.doctor", ""),
+            json!({"job_id":"job-cancel-1","status":"pending"}),
+        )
+        .unwrap();
+        let mut harness = harness(app);
+        harness
+            .get_by_role_and_label(Role::Button, "Cancel")
+            .click();
+        harness.run_steps(3);
+        let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(request["op"], "jarvis.job.cancel");
+        assert_eq!(request["params"], json!({"id":"job-cancel-1"}));
+        assert!(harness.state().ready);
+        assert!(harness.state().jobs.is_empty());
+    }
+
+    #[test]
+    fn read_only_timeout_expires_only_that_request_and_ignores_late_reply() {
+        let (mut app, _input, _output) = app();
+        let mut stale = pending("jarvis.run.get", "run-1");
+        stale.sent = Instant::now() - Duration::from_secs(31);
+        app.pending.insert("stale-read".into(), stale);
+        app.pending
+            .insert("fresh-read".into(), pending("jarvis.catalog.list", ""));
+        app.poll(&egui::Context::default());
+        assert!(app.ready);
+        assert!(!app.backend.is_stopped());
+        assert!(!app.pending.contains_key("stale-read"));
+        assert!(app.pending.contains_key("fresh-read"));
+        assert!(!app.snapshot_valid);
+        assert!(app.error.contains("jarvis.run.get"));
+
+        // Late reply for the expired read-only request must be discarded without disconnecting.
+        app.reply(
+            &egui::Context::default(),
+            Response {
+                id: "stale-read".into(),
+                ok: true,
+                result: Some(json!({"run_id":"run-1"})),
+                error: None,
+            },
+            None,
+            None,
+        );
+        assert!(app.ready);
+        assert!(!app.backend.is_stopped());
+
+        // Tombstone set stays bounded to MAX_EXPIRED_REQUESTS.
+        for i in 0..100 {
+            app.record_expired_request(format!("expired-{i}"));
+        }
+        assert_eq!(app.expired_requests.len(), super::MAX_EXPIRED_REQUESTS);
+    }
+
+    #[test]
+    fn reconnect_backend_clears_stale_session_state() {
+        let (mut app, _input, _output) = app();
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture(
+            "stale-frame",
+            egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        app.ready = false;
+        app.run_id = "run-stale".into();
+        app.run = Some(snapshot());
+        app.run_list.total_runs = 2;
+        app.run_list_updated = Some(Instant::now());
+        app.snapshot_valid = true;
+        app.records.push(
+            serde_json::from_value(json!({
+                "kind": "step",
+                "action_id": "act-1",
+                "actor": "workflow",
+                "epoch": 3,
+                "reason": "old"
+            }))
+            .unwrap(),
+        );
+        app.total_records = 1;
+        app.selected_record = Some(0);
+        app.displayed_observation = visual_snapshot().observation;
+        app.texture = Some(("obs-14".into(), tex));
+        app.image_error = "old image error".into();
+        app.control_pending = Some((3, 14, "obs-14".into()));
+        app.evidence = json!({"verdict": "passed"});
+        app.doctor = json!({"ok": true});
+        app.discovery_id = "disc-1".into();
+        app.discovery = json!({"status": "running"});
+        app.discovery_finished = false;
+
+        let mut harness = harness(app);
+        harness
+            .get_by_role_and_label(Role::Button, "Reconnect backend")
+            .click();
+        harness.run_steps(3);
+
+        let state = harness.state();
+        assert!(state.run_id.is_empty());
+        assert!(state.run.is_none());
+        assert_eq!(state.run_list.total_runs, 0);
+        assert!(state.run_list_updated.is_none());
+        assert!(!state.snapshot_valid);
+        assert!(state.records.is_empty());
+        assert_eq!(state.total_records, 0);
+        assert!(state.selected_record.is_none());
+        assert!(state.displayed_observation.is_none());
+        assert!(state.texture.is_none());
+        assert!(state.image_error.is_empty());
+        assert!(state.control_pending.is_none());
+        assert!(state.evidence.is_null());
+        assert!(state.doctor.is_null());
+        assert!(state.discovery_id.is_empty());
+        assert!(state.discovery.is_null());
+        assert!(state.discovery_finished);
+    }
+
+    #[test]
+    fn error_banner_renders_copy_and_dismiss_and_diagnostics_shows_stderr() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Diagnostics;
+        app.error = "Simulated backend diagnostic error".into();
+        app.backend.push_test_stderr("stderr diagnostic line 1");
+        let mut harness = harness(app);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Copy")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Dismiss")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Copy stderr")
+                .is_some()
+        );
+        assert!(harness.query_by_label("stderr diagnostic line 1").is_some());
+        harness
+            .get_by_role_and_label(Role::Button, "Dismiss")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.state().error.is_empty());
     }
 }

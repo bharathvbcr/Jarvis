@@ -3,6 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use eframe::egui::ColorImage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -14,7 +15,45 @@ use std::time::{Duration, Instant};
 pub const MAX_PENDING: usize = 8;
 pub const MAX_RESPONSE: usize = 20 * 1024 * 1024;
 pub const MAX_REQUEST: usize = 4 * 1024 * 1024;
+pub const MAX_STDERR_LINES: usize = 200;
+pub const MAX_STDERR_BYTES: usize = 16 * 1024;
+const MAX_STDERR_LINE_BYTES: usize = 1024;
 static SUPERVISORS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+#[derive(Default)]
+struct StderrBuffer {
+    lines: VecDeque<String>,
+    bytes: usize,
+}
+
+impl StderrBuffer {
+    fn push(&mut self, mut line: String) {
+        if line.len() > MAX_STDERR_LINE_BYTES {
+            let mut end = MAX_STDERR_LINE_BYTES;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
+            line.push('…');
+        }
+        let line_len = line.len();
+        while self.lines.len() >= MAX_STDERR_LINES
+            || (!self.lines.is_empty() && self.bytes + line_len > MAX_STDERR_BYTES)
+        {
+            if let Some(removed) = self.lines.pop_front() {
+                self.bytes = self.bytes.saturating_sub(removed.len());
+            }
+        }
+        if line_len <= MAX_STDERR_BYTES {
+            self.bytes += line_len;
+            self.lines.push_back(line);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<String> {
+        self.lines.iter().cloned().collect()
+    }
+}
 
 /// Called after the native event loop returns, so process reaping never blocks
 /// a live UI frame and child processes are not orphaned when main exits.
@@ -73,6 +112,7 @@ pub struct Backend {
     requests: SyncSender<Vec<u8>>,
     messages: Receiver<Message>,
     stop: Arc<AtomicBool>,
+    stderr: Arc<Mutex<StderrBuffer>>,
 }
 
 impl Backend {
@@ -84,7 +124,7 @@ impl Backend {
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Cannot start backend: {e}"))?;
         let Some(mut input) = child.stdin.take() else {
@@ -93,9 +133,17 @@ impl Backend {
         let Some(output) = child.stdout.take() else {
             return Err("Backend stdout is unavailable".into());
         };
+        let Some(stderr_pipe) = child.stderr.take() else {
+            return Err("Backend stderr is unavailable".into());
+        };
         let (requests, incoming) = mpsc::sync_channel::<Vec<u8>>(MAX_PENDING);
         let (outgoing, messages) = mpsc::sync_channel(MAX_PENDING);
         let stop = Arc::new(AtomicBool::new(false));
+        let stderr = Arc::new(Mutex::new(StderrBuffer::default()));
+        let stderr_capture = stderr.clone();
+        std::thread::spawn(move || {
+            read_stderr(stderr_pipe, stderr_capture);
+        });
         let writer_stop = stop.clone();
         std::thread::spawn(move || {
             while !writer_stop.load(Ordering::Acquire) {
@@ -166,6 +214,7 @@ impl Backend {
             requests,
             messages,
             stop,
+            stderr,
         })
     }
 
@@ -197,6 +246,25 @@ impl Backend {
         self.stop.store(true, Ordering::Release);
     }
 
+    pub fn stderr_lines(&self) -> Vec<String> {
+        self.stderr
+            .lock()
+            .map(|guard| guard.snapshot())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn push_test_stderr(&self, line: &str) {
+        if let Ok(mut guard) = self.stderr.lock() {
+            guard.push(line.to_owned());
+        }
+    }
+
     #[cfg(test)]
     pub fn test_pair() -> (Self, Receiver<Vec<u8>>, SyncSender<Message>) {
         let (requests, incoming) = mpsc::sync_channel(MAX_PENDING);
@@ -206,6 +274,7 @@ impl Backend {
                 requests,
                 messages,
                 stop: Arc::new(AtomicBool::new(false)),
+                stderr: Arc::new(Mutex::new(StderrBuffer::default())),
             },
             incoming,
             outgoing,
@@ -216,6 +285,54 @@ impl Backend {
 impl Drop for Backend {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+fn read_stderr(stderr: impl Read, buffer: Arc<Mutex<StderrBuffer>>) {
+    let mut reader = BufReader::new(stderr);
+    let mut current = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &byte in &chunk[..n] {
+                    if byte == b'\n' {
+                        let mut text = String::from_utf8_lossy(&current).into_owned();
+                        if text.ends_with('\r') {
+                            text.pop();
+                        }
+                        if truncated {
+                            text.push('…');
+                        }
+                        if let Ok(mut guard) = buffer.lock() {
+                            guard.push(text);
+                        }
+                        current.clear();
+                        truncated = false;
+                    } else if current.len() < MAX_STDERR_LINE_BYTES {
+                        current.push(byte);
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !current.is_empty() {
+        let mut text = String::from_utf8_lossy(&current).into_owned();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+        if truncated {
+            text.push('…');
+        }
+        if let Ok(mut guard) = buffer.lock() {
+            guard.push(text);
+        }
     }
 }
 
@@ -435,6 +552,87 @@ mod tests {
                 _ => panic!("invalid stream accepted"),
             }
         }
+    }
+
+    #[test]
+    fn stderr_ring_buffer_enforces_line_and_byte_limits() {
+        use super::{MAX_STDERR_BYTES, MAX_STDERR_LINES, StderrBuffer, read_stderr};
+        use std::sync::{Arc, Mutex};
+
+        let buf = Arc::new(Mutex::new(StderrBuffer::default()));
+        let mut data = String::new();
+        for i in 0..250 {
+            data.push_str(&format!("line-{i:03}\n"));
+        }
+        read_stderr(Cursor::new(data.as_bytes()), buf.clone());
+        let lines = buf.lock().unwrap().snapshot();
+        assert_eq!(lines.len(), MAX_STDERR_LINES);
+        assert_eq!(lines.first().unwrap(), "line-050");
+        assert_eq!(lines.last().unwrap(), "line-249");
+
+        // Verify 16 KiB byte cap with long lines.
+        let byte_buf = Arc::new(Mutex::new(StderrBuffer::default()));
+        let mut big = String::new();
+        for i in 0..100 {
+            big.push_str(&format!("entry-{i:03}-{}\n", "x".repeat(500)));
+        }
+        read_stderr(Cursor::new(big.as_bytes()), byte_buf.clone());
+        let captured = byte_buf.lock().unwrap().snapshot();
+        let total_bytes: usize = captured.iter().map(String::len).sum();
+        assert!(total_bytes <= MAX_STDERR_BYTES);
+        assert!(captured.last().unwrap().starts_with("entry-099-"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backend_captures_bounded_stderr_without_blocking_child_process() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("jarvis-stderr-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("emit-stderr.sh");
+        // Emit 300 lines (~120 KiB, well above Linux's 64 KiB pipe buffer) to stderr and exit.
+        let payload = "e".repeat(400);
+        let body = format!(
+            "#!/bin/sh\ni=0\nwhile [ $i -lt 300 ]; do\n  echo \"err-$i-{payload}\" 1>&2\n  i=$((i+1))\ndone\n"
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let backend = Backend::spawn(&script, &dir).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "child process blocked on stderr pipe"
+            );
+            match backend.poll() {
+                Ok(super::Message::Disconnected(_)) => break,
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        // Allow stderr reader thread a brief moment to finish draining EOF.
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        let lines = loop {
+            let lines = backend.stderr_lines();
+            if lines.last().is_some_and(|l| l.starts_with("err-299-"))
+                || Instant::now() >= drain_deadline
+            {
+                break lines;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!lines.is_empty());
+        assert!(lines.len() <= super::MAX_STDERR_LINES);
+        let total_bytes: usize = lines.iter().map(String::len).sum();
+        assert!(total_bytes <= super::MAX_STDERR_BYTES);
+        assert!(lines.last().unwrap().starts_with("err-299-"));
+
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

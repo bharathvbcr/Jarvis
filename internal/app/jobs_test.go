@@ -339,3 +339,193 @@ func TestSlowDoctorDoesNotBlockHostStatusOrCancellation(t *testing.T) {
 		}
 	}
 }
+
+func TestJobsCancelCancelsRunningJobAndPreservesOtherJobs(t *testing.T) {
+	var registry jobRegistry
+	victimStarted := make(chan struct{})
+	victimExited := make(chan struct{})
+	survivorStarted := make(chan struct{})
+	releaseSurvivor := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseSurvivor) }) }
+	defer release()
+
+	victim, err := registry.start(context.Background(), "victim", 5*time.Second, func(ctx context.Context) (json.RawMessage, error) {
+		close(victimStarted)
+		<-ctx.Done()
+		close(victimExited)
+		return nil, ctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	survivor, err := registry.start(context.Background(), "survivor", 5*time.Second, func(ctx context.Context) (json.RawMessage, error) {
+		close(survivorStarted)
+		select {
+		case <-releaseSurvivor:
+			return json.RawMessage(`{"ok":true}`), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	<-victimStarted
+	<-survivorStarted
+
+	if _, err := registry.cancel("short-id"); err == nil {
+		t.Fatal("expected invalid job ID error")
+	}
+	if _, err := registry.cancel(strings.Repeat("0", 32)); err == nil {
+		t.Fatal("expected unknown job error")
+	}
+
+	cancelled, err := registry.cancel(victim.JobID)
+	if err != nil {
+		t.Fatalf("cancel victim: %v", err)
+	}
+	if cancelled.Status != "cancelled" || cancelled.JobID != victim.JobID || cancelled.Operation != "victim" || cancelled.Error == "" || len(cancelled.Result) != 0 {
+		t.Fatalf("unexpected cancelled view: %+v", cancelled)
+	}
+	select {
+	case <-victimExited:
+	case <-time.After(time.Second):
+		t.Fatal("cancelled job worker did not observe context cancellation")
+	}
+	finalVictim := awaitJob(t, &registry, victim.JobID)
+	if finalVictim.Status != "cancelled" || len(finalVictim.Result) != 0 {
+		t.Fatalf("unexpected final victim status: %+v", finalVictim)
+	}
+
+	survivorView, err := registry.get(survivor.JobID)
+	if err != nil || survivorView.Status != "running" {
+		t.Fatalf("other job affected by cancel: %+v %v", survivorView, err)
+	}
+	release()
+	finalSurvivor := awaitJob(t, &registry, survivor.JobID)
+	if finalSurvivor.Status != "succeeded" || string(finalSurvivor.Result) != `{"ok":true}` {
+		t.Fatalf("survivor did not succeed: %+v", finalSurvivor)
+	}
+
+	// Verify cancelling a job reclaims its slot once the worker exits while still enforcing the 16-worker cap.
+	var capRegistry jobRegistry
+	stopAll := make(chan struct{})
+	defer close(stopAll)
+	started := make([]JobView, 0, maxJobs)
+	for range maxJobs {
+		job, err := capRegistry.start(context.Background(), "slot", 5*time.Second, func(ctx context.Context) (json.RawMessage, error) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-stopAll:
+				return json.RawMessage(`{}`), nil
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		started = append(started, job)
+	}
+	if _, err := capRegistry.start(context.Background(), "overflow", time.Second, func(context.Context) (json.RawMessage, error) {
+		return json.RawMessage(`{}`), nil
+	}); err == nil {
+		t.Fatal("17th concurrent job should be rejected")
+	}
+	if _, err := capRegistry.cancel(started[0].JobID); err != nil {
+		t.Fatalf("cancel slot 0: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		capRegistry.mu.Lock()
+		stillRunning := capRegistry.jobs[started[0].JobID].running
+		capRegistry.mu.Unlock()
+		if !stillRunning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cancelled job did not finish and release slot")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	replacement, err := capRegistry.start(context.Background(), "reclaimed", time.Second, func(context.Context) (json.RawMessage, error) {
+		return json.RawMessage(`{"reclaimed":true}`), nil
+	})
+	if err != nil {
+		t.Fatalf("slot not reclaimed after cancel: %v", err)
+	}
+	if done := awaitJob(t, &capRegistry, replacement.JobID); done.Status != "succeeded" {
+		t.Fatalf("reclaimed job failed: %+v", done)
+	}
+}
+
+func TestJobCancelRPCAdvertisedAndCancelsJob(t *testing.T) {
+	t.Setenv("JARVIS_DIAGNOSTIC_PROBE_DELAY", "2")
+	a, _ := diagnosticApp(t, "Diagnostic bank")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	input, send := io.Pipe()
+	output, receive := io.Pipe()
+	defer input.Close()
+	defer send.Close()
+	defer output.Close()
+	defer receive.Close()
+	server := serve.New(receive, serve.Options{HardRules: true, Modules: []serve.Module{a}})
+	go func() { _ = server.Serve(ctx, input) }()
+	enc := json.NewEncoder(send)
+	dec := json.NewDecoder(output)
+
+	call := func(req serve.Request) serve.Response {
+		t.Helper()
+		if err := enc.Encode(req); err != nil {
+			t.Fatal(err)
+		}
+		var resp serve.Response
+		if err := dec.Decode(&resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	helloResp := call(serve.Request{ID: "hello", Op: "hello", Params: json.RawMessage(`{"protocol":1,"host":"cancel-test"}`)})
+	if !helloResp.OK {
+		t.Fatalf("hello failed: %+v", helloResp)
+	}
+	var h serve.HelloResult
+	if err := json.Unmarshal(helloResp.Result, &h); err != nil {
+		t.Fatal(err)
+	}
+	advertised := false
+	for _, op := range h.Ops {
+		if op == "jarvis.job.cancel" {
+			advertised = true
+			break
+		}
+	}
+	if !advertised {
+		t.Fatalf("hello did not advertise jarvis.job.cancel: %v", h.Ops)
+	}
+
+	docResp := call(serve.Request{ID: "doc", Op: "jarvis.doctor", Params: json.RawMessage(`{}`)})
+	if !docResp.OK {
+		t.Fatalf("doctor admission failed: %+v", docResp)
+	}
+	var job JobView
+	if err := json.Unmarshal(docResp.Result, &job); err != nil {
+		t.Fatal(err)
+	}
+
+	cancelParams, _ := json.Marshal(map[string]string{"id": job.JobID})
+	cancelResp := call(serve.Request{ID: "cancel", Op: "jarvis.job.cancel", Params: cancelParams})
+	if !cancelResp.OK {
+		t.Fatalf("jarvis.job.cancel failed: %+v", cancelResp)
+	}
+	var cancelled JobView
+	if err := json.Unmarshal(cancelResp.Result, &cancelled); err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.JobID != job.JobID || cancelled.Status != "cancelled" {
+		t.Fatalf("unexpected cancel RPC result: %+v", cancelled)
+	}
+}
