@@ -1,0 +1,14 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allow synthetic test-only key literals in existing unit tests"
+condition = "AND"
+paths = [
+  '''^cmd/jarvis/agent_test\.go$''',
+  '''^internal/app/key_set_test\.go$''',
+]
+regexes = [
+  '''sk-test-0123456789abcdef''',
+  '''jarvis-test-key-0123456789abcdef''',
+]

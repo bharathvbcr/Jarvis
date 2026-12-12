@@ -1,0 +1,76 @@
+#!/bin/sh
+# Tracked pre-commit hook for Jarvis.
+# Enable once per clone with:
+#   git config core.hooksPath .githooks
+#
+# Checks staged changes for:
+#   1. Tracked files that match .gitignore rules
+#   2. Secrets in staged diffs (gitleaks)
+#   3. Go formatting on staged .go files (gofmt)
+#   4. GitHub Actions workflow syntax/shellcheck on staged workflow files (actionlint)
+
+set -eu
+
+# 1. Block tracked ignored files in the Git index.
+tracked_ignored=$(git ls-files -i --exclude-standard -c)
+if [ -n "$tracked_ignored" ]; then
+  printf 'pre-commit: tracked files match .gitignore rules:\n%s\n' "$tracked_ignored" >&2
+  printf 'pre-commit: remove them from the index (e.g. git rm --cached <file>) or update .gitignore.\n' >&2
+  exit 1
+fi
+
+# 2. Scan staged changes for secrets with gitleaks.
+if ! command -v gitleaks >/dev/null 2>&1; then
+  printf 'pre-commit: gitleaks is required to scan staged changes for secrets.\n' >&2
+  printf 'pre-commit: install with: go install github.com/zricethezav/gitleaks/v8@v8.30.1\n' >&2
+  printf 'pre-commit: (or brew install gitleaks). Bypass only if necessary with: git commit --no-verify\n' >&2
+  exit 1
+fi
+gitleaks protect --staged --redact
+
+# 3. Check Go formatting on staged .go files.
+staged_go=$(git diff --cached --name-only --diff-filter=ACMR -- '*.go')
+if [ -n "$staged_go" ]; then
+  if ! command -v gofmt >/dev/null 2>&1; then
+    printf 'pre-commit: gofmt is required to check staged Go files.\n' >&2
+    printf 'pre-commit: install Go (see go.mod) or bypass only if necessary with: git commit --no-verify\n' >&2
+    exit 1
+  fi
+  unformatted=""
+  OLD_IFS=$IFS
+  IFS='
+'
+  for f in $staged_go; do
+    if [ -f "$f" ]; then
+      bad=$(gofmt -l "$f")
+      if [ -n "$bad" ]; then
+        unformatted="${unformatted}${bad}
+"
+      fi
+    fi
+  done
+  IFS=$OLD_IFS
+  if [ -n "$unformatted" ]; then
+    printf 'pre-commit: staged Go files are not formatted with gofmt:\n%s' "$unformatted" >&2
+    printf 'pre-commit: run gofmt -w on these files and re-stage them.\n' >&2
+    exit 1
+  fi
+fi
+
+# 4. Lint staged GitHub Actions workflow files with actionlint.
+staged_workflows=$(git diff --cached --name-only --diff-filter=ACMR -- '.github/workflows/*.yml' '.github/workflows/*.yaml')
+if [ -n "$staged_workflows" ]; then
+  if ! command -v actionlint >/dev/null 2>&1; then
+    printf 'pre-commit: actionlint is required to validate staged GitHub Actions workflows.\n' >&2
+    printf 'pre-commit: install with: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12\n' >&2
+    printf 'pre-commit: (or brew install actionlint). Bypass only if necessary with: git commit --no-verify\n' >&2
+    exit 1
+  fi
+  OLD_IFS=$IFS
+  IFS='
+'
+  # shellcheck disable=SC2086
+  set -- $staged_workflows
+  IFS=$OLD_IFS
+  actionlint "$@"
+fi
