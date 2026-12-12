@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use eframe::egui::ColorImage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -362,6 +362,65 @@ pub enum Message {
     },
 }
 
+#[derive(Default)]
+struct DecodeState {
+    inner: Mutex<DecodeStateInner>,
+}
+
+#[derive(Default)]
+struct DecodeStateInner {
+    inflight_ops: HashMap<String, String>,
+    last_live_observation_id: Option<String>,
+}
+
+impl DecodeState {
+    fn register_request(&self, id: String, op: String) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.inflight_ops.insert(id, op);
+        }
+    }
+
+    fn forget_request(&self, id: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.inflight_ops.remove(id);
+        }
+    }
+
+    fn take_op(&self, id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|mut inner| inner.inflight_ops.remove(id))
+    }
+
+    fn matches_last_live(&self, observation_id: &str) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|inner| inner.last_live_observation_id.as_deref() == Some(observation_id))
+    }
+
+    fn set_last_live(&self, observation_id: String) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.last_live_observation_id = Some(observation_id);
+        }
+    }
+
+    fn invalidate_live(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.last_live_observation_id = None;
+        }
+    }
+
+    #[cfg(test)]
+    fn last_live_observation_id(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.last_live_observation_id.clone())
+    }
+}
+
 /// Bounded queues and dedicated pipe threads keep all process I/O and image
 /// decoding off the UI thread. No automatic retry of uncertain operations.
 pub struct Backend {
@@ -370,6 +429,7 @@ pub struct Backend {
     stop: Arc<AtomicBool>,
     stderr: Arc<StderrBuffer>,
     exit_code: Arc<Mutex<Option<i32>>>,
+    decode_state: Arc<DecodeState>,
 }
 
 impl Backend {
@@ -398,6 +458,7 @@ impl Backend {
         let stop = Arc::new(AtomicBool::new(false));
         let stderr = Arc::new(StderrBuffer::new());
         let exit_code: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
+        let decode_state = Arc::new(DecodeState::default());
         let writer_stop = stop.clone();
         std::thread::spawn(move || {
             while !writer_stop.load(Ordering::Acquire) {
@@ -424,8 +485,15 @@ impl Backend {
         });
         let reader_stop = stop.clone();
         let reader_exit_code = exit_code.clone();
+        let reader_decode_state = decode_state.clone();
         std::thread::spawn(move || {
-            read_responses(output, &outgoing, &reader_stop, Some(&reader_exit_code));
+            read_responses(
+                output,
+                &outgoing,
+                &reader_stop,
+                Some(&reader_exit_code),
+                &reader_decode_state,
+            );
             reader_stop.store(true, Ordering::Release);
         });
         let supervisor_stop = stop.clone();
@@ -488,6 +556,7 @@ impl Backend {
             stop,
             stderr,
             exit_code,
+            decode_state,
         })
     }
 
@@ -503,6 +572,14 @@ impl Backend {
         self.exit_code.clone()
     }
 
+    pub fn invalidate_frame_cache(&self) {
+        self.decode_state.invalidate_live();
+    }
+
+    pub fn forget_request(&self, id: &str) {
+        self.decode_state.forget_request(id);
+    }
+
     pub fn send(&self, request: Request) -> Result<(), String> {
         if self.stop.load(Ordering::Acquire) {
             return Err("Backend is disconnected; restart explicitly before continuing.".into());
@@ -512,14 +589,19 @@ impl Backend {
             return Err("Request exceeds 4 MiB".into());
         }
         bytes.push(b'\n');
-        self.requests.try_send(bytes).map_err(|e| match e {
-            TrySendError::Full(mut bytes) => {
-                bytes.fill(0);
-                "Backend queue is full; no request was submitted.".into()
-            }
-            TrySendError::Disconnected(mut bytes) => {
-                bytes.fill(0);
-                "Backend writer disconnected.".into()
+        let req_id = request.id.clone();
+        self.decode_state.register_request(request.id, request.op);
+        self.requests.try_send(bytes).map_err(|e| {
+            self.decode_state.forget_request(&req_id);
+            match e {
+                TrySendError::Full(mut bytes) => {
+                    bytes.fill(0);
+                    "Backend queue is full; no request was submitted.".into()
+                }
+                TrySendError::Disconnected(mut bytes) => {
+                    bytes.fill(0);
+                    "Backend writer disconnected.".into()
+                }
             }
         })
     }
@@ -541,6 +623,19 @@ impl Backend {
     }
 
     #[cfg(test)]
+    pub fn set_last_decoded_observation_for_test(&self, observation_id: Option<&str>) {
+        match observation_id {
+            Some(id) => self.decode_state.set_last_live(id.to_owned()),
+            None => self.decode_state.invalidate_live(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn last_decoded_observation_for_test(&self) -> Option<String> {
+        self.decode_state.last_live_observation_id()
+    }
+
+    #[cfg(test)]
     pub fn test_pair() -> (Self, Receiver<Vec<u8>>, SyncSender<Message>) {
         let (requests, incoming) = mpsc::sync_channel(MAX_PENDING);
         let (outgoing, messages) = mpsc::sync_channel(MAX_PENDING);
@@ -551,6 +646,7 @@ impl Backend {
                 stop: Arc::new(AtomicBool::new(false)),
                 stderr: Arc::new(StderrBuffer::new()),
                 exit_code: Arc::new(Mutex::new(None)),
+                decode_state: Arc::new(DecodeState::default()),
             },
             incoming,
             outgoing,
@@ -584,6 +680,25 @@ fn read_responses(
     outgoing: &SyncSender<Message>,
     stop: &AtomicBool,
     exit_code: Option<&Mutex<Option<i32>>>,
+    decode_state: &DecodeState,
+) {
+    read_responses_with_decoder(
+        output,
+        outgoing,
+        stop,
+        exit_code,
+        decode_state,
+        decode_frame,
+    );
+}
+
+fn read_responses_with_decoder(
+    output: impl Read,
+    outgoing: &SyncSender<Message>,
+    stop: &AtomicBool,
+    exit_code: Option<&Mutex<Option<i32>>>,
+    decode_state: &DecodeState,
+    mut decode: impl FnMut(&Observation) -> Result<Frame, String>,
 ) {
     let mut reader = BufReader::new(output);
     let result = (|| -> Result<(), String> {
@@ -599,23 +714,41 @@ fn read_responses(
             {
                 return Err("Backend response envelope is inconsistent.".into());
             }
+            let op = decode_state.take_op(&response.id);
+            let skip_decode = op.as_deref() == Some("jarvis.discovery.get");
             let mut frame = None;
             let mut image_error = None;
             if response.ok
-                && let Some(value) = response.result.as_ref().and_then(frame_observation)
+                && !skip_decode
+                && let Some(result_value) = response.result.as_ref()
+                && let Some(value) = frame_observation(result_value)
                 && !value.is_null()
             {
-                match serde_json::from_value::<Observation>(value.clone()) {
-                    Ok(observation) if !observation.screenshot.base64.is_empty() => {
-                        match decode_frame(&observation) {
-                            Ok(decoded) => frame = Some(decoded),
-                            Err(error) => image_error = Some(error),
+                let is_historical_frame = result_value.get("job_id").is_some()
+                    || op.as_deref() == Some("jarvis.frame.get");
+                let already_decoded = !is_historical_frame
+                    && value
+                        .get("observation_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|obs_id| decode_state.matches_last_live(obs_id));
+                if !already_decoded {
+                    match serde_json::from_value::<Observation>(value.clone()) {
+                        Ok(observation) if !observation.screenshot.base64.is_empty() => {
+                            match decode(&observation) {
+                                Ok(decoded) => {
+                                    if !is_historical_frame {
+                                        decode_state.set_last_live(decoded.observation_id.clone());
+                                    }
+                                    frame = Some(decoded);
+                                }
+                                Err(error) => image_error = Some(error),
+                            }
                         }
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        image_error =
-                            Some("Observation image envelope could not be decoded.".into())
+                        Ok(_) => {}
+                        Err(_) => {
+                            image_error =
+                                Some("Observation image envelope could not be decoded.".into())
+                        }
                     }
                 }
             }
@@ -783,7 +916,13 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         for raw in [b"secret text\n".as_slice(), b"{\"id\":\"x\",\"ok\":true}\n"] {
             let (out, input) = std::sync::mpsc::sync_channel(8);
-            super::read_responses(Cursor::new(raw), &out, &AtomicBool::new(false), None);
+            super::read_responses(
+                Cursor::new(raw),
+                &out,
+                &AtomicBool::new(false),
+                None,
+                &super::DecodeState::default(),
+            );
             match input.try_recv().unwrap() {
                 super::Message::Disconnected { reason, .. } => {
                     assert!(!reason.contains("secret text"))
@@ -1146,5 +1285,276 @@ mod tests {
         }
         drop(backend);
         super::finish_shutdown().unwrap();
+    }
+
+    fn encoded_png_base64(width: u32, height: u32) -> String {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(width, height)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        STANDARD.encode(encoded.into_inner())
+    }
+
+    fn observation_json(
+        observation_id: &str,
+        png_b64: &str,
+        width: u32,
+        height: u32,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "observation_id": observation_id,
+            "epoch": 1,
+            "complete": true,
+            "window": {"pid": 1, "window_id": 1, "title": "test", "foreground": true},
+            "nodes": [],
+            "screenshot": {
+                "mime_type": "image/png",
+                "base64": png_b64,
+                "width": width,
+                "height": height
+            }
+        })
+    }
+
+    #[test]
+    fn live_run_get_deduplicates_unchanged_observation_decodes_and_resets_on_invalidation() {
+        use std::sync::atomic::AtomicBool;
+
+        let png = encoded_png_base64(2, 2);
+        let obs1 = observation_json("obs-1", &png, 2, 2);
+        let obs2 = observation_json("obs-2", &png, 2, 2);
+        let state = super::DecodeState::default();
+        state.register_request("req-1".into(), "jarvis.run.get".into());
+        state.register_request("req-2".into(), "jarvis.run.get".into());
+        state.register_request("req-3".into(), "jarvis.run.get".into());
+
+        let mut stream = Vec::new();
+        for (id, obs) in [("req-1", &obs1), ("req-2", &obs1), ("req-3", &obs2)] {
+            let line = serde_json::json!({
+                "id": id,
+                "ok": true,
+                "result": {"run_id": "run-1", "observation": obs}
+            });
+            stream.extend_from_slice(&serde_json::to_vec(&line).unwrap());
+            stream.push(b'\n');
+        }
+
+        let (out, input) = std::sync::mpsc::sync_channel(8);
+        let mut decode_calls = 0usize;
+        super::read_responses_with_decoder(
+            Cursor::new(stream),
+            &out,
+            &AtomicBool::new(false),
+            None,
+            &state,
+            |obs| {
+                decode_calls += 1;
+                super::decode_frame(obs)
+            },
+        );
+
+        // Two consecutive replies with obs-1 decode once; obs-2 decodes once more.
+        assert_eq!(decode_calls, 2);
+        let msg1 = input.try_recv().unwrap();
+        let msg2 = input.try_recv().unwrap();
+        let msg3 = input.try_recv().unwrap();
+        assert!(
+            matches!(msg1, super::Message::Reply { frame: Some(ref f), image_error: None, .. } if f.observation_id == "obs-1")
+        );
+        assert!(matches!(
+            msg2,
+            super::Message::Reply {
+                frame: None,
+                image_error: None,
+                ..
+            }
+        ));
+        assert!(
+            matches!(msg3, super::Message::Reply { frame: Some(ref f), image_error: None, .. } if f.observation_id == "obs-2")
+        );
+        assert_eq!(state.last_live_observation_id().as_deref(), Some("obs-2"));
+
+        // Invalidating the live cache forces the next poll of obs-2 to decode again.
+        state.invalidate_live();
+        assert_eq!(state.last_live_observation_id(), None);
+        state.register_request("req-4".into(), "jarvis.run.get".into());
+        let mut stream2 = serde_json::to_vec(&serde_json::json!({
+            "id": "req-4",
+            "ok": true,
+            "result": {"run_id": "run-1", "observation": obs2}
+        }))
+        .unwrap();
+        stream2.push(b'\n');
+        let (out2, input2) = std::sync::mpsc::sync_channel(4);
+        super::read_responses_with_decoder(
+            Cursor::new(stream2),
+            &out2,
+            &AtomicBool::new(false),
+            None,
+            &state,
+            |obs| {
+                decode_calls += 1;
+                super::decode_frame(obs)
+            },
+        );
+        assert_eq!(decode_calls, 3);
+        let msg4 = input2.try_recv().unwrap();
+        assert!(
+            matches!(msg4, super::Message::Reply { frame: Some(ref f), image_error: None, .. } if f.observation_id == "obs-2")
+        );
+    }
+
+    #[test]
+    fn discovery_get_replies_skip_png_decoding_and_frame_get_always_decodes() {
+        use std::sync::atomic::AtomicBool;
+
+        let png = encoded_png_base64(2, 2);
+        let obs1 = observation_json("obs-1", &png, 2, 2);
+        let state = super::DecodeState::default();
+        state.register_request("disc-1".into(), "jarvis.discovery.get".into());
+        state.register_request("run-1".into(), "jarvis.run.get".into());
+        state.register_request("job-frame-1".into(), "jarvis.job.get".into());
+        state.register_request("direct-frame-1".into(), "jarvis.frame.get".into());
+
+        let payloads = [
+            serde_json::json!({
+                "id": "disc-1",
+                "ok": true,
+                "result": {"run_id": "disc-run", "observation": obs1}
+            }),
+            serde_json::json!({
+                "id": "run-1",
+                "ok": true,
+                "result": {"run_id": "run-1", "observation": obs1}
+            }),
+            serde_json::json!({
+                "id": "job-frame-1",
+                "ok": true,
+                "result": {
+                    "job_id": "job-1",
+                    "operation": "jarvis.frame.get",
+                    "status": "succeeded",
+                    "result": {"observation": obs1}
+                }
+            }),
+            serde_json::json!({
+                "id": "direct-frame-1",
+                "ok": true,
+                "result": {"observation": obs1}
+            }),
+        ];
+        let mut stream = Vec::new();
+        for payload in payloads {
+            stream.extend_from_slice(&serde_json::to_vec(&payload).unwrap());
+            stream.push(b'\n');
+        }
+
+        let (out, input) = std::sync::mpsc::sync_channel(8);
+        let mut decode_calls = 0usize;
+        super::read_responses_with_decoder(
+            Cursor::new(stream),
+            &out,
+            &AtomicBool::new(false),
+            None,
+            &state,
+            |obs| {
+                decode_calls += 1;
+                super::decode_frame(obs)
+            },
+        );
+
+        // Discovery skipped (0), live run decoded once (1), job frame decoded (2), direct frame decoded (3).
+        assert_eq!(decode_calls, 3);
+        let disc_msg = input.try_recv().unwrap();
+        let run_msg = input.try_recv().unwrap();
+        let job_frame_msg = input.try_recv().unwrap();
+        let direct_frame_msg = input.try_recv().unwrap();
+        assert!(matches!(
+            disc_msg,
+            super::Message::Reply {
+                frame: None,
+                image_error: None,
+                ..
+            }
+        ));
+        assert!(
+            matches!(run_msg, super::Message::Reply { frame: Some(ref f), .. } if f.observation_id == "obs-1")
+        );
+        assert!(
+            matches!(job_frame_msg, super::Message::Reply { frame: Some(ref f), .. } if f.observation_id == "obs-1")
+        );
+        assert!(
+            matches!(direct_frame_msg, super::Message::Reply { frame: Some(ref f), .. } if f.observation_id == "obs-1")
+        );
+    }
+
+    #[test]
+    fn unchanged_poll_dedup_benchmark_reduces_decode_cpu_time() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        // Realistic 640x360 PNG payload repeated across 20 unchanged polls.
+        let png = encoded_png_base64(640, 360);
+        let obs = observation_json("obs-bench-1", &png, 640, 360);
+        let polls = 20usize;
+
+        let build_stream = |state: &super::DecodeState| {
+            let mut stream = Vec::new();
+            for i in 0..polls {
+                let id = format!("poll-{i}");
+                state.register_request(id.clone(), "jarvis.run.get".into());
+                let line = serde_json::json!({
+                    "id": id,
+                    "ok": true,
+                    "result": {"run_id": "run-bench", "observation": obs}
+                });
+                stream.extend_from_slice(&serde_json::to_vec(&line).unwrap());
+                stream.push(b'\n');
+            }
+            stream
+        };
+
+        // Baseline: decode every poll without deduplication.
+        let uncached_start = Instant::now();
+        let mut baseline_decodes = 0usize;
+        for _ in 0..polls {
+            let parsed: crate::model::Observation = serde_json::from_value(obs.clone()).unwrap();
+            let _ = super::decode_frame(&parsed).unwrap();
+            baseline_decodes += 1;
+        }
+        let baseline_elapsed = uncached_start.elapsed();
+
+        // Deduplicated: feed all 20 identical live polls through read_responses.
+        let state = super::DecodeState::default();
+        let stream = build_stream(&state);
+        let (out, input) = std::sync::mpsc::sync_channel(polls + 2);
+        let mut dedup_decodes = 0usize;
+        let dedup_start = Instant::now();
+        super::read_responses_with_decoder(
+            Cursor::new(stream),
+            &out,
+            &AtomicBool::new(false),
+            None,
+            &state,
+            |observation| {
+                dedup_decodes += 1;
+                super::decode_frame(observation)
+            },
+        );
+        let dedup_elapsed = dedup_start.elapsed();
+
+        assert_eq!(baseline_decodes, polls);
+        assert_eq!(dedup_decodes, 1);
+        let mut frames_emitted = 0usize;
+        for _ in 0..polls {
+            if let super::Message::Reply { frame: Some(_), .. } = input.try_recv().unwrap() {
+                frames_emitted += 1;
+            }
+        }
+        assert_eq!(frames_emitted, 1);
+        eprintln!(
+            "unchanged poll benchmark ({polls} polls, 640x360 PNG): baseline={baseline_elapsed:?} ({baseline_decodes} decodes), dedup={dedup_elapsed:?} ({dedup_decodes} decode)"
+        );
     }
 }
