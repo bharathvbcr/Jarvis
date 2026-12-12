@@ -108,6 +108,7 @@ enum Tab {
     Editor,
     Inputs,
     Run,
+    Bindings,
     Discovery,
     Diagnostics,
     Evidence,
@@ -164,7 +165,7 @@ struct DurableLogsTail {
 
 #[derive(Clone)]
 enum PendingTransition {
-    OpenCatalogEntry(Entry),
+    OpenCatalogEntry(Entry, Tab),
     LoadExample { subaccount: bool },
     LoadCapabilityPath(String),
     ReviewDiscoveredEntry(Entry),
@@ -174,7 +175,7 @@ enum PendingTransition {
 impl PendingTransition {
     fn description(&self) -> String {
         match self {
-            Self::OpenCatalogEntry(entry) => {
+            Self::OpenCatalogEntry(entry, _) => {
                 format!("open capability {} / {}", entry.id, entry.revision)
             }
             Self::LoadExample { subaccount: false } => "load the balance example".into(),
@@ -189,6 +190,12 @@ impl PendingTransition {
             Self::CloseWindow => "close the workbench window".into(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorMode {
+    Structured,
+    RawJson,
 }
 
 struct Pending {
@@ -249,6 +256,8 @@ pub struct Workbench {
     session: EditorSession,
     pending_transition: Option<PendingTransition>,
     allow_close: bool,
+    selected_catalog: Option<(String, String)>,
+    editor_mode: EditorMode,
     compiled_source: String,
     compiler_error: String,
     capability: Option<Capability>,
@@ -263,6 +272,8 @@ pub struct Workbench {
     run_assisted: bool,
     run_id: String,
     run: Option<RunSnapshot>,
+    last_active_run: bool,
+    launcher_force_open: Option<bool>,
     run_list: RunList,
     run_list_updated: Option<Instant>,
     next_list_poll: Instant,
@@ -349,6 +360,8 @@ impl Workbench {
             session: EditorSession::new(),
             pending_transition: None,
             allow_close: false,
+            selected_catalog: None,
+            editor_mode: EditorMode::Structured,
             compiled_source: String::new(),
             compiler_error: String::new(),
             capability: None,
@@ -363,6 +376,8 @@ impl Workbench {
             run_assisted: false,
             run_id: String::new(),
             run: None,
+            last_active_run: false,
+            launcher_force_open: None,
             run_list: RunList::default(),
             run_list_updated: None,
             next_list_poll: Instant::now(),
@@ -1990,15 +2005,16 @@ impl Workbench {
             .show(ui, |ui| {
                 ui.add_space(16.0);
                 let editor_label = if self.session.is_dirty() {
-                    "Editor & invocation •"
+                    "Editor •"
                 } else {
-                    "Editor & invocation"
+                    "Editor"
                 };
                 for (tab, label) in [
                     (Tab::Catalog, "Catalog"),
                     (Tab::Editor, editor_label),
                     (Tab::Inputs, "Inputs"),
                     (Tab::Run, "Run & takeover"),
+                    (Tab::Bindings, "Go bindings"),
                     (Tab::Discovery, "Discovery"),
                     (Tab::Diagnostics, "Diagnostics"),
                     (Tab::Evidence, "Evidence & replay"),
@@ -2036,6 +2052,7 @@ impl Workbench {
                         Tab::Editor => self.editor_ui(ui),
                         Tab::Inputs => self.inputs_ui(ui),
                         Tab::Run => self.run_ui(ui),
+                        Tab::Bindings => self.bindings_ui(ui),
                         Tab::Discovery => self.discovery_ui(ui),
                         Tab::Diagnostics => self.diagnostics_ui(ui),
                         Tab::Evidence => self.evidence_ui(ui),
@@ -2275,7 +2292,7 @@ impl Workbench {
 
     fn execute_transition(&mut self, transition: PendingTransition, ctx: &egui::Context) {
         match transition {
-            PendingTransition::OpenCatalogEntry(entry) => {
+            PendingTransition::OpenCatalogEntry(entry, target_tab) => {
                 self.selected_id = entry.id.clone();
                 self.capability_path = entry.path.clone();
                 self.request(
@@ -2284,7 +2301,10 @@ impl Workbench {
                     &entry.path,
                 );
                 self.request("jarvis.catalog.history", json!({"id":entry.id}), &entry.id);
-                self.tab = Tab::Editor;
+                if target_tab == Tab::Run && !self.has_active_run() {
+                    self.launcher_force_open = Some(true);
+                }
+                self.tab = target_tab;
             }
             PendingTransition::LoadExample { subaccount } => {
                 self.execute_load_example(subaccount);
@@ -2418,13 +2438,10 @@ impl Workbench {
 
     fn catalog_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Capability catalog");
-        if ui.button("Refresh catalog").clicked() {
-            self.request("jarvis.catalog.list", json!({}), "");
-        }
-        if self.entries.is_empty() {
-            ui.label("No registered capabilities yet. Load a capability path in the editor or register a compiled revision.");
-        }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Refresh catalog").clicked() {
+                self.request("jarvis.catalog.list", json!({}), "");
+            }
             if ui.button("Load balance example").clicked() {
                 self.load_example(false, ui.ctx());
             }
@@ -2432,30 +2449,94 @@ impl Workbench {
                 self.load_example(true, ui.ctx());
             }
         });
-        let mut selected = None;
-        for entry in &self.entries {
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(format!("Open {} / {}", entry.id, entry.revision))
-                        .clicked()
-                    {
-                        selected = Some(entry.clone());
+        ui.separator();
+        let mut clicked_entry: Option<Entry> = None;
+        let mut route_action: Option<(Entry, Tab)> = None;
+        let selected_entry = self.selected_catalog.as_ref().and_then(|(id, rev)| {
+            self.entries
+                .iter()
+                .find(|entry| entry.id == *id && entry.revision == *rev)
+                .cloned()
+        });
+        ui.columns(2, |columns| {
+            let master = &mut columns[0];
+            master.heading("Registered capabilities");
+            if self.entries.is_empty() {
+                master.label("No registered capabilities yet. Load a capability path in the editor or register a compiled revision.");
+            }
+            for entry in &self.entries {
+                let is_selected = self
+                    .selected_catalog
+                    .as_ref()
+                    .is_some_and(|(id, rev)| id == &entry.id && rev == &entry.revision);
+                master.group(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(is_selected, format!("{} / {}", entry.id, entry.revision))
+                            .clicked()
+                        {
+                            clicked_entry = Some(entry.clone());
+                        }
+                        if entry.promoted {
+                            ui.label("Promoted");
+                        }
+                    });
+                    if !entry.description.is_empty() {
+                        ui.label(&entry.description);
                     }
-                    if entry.promoted {
-                        ui.label("Promoted");
+                    ui.small(&entry.sha256);
+                });
+            }
+
+            let detail = &mut columns[1];
+            if let Some(entry) = &selected_entry {
+                detail.heading(format!("{} / {}", entry.id, entry.revision));
+                if entry.promoted {
+                    detail.label("Status: Promoted");
+                }
+                if !entry.description.is_empty() {
+                    detail.label(&entry.description);
+                }
+                detail.small(format!("Path: {}", entry.path));
+                detail.small(format!("SHA-256: {}", entry.sha256));
+                detail.add_space(4.0);
+                detail.horizontal_wrapped(|ui| {
+                    if ui.button("Edit capability").clicked() {
+                        route_action = Some((entry.clone(), Tab::Editor));
+                    }
+                    if ui.button("Launch run").clicked() {
+                        route_action = Some((entry.clone(), Tab::Run));
+                    }
+                    if ui.button("Go bindings").clicked() {
+                        route_action = Some((entry.clone(), Tab::Bindings));
                     }
                 });
-                ui.label(&entry.description);
-                ui.small(&entry.sha256);
-            });
+                detail.separator();
+                detail.heading("Promotion history");
+                promotion_history_ui(detail, self.history.as_ref());
+            } else {
+                detail.heading("Promotion history");
+                if self.history.is_some() {
+                    promotion_history_ui(detail, self.history.as_ref());
+                } else {
+                    detail.label("Select a capability from the catalog to inspect its promotion history and actions.");
+                }
+            }
+        });
+        if let Some(entry) = clicked_entry {
+            if self.selected_id != entry.id {
+                self.history = None;
+            }
+            self.selected_id = entry.id.clone();
+            self.selected_catalog = Some((entry.id.clone(), entry.revision.clone()));
+            self.request("jarvis.catalog.history", json!({"id":entry.id}), &entry.id);
         }
-        if let Some(entry) = selected {
-            self.request_transition(PendingTransition::OpenCatalogEntry(entry), ui.ctx());
+        if let Some((entry, target_tab)) = route_action {
+            self.request_transition(
+                PendingTransition::OpenCatalogEntry(entry, target_tab),
+                ui.ctx(),
+            );
         }
-        ui.separator();
-        ui.heading("Promotion history");
-        promotion_history_ui(ui, self.history.as_ref());
     }
 
     fn editor_ui(&mut self, ui: &mut egui::Ui) {
@@ -2501,76 +2582,93 @@ impl Workbench {
             let path = self.capability_path.clone();
             self.request_transition(PendingTransition::LoadCapabilityPath(path), ui.ctx());
         }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.editor_mode, EditorMode::Structured, "Structured");
+            ui.selectable_value(&mut self.editor_mode, EditorMode::RawJson, "Raw JSON");
+        });
+        let now = Instant::now();
+        self.session.flush_raw_edit_if_idle(now);
+        if !self.session.editor_error.is_empty() {
+            ui.colored_label(egui::Color32::RED, &self.session.editor_error);
+        }
         if self.session.forms_stale {
             ui.colored_label(
                 egui::Color32::from_rgb(200, 120, 20),
                 "Structured forms are out of sync with raw JSON. Fix the JSON syntax error or undo to resume form editing.",
             );
-            if let Some(document) = &mut self.session.editor {
-                egui::CollapsingHeader::new("Structured capability editor (last valid state)")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        ui.add_enabled_ui(false, |ui| {
-                            let _ = document.ui(ui);
+        }
+        match self.editor_mode {
+            EditorMode::Structured => {
+                if self.session.forms_stale {
+                    if let Some(document) = &mut self.session.editor {
+                        egui::CollapsingHeader::new(
+                            "Structured capability editor (last valid state)",
+                        )
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.add_enabled_ui(false, |ui| {
+                                let _ = document.ui(ui);
+                            });
                         });
-                    });
-            }
-        } else if self.session.editor.is_some() {
-            let mut form_result: Option<Result<String, String>> = None;
-            if let Some(document) = &mut self.session.editor
-                && document.ui(ui)
-            {
-                form_result = Some(document.source());
-            }
-            if let Some(result) = form_result {
-                self.notice =
-                    "Capability source changed. Compile before invoking or promoting.".into();
-                match result {
-                    Ok(next_source) => {
-                        let prev_source = self.session.source.clone();
-                        let prev_error = self.session.editor_error.clone();
-                        let prev_stale = self.session.forms_stale;
-                        self.session.record_form_edit(
-                            prev_source,
-                            prev_error,
-                            prev_stale,
-                            next_source,
-                        );
-                        self.compiler_error.clear();
                     }
-                    Err(error) => {
-                        self.session.editor_error = error;
+                } else if self.session.editor.is_some() {
+                    let mut form_result: Option<Result<String, String>> = None;
+                    if let Some(document) = &mut self.session.editor
+                        && document.ui(ui)
+                    {
+                        form_result = Some(document.source());
                     }
+                    if let Some(result) = form_result {
+                        self.notice =
+                            "Capability source changed. Compile before invoking or promoting."
+                                .into();
+                        match result {
+                            Ok(next_source) => {
+                                let prev_source = self.session.source.clone();
+                                let prev_error = self.session.editor_error.clone();
+                                let prev_stale = self.session.forms_stale;
+                                self.session.record_form_edit(
+                                    prev_source,
+                                    prev_error,
+                                    prev_stale,
+                                    next_source,
+                                );
+                                self.compiler_error.clear();
+                            }
+                            Err(error) => {
+                                self.session.editor_error = error;
+                            }
+                        }
+                    }
+                } else {
+                    ui.label("Load or compile a capability to open its structured forms. Valid raw JSON edits sync forms automatically, while backend compilation remains required before invocation or promotion.");
                 }
             }
-        } else {
-            ui.label("Load or compile a capability to open its structured forms. Valid raw JSON edits sync forms automatically, while backend compilation remains required before invocation or promotion.");
+            EditorMode::RawJson => {
+                let label = ui.label("Capability JSON");
+                let prev_source =
+                    (!self.session.has_pending_raw_edit()).then(|| self.session.source.clone());
+                let changed = ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.session.source)
+                            .id_salt("capability-json")
+                            .code_editor()
+                            .desired_rows(16)
+                            .desired_width(f32::INFINITY)
+                            .char_limit(1024 * 1024),
+                    )
+                    .labelled_by(label.id)
+                    .changed();
+                if changed {
+                    self.compiler_error.clear();
+                    self.session.apply_raw_json_edit_at(prev_source, now);
+                    self.notice =
+                        "Capability source changed. Compile before invoking or promoting.".into();
+                }
+            }
         }
-        if !self.session.editor_error.is_empty() {
-            ui.colored_label(egui::Color32::RED, &self.session.editor_error);
-        }
-        let label = ui.label("Capability JSON");
-        let now = Instant::now();
-        self.session.flush_raw_edit_if_idle(now);
-        let prev_source =
-            (!self.session.has_pending_raw_edit()).then(|| self.session.source.clone());
-        let changed = ui
-            .add(
-                egui::TextEdit::multiline(&mut self.session.source)
-                    .id_salt("capability-json")
-                    .code_editor()
-                    .desired_rows(16)
-                    .desired_width(f32::INFINITY)
-                    .char_limit(1024 * 1024),
-            )
-            .labelled_by(label.id)
-            .changed();
-        if changed {
-            self.compiler_error.clear();
-            self.session.apply_raw_json_edit_at(prev_source, now);
-            self.notice = "Capability source changed. Compile before invoking or promoting.".into();
-        }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Compile").clicked() {
                 self.request(
                     "jarvis.capability.compile",
@@ -2611,40 +2709,41 @@ impl Workbench {
                 ui.monospace(line);
             }
         });
-        ui.separator();
-        ui.heading("Typed invocation");
-        self.target_inputs_ui(ui);
-        editable_text(
-            ui,
-            "Acceptance contract path",
-            "contract-path",
-            &mut self.contract_path,
-            4096,
-            false,
-        );
-        self.parameters_ui(ui);
-        ui.checkbox(
-            &mut self.assisted,
-            "Allow assisted recovery for this invocation",
-        );
-        ui.label(
-            "Assisted recovery is requested explicitly while paused, can only press one unique enabled Back or Dismiss button from a fresh capture in the current epoch, and leaves resumption to you.",
-        );
-        let can_start = self.current_compilation()
-            && self.run_list.desktop_owner.is_empty()
-            && !self.capability_path.is_empty()
-            && !self.contract_path.is_empty()
-            && !self.busy("jarvis.run.start")
-            && self.discovery_finished
-            && self.run.as_ref().is_none_or(|r| r.finished);
-        if ui
-            .add_enabled(can_start, egui::Button::new("Start native run"))
-            .clicked()
-        {
-            self.start_run();
+    }
+
+    fn bindings_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Go bindings");
+        if let Some(capability) = &self.capability {
+            ui.label(format!(
+                "Active capability: {} / {}",
+                capability.id, capability.revision
+            ));
+            if !self.capability_path.is_empty() {
+                ui.small(format!("Path: {}", self.capability_path));
+            }
+        } else {
+            ui.label("No capability loaded.");
+        }
+        let ready = self.current_compilation() && !self.capability_path.is_empty();
+        if ready {
+            ui.small(format!("Compiled SHA-256: {}", self.digest));
+            ui.label("Compiled revision is ready for Go binding generation.");
+        } else {
+            ui.group(|ui| {
+                let message = if self.capability.is_none() {
+                    "No compiled capability is loaded. Load and compile a capability in the Editor before generating a Go binding."
+                } else if !self.current_compilation() {
+                    "The loaded capability has uncompiled changes. Compile it in the Editor before generating a Go binding."
+                } else {
+                    "Register or load a capability from a file path in the Editor before generating a Go binding."
+                };
+                ui.label(message);
+                if ui.button("Go to Editor").clicked() {
+                    self.tab = Tab::Editor;
+                }
+            });
         }
         ui.separator();
-        ui.heading("Generated Go binding");
         editable_text(
             ui,
             "Go package",
@@ -2654,10 +2753,7 @@ impl Workbench {
             false,
         );
         if ui
-            .add_enabled(
-                self.current_compilation() && !self.capability_path.is_empty(),
-                egui::Button::new("Generate Go binding"),
-            )
+            .add_enabled(ready, egui::Button::new("Generate Go binding"))
             .clicked()
         {
             self.request(
@@ -2670,9 +2766,11 @@ impl Workbench {
             if ui.button("Copy generated source").clicked() {
                 ui.ctx().copy_text(self.generated.clone());
             }
-            egui::CollapsingHeader::new("Generated source").show(ui, |ui| {
-                ui.monospace(&self.generated);
-            });
+            egui::CollapsingHeader::new("Generated source")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.monospace(&self.generated);
+                });
         }
     }
 
@@ -2829,12 +2927,94 @@ impl Workbench {
         }
     }
 
+    fn has_active_run(&self) -> bool {
+        (!self.run_id.is_empty() && self.run.is_none())
+            || self.run.as_ref().is_some_and(|r| !r.finished)
+    }
+
+    fn new_run_launcher_ui(&mut self, ui: &mut egui::Ui) {
+        let active_run = self.has_active_run();
+        let id = ui.make_persistent_id("new-run-launcher");
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            id,
+            !active_run,
+        );
+        if let Some(open) = self.launcher_force_open.take() {
+            state.set_open(open);
+        } else if active_run != self.last_active_run {
+            state.set_open(!active_run);
+        }
+        self.last_active_run = active_run;
+        state
+            .show_header(ui, |ui| {
+                ui.strong("New run");
+            })
+            .body(|ui| {
+                if self.current_compilation() && !self.capability_path.is_empty() {
+                    if let Some(capability) = &self.capability {
+                        ui.label(format!(
+                            "Capability: {} / {} ({})",
+                            capability.id, capability.revision, self.capability_path
+                        ));
+                    }
+                    ui.small(format!("Compiled SHA-256: {}", self.digest));
+                } else {
+                    ui.group(|ui| {
+                        let message = if self.capability.is_none() {
+                            "No compiled capability is loaded. Load and compile a capability in the Editor before starting a native run."
+                        } else if !self.current_compilation() {
+                            "The loaded capability has uncompiled changes. Compile it in the Editor before starting a native run."
+                        } else {
+                            "Register or load a capability from a file path in the Editor before starting a native run."
+                        };
+                        ui.label(message);
+                        if ui.button("Go to Editor").clicked() {
+                            self.tab = Tab::Editor;
+                        }
+                    });
+                }
+                self.target_inputs_ui(ui);
+                editable_text(
+                    ui,
+                    "Acceptance contract path",
+                    "contract-path",
+                    &mut self.contract_path,
+                    4096,
+                    false,
+                );
+                self.parameters_ui(ui);
+                ui.checkbox(
+                    &mut self.assisted,
+                    "Allow assisted recovery for this invocation",
+                );
+                ui.label(
+                    "Assisted recovery is requested explicitly while paused and leaves resumption to you.",
+                );
+                let can_start = self.current_compilation()
+                    && self.run_list.desktop_owner.is_empty()
+                    && !self.capability_path.is_empty()
+                    && !self.contract_path.is_empty()
+                    && !self.busy("jarvis.run.start")
+                    && self.discovery_finished
+                    && self.run.as_ref().is_none_or(|r| r.finished);
+                if ui
+                    .add_enabled(can_start, egui::Button::new("Start native run"))
+                    .clicked()
+                {
+                    self.start_run();
+                }
+            });
+    }
+
     fn run_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Session & execution");
+        self.new_run_launcher_ui(ui);
+        ui.separator();
         self.sessions_ui(ui);
         if self.run.is_none() {
             ui.label(if self.run_id.is_empty() {
-                "Start a capability from the editor to create a native session."
+                "Configure parameters in New run above and click Start native run to create a native session."
             } else {
                 "Waiting for the first run snapshot…"
             });
@@ -5397,11 +5577,11 @@ impl eframe::App for Workbench {
 #[cfg(test)]
 mod tests {
     use super::{
-        BackendLifecycle, InterruptedRun, LogSource, Pending, TIMELINE_PAGE_SIZE, Tab,
+        BackendLifecycle, EditorMode, InterruptedRun, LogSource, Pending, TIMELINE_PAGE_SIZE, Tab,
         TimelineFilter, Workbench,
     };
     use crate::editor::Document;
-    use crate::model::{Capability, Input, Observation, Parameter, Payload, RunSnapshot};
+    use crate::model::{Capability, Entry, Input, Observation, Parameter, Payload, RunSnapshot};
     use crate::picker::{hit_test_pixel, parent_ancestor_name};
     use crate::transport::{ApiError, Backend, Message, Response};
     use eframe::egui::{self, accesskit::Role};
@@ -7965,9 +8145,14 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(3);
 
-        // Clicking Open in catalog_ui shows confirmation modal and sends nothing.
+        // Selecting a catalog row only requests read-only history; Edit capability is guarded.
+        harness.get_by_label("sub / 1").click();
+        harness.run_steps(3);
+        let history_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(history_req["op"], "jarvis.catalog.history");
+        assert!(input.try_recv().is_err());
         harness
-            .get_by_role_and_label(Role::Button, "Open sub / 1")
+            .get_by_role_and_label(Role::Button, "Edit capability")
             .click();
         harness.run_steps(3);
         assert!(input.try_recv().is_err());
@@ -8170,12 +8355,12 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(3);
 
-        assert!(harness.query_by_label("Editor & invocation").is_some());
-        assert!(harness.query_by_label("Editor & invocation •").is_none());
+        assert!(harness.query_by_label("Editor").is_some());
+        assert!(harness.query_by_label("Editor •").is_none());
         assert!(harness.query_by_label("Unsaved changes").is_none());
 
         set_revision(&mut harness, "2");
-        assert!(harness.query_by_label("Editor & invocation •").is_some());
+        assert!(harness.query_by_label("Editor •").is_some());
         assert!(harness.query_by_label("Unsaved changes").is_some());
 
         harness
@@ -8183,15 +8368,15 @@ mod tests {
             .click();
         harness.run_steps(3);
         assert!(!harness.state().session.is_dirty());
-        assert!(harness.query_by_label("Editor & invocation").is_some());
-        assert!(harness.query_by_label("Editor & invocation •").is_none());
+        assert!(harness.query_by_label("Editor").is_some());
+        assert!(harness.query_by_label("Editor •").is_none());
         assert!(harness.query_by_label("Unsaved changes").is_none());
 
         // Revert itself is undoable.
         harness.get_by_role_and_label(Role::Button, "Undo").click();
         harness.run_steps(3);
         assert!(harness.state().session.is_dirty());
-        assert!(harness.query_by_label("Editor & invocation •").is_some());
+        assert!(harness.query_by_label("Editor •").is_some());
         assert!(harness.query_by_label("Unsaved changes").is_some());
     }
 
@@ -8269,6 +8454,7 @@ mod tests {
         let mut harness = Harness::builder()
             .with_size(egui::vec2(1280.0, 2000.0))
             .build_ui_state(|ui, app| app.draw(ui), app);
+        harness.state_mut().editor_mode = EditorMode::RawJson;
         harness.run_steps(3);
         assert!(harness.state().current_compilation());
 
@@ -8326,5 +8512,372 @@ mod tests {
         assert!(harness.state().session.editor.is_some());
         assert!(harness.state().session.editor_error.is_empty());
         assert!(!harness.state().current_compilation());
+    }
+
+    fn load_compiled_balance(app: &mut Workbench) {
+        let source = include_str!("../../../../examples/balance.json");
+        app.session.load_baseline(source.into());
+        app.compiled_source = source.into();
+        app.capability_path = "examples/balance.json".into();
+        app.compiled_path = app.capability_path.clone();
+        app.digest = "compiled-balance-digest".into();
+        app.capability = Some(serde_json::from_str(source).unwrap());
+        app.session.editor = Some(Document::from_compiled_source(source).unwrap());
+        app.inputs = vec![Input {
+            parameter: Parameter {
+                name: "member_id".into(),
+                kind: "string".into(),
+                sensitive: true,
+            },
+            text: "M-1001".into(),
+            currency: "USD".into(),
+            boolean: false,
+        }];
+    }
+
+    fn sample_entries() -> Vec<Entry> {
+        vec![
+            Entry {
+                id: "balance".into(),
+                revision: "1".into(),
+                sha256: "aaa111".into(),
+                path: "examples/balance.json".into(),
+                promoted: true,
+                description: "Read member balance".into(),
+            },
+            Entry {
+                id: "subaccount".into(),
+                revision: "2".into(),
+                sha256: "bbb222".into(),
+                path: "examples/create-subaccount.json".into(),
+                promoted: false,
+                description: "Create a subaccount".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn navigation_rail_exposes_all_lifecycle_tabs() {
+        let (app, _, _) = app();
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        for label in [
+            "Catalog",
+            "Editor",
+            "Inputs",
+            "Run & takeover",
+            "Go bindings",
+            "Discovery",
+            "Diagnostics",
+            "Evidence & replay",
+        ] {
+            assert!(
+                harness.query_by_label(label).is_some(),
+                "expected navigation tab {label}"
+            );
+        }
+        assert!(harness.query_by_label("Editor & invocation").is_none());
+    }
+
+    #[test]
+    fn catalog_master_detail_stays_in_catalog_and_routes_on_explicit_action() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.catalog.history".into());
+        app.ops.insert("jarvis.capability.read".into());
+        app.entries = sample_entries();
+        app.tab = Tab::Catalog;
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        harness.get_by_label("balance / 1").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().tab, Tab::Catalog);
+        let history_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(history_req["op"], "jarvis.catalog.history");
+        assert_eq!(history_req["params"]["id"], "balance");
+        assert!(
+            input.try_recv().is_err(),
+            "selecting a catalog row should only request history, not read capability"
+        );
+
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: history_req["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({"history":[{"id":"balance","revision":"1","sha256":"abc","promoted_at":"","promoted_by":""}]})),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Promotion history").is_some());
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Edit capability")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Launch run")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_role_and_label(Role::Button, "Go bindings")
+                .any(|node| node.accesskit_node().toggled().is_none())
+        );
+
+        for (button_label, expected_tab) in [
+            ("Edit capability", Tab::Editor),
+            ("Launch run", Tab::Run),
+            ("Go bindings", Tab::Bindings),
+        ] {
+            harness.state_mut().tab = Tab::Catalog;
+            harness.state_mut().pending.clear();
+            harness.run_steps(2);
+            let button = harness
+                .query_all_by_role_and_label(Role::Button, button_label)
+                .find(|node| node.accesskit_node().toggled().is_none())
+                .unwrap_or_else(|| panic!("expected detail action button {button_label}"));
+            button.click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().tab, expected_tab);
+            let read_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+            assert_eq!(read_req["op"], "jarvis.capability.read");
+            assert_eq!(read_req["params"]["path"], "examples/balance.json");
+            let history_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+            assert_eq!(history_req["op"], "jarvis.catalog.history");
+            assert_eq!(history_req["params"]["id"], "balance");
+        }
+    }
+
+    #[test]
+    fn editor_mode_toggle_switches_views_without_invocation_or_codegen() {
+        let (mut app, _, _) = app();
+        app.tab = Tab::Editor;
+        load_compiled_balance(&mut app);
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        assert_eq!(harness.state().editor_mode, EditorMode::Structured);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::TextInput, "Revision")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Capability JSON").is_none());
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Start native run")
+                .is_none()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Generate Go binding")
+                .is_none()
+        );
+
+        harness.get_by_label("Raw JSON").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().editor_mode, EditorMode::RawJson);
+        assert!(harness.query_by_label("Capability JSON").is_some());
+        assert!(
+            harness
+                .query_by_role_and_label(Role::TextInput, "Revision")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn run_tab_launches_native_run_and_auto_collapses_when_active() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.run.start".into());
+        app.tab = Tab::Run;
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Start native run")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Go to Editor")
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().tab, Tab::Editor);
+
+        load_compiled_balance(harness.state_mut());
+        harness.state_mut().contract_path = "scenarios/balance-m1001.contract.json".into();
+        harness.state_mut().tab = Tab::Run;
+        harness.run_steps(2);
+
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Start native run")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Start native run")
+            .click();
+        harness.run_steps(2);
+
+        let start_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(start_req["op"], "jarvis.run.start");
+        assert_eq!(
+            start_req["params"]["capability_path"],
+            "examples/balance.json"
+        );
+        assert_eq!(
+            start_req["params"]["contract_path"],
+            "scenarios/balance-m1001.contract.json"
+        );
+
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: start_req["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({"run_id": "run-1"})),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Start native run")
+                .is_none(),
+            "New run launcher should auto-collapse once a run is active"
+        );
+
+        harness.state_mut().run = Some(snapshot());
+        harness.state_mut().snapshot_valid = true;
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Approve this action")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Start native run")
+                .is_none()
+        );
+
+        let mut finished = snapshot();
+        finished.finished = true;
+        finished.state.phase = "completed".into();
+        harness.state_mut().run = Some(finished);
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Start native run")
+                .is_some(),
+            "New run launcher should re-open when the run finishes"
+        );
+    }
+
+    #[test]
+    fn bindings_tab_guides_uncompiled_users_and_generates_go_source() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.codegen".into());
+        app.tab = Tab::Bindings;
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Generate Go binding")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Go to Editor")
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().tab, Tab::Editor);
+
+        load_compiled_balance(harness.state_mut());
+        harness.state_mut().package_name = "bankclient".into();
+        harness.state_mut().tab = Tab::Bindings;
+        harness.run_steps(2);
+
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Generate Go binding")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Generate Go binding")
+            .click();
+        harness.run_steps(2);
+
+        let codegen_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(codegen_req["op"], "jarvis.codegen");
+        assert_eq!(
+            codegen_req["params"]["capability_path"],
+            "examples/balance.json"
+        );
+        assert_eq!(codegen_req["params"]["package_name"], "bankclient");
+
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: codegen_req["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({"source": "package bankclient\n"})),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Copy generated source")
+                .is_some()
+        );
+        assert_eq!(harness.state().generated, "package bankclient\n");
+    }
+
+    #[test]
+    fn minimum_viewport_960x720_renders_updated_tabs_cleanly() {
+        let (mut app, _, _) = app();
+        app.entries = sample_entries();
+        app.selected_catalog = Some(("balance".into(), "1".into()));
+        app.history = Some(Payload::from_value(
+            json!({"history":[{"id":"balance","revision":"1","sha256":"abc","promoted_at":"","promoted_by":""}]}),
+        ));
+        load_compiled_balance(&mut app);
+        app.contract_path = "scenarios/balance-m1001.contract.json".into();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(960.0, 720.0))
+            .build_ui_state(|ui, app| app.draw(ui), app);
+
+        for (tab, expected_button) in [
+            (Tab::Catalog, "Edit capability"),
+            (Tab::Editor, "Compile"),
+            (Tab::Run, "Start native run"),
+            (Tab::Bindings, "Generate Go binding"),
+        ] {
+            harness.state_mut().tab = tab;
+            harness.run_steps(2);
+            assert!(
+                harness
+                    .query_by_role_and_label(Role::Button, expected_button)
+                    .is_some(),
+                "expected button {expected_button} on {tab:?} at 960x720"
+            );
+        }
     }
 }
