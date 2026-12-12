@@ -228,6 +228,26 @@ struct Limits {
 }
 
 impl Document {
+    pub fn visual_anchor(&self, key: &str) -> Option<&VisualAnchor> {
+        self.targets.get(key)?.visual.as_ref()
+    }
+
+    pub fn update_visual_anchor(
+        &mut self,
+        key: &str,
+        search: PixelRect,
+        click: PixelPoint,
+    ) -> Result<(), String> {
+        let visual = self
+            .targets
+            .get_mut(key)
+            .and_then(|target| target.visual.as_mut())
+            .ok_or_else(|| format!("Visual target `{key}` no longer exists."))?;
+        visual.search = search;
+        visual.click = click;
+        Ok(())
+    }
+
     pub fn insert_visual(&mut self, key: &str, visual: VisualAnchor) -> Result<(), String> {
         if key.is_empty()
             || key.len() > 96
@@ -247,9 +267,94 @@ impl Document {
         );
         Ok(())
     }
+
+    pub fn insert_semantic_target(
+        &mut self,
+        key: &str,
+        role: &str,
+        name: &str,
+        identifier: &str,
+        ancestor: &str,
+    ) -> Result<(), String> {
+        if key.is_empty()
+            || key.len() > 96
+            || self.targets.contains_key(key)
+            || self.targets.len() >= 128
+        {
+            return Err(
+                "Choose a new target key of at most 96 characters; the target limit is 128.".into(),
+            );
+        }
+        let role = role.trim();
+        let name = name.trim();
+        let identifier = identifier.trim();
+        let ancestor = ancestor.trim();
+        if role.is_empty() && name.is_empty() && identifier.is_empty() {
+            return Err(
+                "Picked node has no role, name, or identifier for a semantic target.".into(),
+            );
+        }
+        let stability = if !identifier.is_empty() {
+            "identifier"
+        } else {
+            "semantic"
+        };
+        self.targets.insert(
+            key.into(),
+            Target {
+                strategies: vec![Strategy {
+                    role: role.into(),
+                    name: name.into(),
+                    identifier: identifier.into(),
+                    ancestor: ancestor.into(),
+                    ..Default::default()
+                }],
+                rationale: "Picked from captured frame".into(),
+                stability: stability.into(),
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+
+    pub fn rename_target(&mut self, old: &str, new: &str) -> Result<(), String> {
+        if new.is_empty() || new.len() > 96 || self.targets.contains_key(new) {
+            return Err("Target keys must be unique, nonempty, and at most 96 characters.".into());
+        }
+        let Some(target) = self.targets.remove(old) else {
+            return Err("Target to rename does not exist.".into());
+        };
+        self.targets.insert(new.into(), target);
+        for step in &mut self.steps {
+            if step.target == old {
+                step.target = new.into();
+            }
+        }
+        for recovery in &mut self.recoveries {
+            if recovery.when.target == old {
+                recovery.when.target = new.into();
+            }
+            if recovery.action.target == old {
+                recovery.action.target = new.into();
+            }
+        }
+        Ok(())
+    }
     /// Only call for source that the canonical compiler has accepted. This
     /// parser is a lossless form adapter, not another compiler.
     pub fn from_compiled_source(source: &str) -> Result<Self, String> {
+        Self::parse_bounded(source)
+    }
+
+    /// Losslessly parse an edited draft so structured forms stay synced with
+    /// raw JSON. This never certifies a capability or satisfies compilation;
+    /// backend `jarvis.capability.compile` remains required before invocation
+    /// or promotion.
+    pub fn try_parse_draft(source: &str) -> Result<Self, String> {
+        Self::parse_bounded(source)
+    }
+
+    fn parse_bounded(source: &str) -> Result<Self, String> {
         if source.len() > 1024 * 1024 {
             return Err("Document exceeds 1 MiB.".into());
         }
@@ -274,7 +379,7 @@ impl Document {
         Ok(source)
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+    pub fn ui(&mut self, ui: &mut egui::Ui, open_anchor_studio: &mut Option<String>) -> bool {
         let before = self.source();
         ui.heading("Structured capability editor");
         ui.label("Edit the artifact using forms. Compile to validate types, targets, edges and policy before registration or execution.");
@@ -360,10 +465,13 @@ impl Document {
                         let mut name = ui.data(|data| data.get_temp::<String>(draft_id)).unwrap_or_else(|| key.clone());
                         field(ui, "Target key", &mut name, 96);
                         ui.data_mut(|data| data.insert_temp(draft_id, name.clone()));
-                        if name != key && ui.button("Apply target rename and update step references").clicked() { rename = Some((key.clone(), name)); }
+                        if name != key && ui.button("Apply target rename and update step/recovery references").clicked() { rename = Some((key.clone(), name)); }
                         if let Some(visual) = &mut target.visual {
                             ui.label("Visual anchor · exact pixels · human approval required");
                             ui.small(format!("Template {} · {}×{} pixels; frame {}×{}; scale {}", visual.sha256, visual.width, visual.height, visual.frame_width, visual.frame_height, visual.scale));
+                            if ui.button("Open in Anchor Studio").clicked() {
+                                *open_anchor_studio = Some(key.clone());
+                            }
                             rect_ui(ui, "Search region", &mut visual.search, visual.frame_width, visual.frame_height);
                             number(ui, "Click X inside template", &mut visual.click.x, 0..=visual.width.saturating_sub(1));
                             number(ui, "Click Y inside template", &mut visual.click.y, 0..=visual.height.saturating_sub(1));
@@ -379,10 +487,13 @@ impl Document {
                                 ui.push_id(index, |ui| {
                                     ui.group(|ui| {
                                         ui.label(format!("Strategy {}", index + 1));
-                                        field(ui, "Role", &mut strategy.role, 512);
-                                        field(ui, "Exact accessible name", &mut strategy.name, 512);
-                                        field(ui, "Stable identifier", &mut strategy.identifier, 512);
-                                        field(ui, "Ancestor name", &mut strategy.ancestor, 512);
+                                        semantic_selector_ui(
+                                            ui,
+                                            &mut strategy.role,
+                                            &mut strategy.name,
+                                            &mut strategy.identifier,
+                                            &mut strategy.ancestor,
+                                        );
                                         if ui.button("Remove strategy").clicked() {
                                             remove_strategy = Some(index);
                                         }
@@ -407,10 +518,13 @@ impl Document {
                             }
                             if target.strategies.is_empty() {
                                 ui.label("Flat selector (no ladder)");
-                                field(ui, "Role", &mut target.role, 512);
-                                field(ui, "Exact accessible name", &mut target.name, 512);
-                                field(ui, "Stable identifier", &mut target.identifier, 512);
-                                field(ui, "Ancestor name", &mut target.ancestor, 512);
+                                semantic_selector_ui(
+                                    ui,
+                                    &mut target.role,
+                                    &mut target.name,
+                                    &mut target.identifier,
+                                    &mut target.ancestor,
+                                );
                             } else {
                                 target.role.clear();
                                 target.name.clear();
@@ -423,13 +537,10 @@ impl Document {
                 });
             }
             if let Some(key) = remove { self.targets.remove(&key); }
-            if let Some((old, new)) = rename {
-                if new.is_empty() || self.targets.contains_key(&new) {
-                    ui.colored_label(egui::Color32::RED, "Target keys must be unique and nonempty.");
-                } else if let Some(target) = self.targets.remove(&old) {
-                    self.targets.insert(new.clone(), target);
-                    for step in &mut self.steps { if step.target == old { step.target = new.clone(); } }
-                }
+            if let Some((old, new)) = rename
+                && let Err(error) = self.rename_target(&old, &new)
+            {
+                ui.colored_label(egui::Color32::RED, error);
             }
             if ui.add_enabled(self.targets.len() < 128, egui::Button::new("Add semantic target")).clicked() {
                 self.targets.insert(
@@ -492,11 +603,18 @@ impl Document {
                 ui.push_id(index, |ui| {
                     ui.group(|ui| {
                         field(ui, "Outcome ID", &mut outcome.id, 96);
-                        choice(ui, "Outcome kind", &mut outcome.kind, &["success", "business"]);
+                        choice(
+                            ui,
+                            "Outcome kind",
+                            &mut outcome.kind,
+                            &["success", "business"],
+                        );
                         field(ui, "Description", &mut outcome.description, 512);
                         let joined = outcome.outputs.join(",");
                         let mut draft = joined.clone();
-                        if field(ui, "Output names (comma-separated)", &mut draft, 512) && draft != joined {
+                        if field(ui, "Output names (comma-separated)", &mut draft, 512)
+                            && draft != joined
+                        {
                             outcome.outputs = draft
                                 .split(',')
                                 .map(str::trim)
@@ -533,26 +651,7 @@ impl Document {
                     ui.group(|ui| {
                         field(ui, "Recovery ID", &mut recovery.id, 96);
                         choice(ui, "When target", &mut recovery.when.target, &targets);
-                        let predicate = recovery.when.predicate.get_or_insert_with(|| Predicate {
-                            op: "exists".into(),
-                            ..Default::default()
-                        });
-                        choice(
-                            ui,
-                            "When predicate",
-                            &mut predicate.op,
-                            &["exists", "equals", "not_equals", "contains"],
-                        );
-                        if predicate.op != "exists" {
-                            reference_ui(
-                                ui,
-                                "Expected",
-                                predicate.expected.get_or_insert_with(|| Reference {
-                                    source: "literal".into(),
-                                    ..Default::default()
-                                }),
-                            );
-                        }
+                        predicate_ui(ui, "When predicate", &mut recovery.when.predicate);
                         choice(ui, "Action kind", &mut recovery.action.kind, &["press"]);
                         choice(ui, "Action target", &mut recovery.action.target, &targets);
                         number(ui, "Max applications", &mut recovery.max, 1..=8);
@@ -566,7 +665,10 @@ impl Document {
                 self.recoveries.remove(index);
             }
             if ui
-                .add_enabled(self.recoveries.len() < 64, egui::Button::new("Add recovery"))
+                .add_enabled(
+                    self.recoveries.len() < 64,
+                    egui::Button::new("Add recovery"),
+                )
                 .clicked()
             {
                 let default_target = self.targets.keys().next().cloned().unwrap_or_default();
@@ -678,7 +780,12 @@ impl Document {
                                 }
                             } else {
                                 choice(ui, "Target", &mut step.target, &targets);
-                                choice(ui, "Business effect", &mut step.effect, &["read", "change"]);
+                                choice(
+                                    ui,
+                                    "Business effect",
+                                    &mut step.effect,
+                                    &["read", "change"],
+                                );
                             }
                             if matches!(step.kind.as_str(), "set_value" | "type_text" | "scroll") {
                                 reference_ui(
@@ -691,26 +798,7 @@ impl Document {
                                 );
                             }
                             if matches!(step.kind.as_str(), "assert" | "wait" | "branch") {
-                                let predicate = step.predicate.get_or_insert_with(|| Predicate {
-                                    op: "exists".into(),
-                                    ..Default::default()
-                                });
-                                choice(
-                                    ui,
-                                    "Predicate",
-                                    &mut predicate.op,
-                                    &["exists", "equals", "not_equals", "contains"],
-                                );
-                                if predicate.op != "exists" {
-                                    reference_ui(
-                                        ui,
-                                        "Expected",
-                                        predicate.expected.get_or_insert_with(|| Reference {
-                                            source: "literal".into(),
-                                            ..Default::default()
-                                        }),
-                                    );
-                                }
+                                predicate_ui(ui, "Predicate", &mut step.predicate);
                             }
                             if step.kind == "extract" {
                                 field(ui, "Output name", &mut step.output, 96);
@@ -821,6 +909,42 @@ fn choice(ui: &mut egui::Ui, label: &str, value: &mut String, options: &[&str]) 
         });
 }
 
+fn semantic_selector_ui(
+    ui: &mut egui::Ui,
+    role: &mut String,
+    name: &mut String,
+    identifier: &mut String,
+    ancestor: &mut String,
+) {
+    field(ui, "Role", role, 512);
+    field(ui, "Exact accessible name", name, 512);
+    field(ui, "Stable identifier", identifier, 512);
+    field(ui, "Ancestor name", ancestor, 512);
+}
+
+fn predicate_ui(ui: &mut egui::Ui, label: &str, predicate: &mut Option<Predicate>) {
+    let predicate = predicate.get_or_insert_with(|| Predicate {
+        op: "exists".into(),
+        ..Default::default()
+    });
+    choice(
+        ui,
+        label,
+        &mut predicate.op,
+        &["exists", "equals", "not_equals", "contains"],
+    );
+    if predicate.op != "exists" {
+        reference_ui(
+            ui,
+            "Expected",
+            predicate.expected.get_or_insert_with(|| Reference {
+                source: "literal".into(),
+                ..Default::default()
+            }),
+        );
+    }
+}
+
 fn reference_ui(ui: &mut egui::Ui, label: &str, value: &mut Reference) {
     ui.push_id(label, |ui| {
         ui.label(label);
@@ -880,6 +1004,61 @@ fn reference_ui(ui: &mut egui::Ui, label: &str, value: &mut Reference) {
 #[cfg(test)]
 mod tests {
     use super::Document;
+    use eframe::egui;
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    use serde_json::{Value, json};
+
+    fn document_harness(doc: Document) -> Harness<'static, Document> {
+        Harness::builder()
+            .with_size(egui::vec2(1280.0, 2000.0))
+            .build_ui_state(
+                |ui, doc| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        doc.ui(ui, &mut None);
+                    });
+                },
+                doc,
+            )
+    }
+
+    fn set_text_value(harness: &mut Harness<'static, Document>, label: &str, value: &str) {
+        let (target_node, target_tree) = harness
+            .get_by_role_and_label(egui::accesskit::Role::TextInput, label)
+            .accesskit_node()
+            .locate();
+        harness.event(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_node,
+                target_tree,
+                data: Some(egui::accesskit::ActionData::Value(value.into())),
+            },
+        ));
+        harness.run_steps(2);
+    }
+
+    fn minimal_doc(targets: Value, recoveries: Value, steps: Value) -> Document {
+        let source = json!({
+            "schema_version": 1,
+            "id": "test.doc",
+            "revision": "1",
+            "application": "jarvis-bank",
+            "targets": targets,
+            "recoveries": recoveries,
+            "steps": steps,
+            "limits": {
+                "max_actions": 10,
+                "active_seconds": 60,
+                "observation_attempts": 2,
+                "intervention_seconds": 60
+            }
+        });
+        Document::from_compiled_source(&source.to_string()).unwrap()
+    }
+
     #[test]
     fn canonical_fields_survive_structured_round_trip() {
         for source in [
@@ -900,6 +1079,7 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn unsupported_fields_are_refused_instead_of_silently_erased() {
         let source = include_str!("../../../../examples/balance.json")
@@ -910,5 +1090,258 @@ mod tests {
                 .unwrap()
                 .contains("unknown field")
         );
+    }
+
+    #[test]
+    fn insert_semantic_target_populates_strategy_and_enforces_limits() {
+        let mut doc =
+            Document::from_compiled_source(include_str!("../../../../examples/balance.json"))
+                .unwrap();
+        doc.insert_semantic_target(
+            "submit_btn",
+            "button",
+            "Submit",
+            "btn-submit",
+            "Lookup Form",
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&doc.source().unwrap()).unwrap();
+        let target = &value["targets"]["submit_btn"];
+        assert_eq!(target["stability"], "identifier");
+        assert_eq!(target["strategies"][0]["role"], "button");
+        assert_eq!(target["strategies"][0]["name"], "Submit");
+        assert_eq!(target["strategies"][0]["identifier"], "btn-submit");
+        assert_eq!(target["strategies"][0]["ancestor"], "Lookup Form");
+
+        // Duplicate key is rejected.
+        assert!(
+            doc.insert_semantic_target("submit_btn", "button", "Submit", "", "")
+                .is_err()
+        );
+        // Empty semantic attributes are rejected.
+        assert!(
+            doc.insert_semantic_target("empty_attr", "", "", "", "")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn strategy_rung_semantic_selector_fields_edit_via_accesskit() {
+        let doc = minimal_doc(
+            json!({
+                "search": {
+                    "strategies": [{
+                        "role": "button",
+                        "name": "Search"
+                    }]
+                }
+            }),
+            json!([]),
+            json!([]),
+        );
+        let mut harness = document_harness(doc);
+        harness.run_steps(2);
+        harness.get_by_label("Targets").click();
+        harness.run_steps(2);
+
+        set_text_value(&mut harness, "Role", "link");
+        set_text_value(&mut harness, "Exact accessible name", "Find member");
+        set_text_value(&mut harness, "Stable identifier", "btn_search");
+        set_text_value(&mut harness, "Ancestor name", "Toolbar");
+
+        let edited: Value = serde_json::from_str(&harness.state().source().unwrap()).unwrap();
+        let rung = &edited["targets"]["search"]["strategies"][0];
+        assert_eq!(rung["role"], "link");
+        assert_eq!(rung["name"], "Find member");
+        assert_eq!(rung["identifier"], "btn_search");
+        assert_eq!(rung["ancestor"], "Toolbar");
+        assert!(edited["targets"]["search"].get("role").is_none());
+    }
+
+    #[test]
+    fn flat_target_semantic_selector_fields_edit_via_accesskit() {
+        let doc = minimal_doc(
+            json!({
+                "status": {
+                    "role": "text_field",
+                    "name": "Status"
+                }
+            }),
+            json!([]),
+            json!([]),
+        );
+        let mut harness = document_harness(doc);
+        harness.run_steps(2);
+        harness.get_by_label("Targets").click();
+        harness.run_steps(2);
+
+        set_text_value(&mut harness, "Role", "label");
+        set_text_value(&mut harness, "Exact accessible name", "Banner status");
+        set_text_value(&mut harness, "Stable identifier", "status_banner");
+        set_text_value(&mut harness, "Ancestor name", "Main form");
+
+        let edited: Value = serde_json::from_str(&harness.state().source().unwrap()).unwrap();
+        let target = &edited["targets"]["status"];
+        assert_eq!(target["role"], "label");
+        assert_eq!(target["name"], "Banner status");
+        assert_eq!(target["identifier"], "status_banner");
+        assert_eq!(target["ancestor"], "Main form");
+        assert!(target.get("strategies").is_none());
+    }
+
+    #[test]
+    fn recovery_predicate_initializes_edits_expected_and_preserves_it_on_exists() {
+        let doc = minimal_doc(
+            json!({
+                "banner": { "role": "label", "name": "Banner" },
+                "dismiss": { "role": "button", "name": "Dismiss" }
+            }),
+            json!([
+                {
+                    "id": "dismiss_banner",
+                    "when": { "target": "banner" },
+                    "action": { "kind": "press", "target": "dismiss" },
+                    "max": 1
+                }
+            ]),
+            json!([]),
+        );
+        let mut harness = document_harness(doc);
+        harness.run_steps(2);
+        harness.get_by_label("Recoveries").click();
+        harness.run_steps(2);
+
+        // None predicate is initialized to "exists" and Expected reference is hidden.
+        let initialized: Value = serde_json::from_str(&harness.state().source().unwrap()).unwrap();
+        assert_eq!(
+            initialized["recoveries"][0]["when"]["predicate"]["op"],
+            "exists"
+        );
+        assert!(harness.query_by_label("When predicate").is_some());
+        assert!(harness.query_by_label("Literal text").is_none());
+
+        // Switching to a non-exists op renders Expected and allows editing its literal text.
+        harness.state_mut().recoveries[0]
+            .when
+            .predicate
+            .as_mut()
+            .unwrap()
+            .op = "contains".into();
+        harness.run_steps(2);
+        set_text_value(&mut harness, "Literal text", "Session expired");
+
+        let with_expected: Value =
+            serde_json::from_str(&harness.state().source().unwrap()).unwrap();
+        assert_eq!(
+            with_expected["recoveries"][0]["when"]["predicate"]["expected"]["literal"]["text"],
+            "Session expired"
+        );
+
+        // Switching back to "exists" hides Expected without erasing predicate.expected.
+        harness.state_mut().recoveries[0]
+            .when
+            .predicate
+            .as_mut()
+            .unwrap()
+            .op = "exists".into();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Literal text").is_none());
+        let preserved: Value = serde_json::from_str(&harness.state().source().unwrap()).unwrap();
+        assert_eq!(
+            preserved["recoveries"][0]["when"]["predicate"]["op"],
+            "exists"
+        );
+        assert_eq!(
+            preserved["recoveries"][0]["when"]["predicate"]["expected"]["literal"]["text"],
+            "Session expired"
+        );
+    }
+
+    #[test]
+    fn rename_target_propagates_across_steps_and_recoveries() {
+        let mut doc =
+            Document::from_compiled_source(include_str!("../../../../examples/balance.json"))
+                .unwrap();
+        // In balance.json: "search" is referenced in steps[1].target and recoveries[0].when.target;
+        // "dismiss" is referenced in recoveries[0].action.target.
+        doc.rename_target("search", "lookup_btn").unwrap();
+        doc.rename_target("dismiss", "close_overlay").unwrap();
+
+        let value: serde_json::Value = serde_json::from_str(&doc.source().unwrap()).unwrap();
+        assert!(value["targets"].get("search").is_none());
+        assert!(value["targets"].get("lookup_btn").is_some());
+        assert!(value["targets"].get("dismiss").is_none());
+        assert!(value["targets"].get("close_overlay").is_some());
+        assert_eq!(value["steps"][1]["target"], "lookup_btn");
+        assert_eq!(value["recoveries"][0]["when"]["target"], "lookup_btn");
+        assert_eq!(value["recoveries"][0]["action"]["target"], "close_overlay");
+
+        // Duplicate or empty rename is rejected without losing existing target.
+        assert!(doc.rename_target("lookup_btn", "balance").is_err());
+        assert!(doc.rename_target("lookup_btn", "").is_err());
+        assert!(doc.targets.contains_key("lookup_btn"));
+    }
+
+    #[test]
+    fn step_predicate_renders_for_assert_wait_branch_and_not_press() {
+        for kind in ["assert", "wait", "branch"] {
+            let doc = minimal_doc(
+                json!({
+                    "status": { "role": "text_field", "name": "Status" }
+                }),
+                json!([]),
+                json!([
+                    {
+                        "id": "check",
+                        "kind": kind,
+                        "target": "status",
+                        "effect": "read"
+                    }
+                ]),
+            );
+            let mut harness = document_harness(doc);
+            harness.run_steps(2);
+            harness.get_by_label(&format!("1. check · {kind}")).click();
+            harness.run_steps(2);
+
+            let initialized: Value =
+                serde_json::from_str(&harness.state().source().unwrap()).unwrap();
+            assert_eq!(initialized["steps"][0]["predicate"]["op"], "exists");
+            assert!(harness.query_by_label("Predicate").is_some());
+            assert!(harness.query_by_label("Literal text").is_none());
+
+            harness.state_mut().steps[0].predicate.as_mut().unwrap().op = "equals".into();
+            harness.run_steps(2);
+            set_text_value(&mut harness, "Literal text", "Ready");
+
+            let edited: Value = serde_json::from_str(&harness.state().source().unwrap()).unwrap();
+            assert_eq!(
+                edited["steps"][0]["predicate"]["expected"]["literal"]["text"],
+                "Ready"
+            );
+        }
+
+        // Non-predicate step kind must not render "Predicate" or populate step.predicate.
+        let doc = minimal_doc(
+            json!({
+                "search": { "role": "button", "name": "Search" }
+            }),
+            json!([]),
+            json!([
+                {
+                    "id": "press_search",
+                    "kind": "press",
+                    "target": "search",
+                    "effect": "read"
+                }
+            ]),
+        );
+        let mut harness = document_harness(doc);
+        harness.run_steps(2);
+        harness.get_by_label("1. press_search · press").click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Predicate").is_none());
+        let serialized: Value = serde_json::from_str(&harness.state().source().unwrap()).unwrap();
+        assert!(serialized["steps"][0].get("predicate").is_none());
     }
 }

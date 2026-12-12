@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,7 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
@@ -29,16 +32,17 @@ type Config struct {
 	Operator string
 }
 type App struct {
-	jobs        jobRegistry
-	cfg         Config
-	ctx         context.Context
-	cancel      context.CancelFunc
-	mu          sync.Mutex
-	inputsMu    sync.Mutex
-	active      string
-	runs        map[string]*runEntry
-	client      *computer.Client
-	credentials *credentials.Resolver
+	jobs           jobRegistry
+	cfg            Config
+	ctx            context.Context
+	cancel         context.CancelFunc
+	mu             sync.Mutex
+	inputsMu       sync.Mutex
+	active         string
+	runs           map[string]*runEntry
+	client         *computer.Client
+	credentials    *credentials.Resolver
+	assistProvider func() llm.Provider
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -50,29 +54,75 @@ type StartRequest struct {
 	Variant        string                    `json:"variant,omitempty"`
 	Assisted       bool                      `json:"assisted,omitempty"`
 }
+type AssistanceReadiness struct {
+	Eligible        bool     `json:"eligible"`
+	Running         bool     `json:"running"`
+	Used            bool     `json:"used"`
+	EligibleTargets []string `json:"eligible_targets"`
+	BlockingReasons []string `json:"blocking_reasons"`
+}
+
 type RunView struct {
-	Admission         computer.AttachmentReadiness   `json:"admission"`
-	RunID             string                         `json:"run_id"`
-	State             workflow.State                 `json:"state"`
-	PendingActionID   string                         `json:"pending_action_id"`
-	ProgramGeneration uint64                         `json:"program_generation"`
-	Capability        workflow.Capability            `json:"capability"`
-	EvidenceDir       string                         `json:"evidence_dir"`
-	Finished          bool                           `json:"finished"`
-	Error             string                         `json:"error,omitempty"`
-	Report            *evidence.Report               `json:"report,omitempty"`
-	Observation       *computer.Observation          `json:"observation,omitempty"`
-	Records           []computer.Record              `json:"records"`
-	TotalRecords      int                            `json:"total_records"`
-	Assistance        string                         `json:"assistance,omitempty"`
-	Assisted          bool                           `json:"assisted"`
-	Controller        string                         `json:"controller,omitempty"`
-	Interventions     []computer.InterventionRequest `json:"interventions,omitempty"`
+	Admission           computer.AttachmentReadiness   `json:"admission"`
+	RunID               string                         `json:"run_id"`
+	State               workflow.State                 `json:"state"`
+	PendingActionID     string                         `json:"pending_action_id"`
+	ProgramGeneration   uint64                         `json:"program_generation"`
+	Capability          workflow.Capability            `json:"capability"`
+	EvidenceDir         string                         `json:"evidence_dir"`
+	Finished            bool                           `json:"finished"`
+	Error               string                         `json:"error,omitempty"`
+	Report              *evidence.Report               `json:"report,omitempty"`
+	Observation         *computer.Observation          `json:"observation,omitempty"`
+	Records             []computer.Record              `json:"records"`
+	TotalRecords        int                            `json:"total_records"`
+	MatchedRecords      int                            `json:"matched_records,omitempty"`
+	Offset              int                            `json:"offset,omitempty"`
+	Assistance          string                         `json:"assistance,omitempty"`
+	Assisted            bool                           `json:"assisted"`
+	AssistanceReadiness AssistanceReadiness            `json:"assistance_readiness"`
+	Controller          string                         `json:"controller,omitempty"`
+	Interventions       []computer.InterventionRequest `json:"interventions,omitempty"`
 	// Operator is "agent" for a run an agent operated in yolo mode. Such a run
 	// is never evidence of a human approval.
-	Operator       string                     `json:"operator,omitempty"`
-	Reconciliation *Reconciliation            `json:"reconciliation,omitempty"`
-	Matching       *computer.MatchDiagnostics `json:"matching,omitempty"`
+	Operator          string                     `json:"operator,omitempty"`
+	Reconciliation    *Reconciliation            `json:"reconciliation,omitempty"`
+	Matching          *computer.MatchDiagnostics `json:"matching,omitempty"`
+	DiscoveryProgress *DiscoveryProgress         `json:"discovery_progress,omitempty"`
+}
+
+// DiscoveryUsage holds cumulative token counts observed during discovery.
+type DiscoveryUsage struct {
+	InputTokens      int `json:"input_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	CacheReadTokens  int `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens  int `json:"reasoning_tokens,omitempty"`
+}
+
+// DiscoveryBudgetSummary summarizes campaign ledger spend against the soft cap.
+type DiscoveryBudgetSummary struct {
+	CommittedNanoUSD int64  `json:"committed_nano_usd"`
+	InFlightNanoUSD  int64  `json:"in_flight_nano_usd"`
+	SoftCapNanoUSD   int64  `json:"soft_cap_nano_usd"`
+	RemainingNanoUSD int64  `json:"remaining_nano_usd"`
+	CommittedUSD     string `json:"committed_usd,omitempty"`
+	RemainingUSD     string `json:"remaining_usd,omitempty"`
+}
+
+// DiscoveryProgress reports live telemetry for an active or completed discovery run.
+// Every field is an exported value type so ownedCopy copies RunView with no hidden references.
+type DiscoveryProgress struct {
+	ModelSteps     int                    `json:"model_steps"`
+	MaxModelSteps  int                    `json:"max_model_steps"`
+	DesktopActions int                    `json:"desktop_actions"`
+	MaxActions     int                    `json:"max_actions"`
+	ActiveTool     string                 `json:"active_tool,omitempty"`
+	LastTool       string                 `json:"last_tool,omitempty"`
+	LastToolStatus string                 `json:"last_tool_status,omitempty"`
+	Usage          DiscoveryUsage         `json:"usage"`
+	ElapsedMS      int64                  `json:"elapsed_ms"`
+	Budget         DiscoveryBudgetSummary `json:"budget"`
 }
 type runEntry struct {
 	mu        sync.Mutex
@@ -92,6 +142,7 @@ type runEntry struct {
 	assisted          bool
 	assistanceRunning bool
 	assistanceUsed    bool
+	assistCancel      context.CancelFunc
 }
 
 func New(ctx context.Context, cfg Config) (*App, error) {
@@ -225,6 +276,97 @@ func identifier() (string, error) {
 	}
 	return hex.EncodeToString(b[:]), nil
 }
+
+type runAdmission struct {
+	phase             workflow.Phase
+	timeout           time.Duration
+	program           *workflow.Program
+	assisted          bool
+	programGeneration uint64
+	inputs            map[string]workflow.Value
+}
+
+func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[string]workflow.Value, error) {
+	id, err := identifier()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if spec.timeout > 0 {
+		ctx, cancel = context.WithTimeout(a.ctx, spec.timeout)
+	} else {
+		ctx, cancel = context.WithCancel(a.ctx)
+	}
+	view := RunView{
+		RunID:             id,
+		State:             workflow.State{Phase: spec.phase},
+		ProgramGeneration: spec.programGeneration,
+		EvidenceDir:       filepath.Join(a.cfg.Root, "evidence", "private", id),
+		Records:           []computer.Record{},
+		Operator:          a.cfg.Operator,
+	}
+	if spec.program != nil {
+		view.Capability = spec.program.Capability()
+	}
+	entry := &runEntry{
+		startedAt: time.Now().UTC(),
+		program:   spec.program,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		assisted:  spec.assisted,
+		view:      view,
+	}
+	inputs := make(map[string]workflow.Value, len(spec.inputs))
+	for k, v := range spec.inputs {
+		inputs[k] = v
+	}
+	if admitGate != nil {
+		admitGate()
+	}
+	a.mu.Lock()
+	if err := a.ctx.Err(); err != nil {
+		a.mu.Unlock()
+		cancel()
+		return nil, nil, nil, err
+	}
+	if a.active != "" {
+		owner := a.active
+		a.mu.Unlock()
+		cancel()
+		return nil, nil, nil, errors.New("interactive desktop already owned by run " + owner)
+	}
+	if len(a.runs) >= 512 {
+		a.mu.Unlock()
+		cancel()
+		return nil, nil, nil, errors.New("512-run session limit reached; restart host after exporting evidence")
+	}
+	a.active = id
+	a.runs[id] = entry
+	a.mu.Unlock()
+	return ctx, entry, inputs, nil
+}
+
+func (a *App) finishRun(e *runEntry, finalize func(*runEntry)) {
+	if e.cancel != nil {
+		e.cancel()
+	}
+	a.mu.Lock()
+	if a.active == e.view.RunID {
+		a.active = ""
+	}
+	a.mu.Unlock()
+	e.mu.Lock()
+	if finalize != nil {
+		finalize(e)
+	}
+	e.view.Finished = true
+	e.mu.Unlock()
+	close(e.done)
+}
+
 func (a *App) Start(req StartRequest) (string, error) {
 	if err := a.ctx.Err(); err != nil {
 		return "", err
@@ -263,125 +405,68 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if contractDoc.SchemaVersion != 1 || len(contractDoc.Criteria) == 0 {
 		return "", errors.New("independent acceptance contract required")
 	}
-	id, err := identifier()
+	ctx, entry, inputs, err := a.admitRun(runAdmission{
+		phase:             "admitted",
+		program:           p,
+		assisted:          req.Assisted,
+		programGeneration: 1,
+		inputs:            req.Inputs,
+	})
 	if err != nil {
 		return "", err
 	}
-	ctx, cancel := context.WithCancel(a.ctx)
-	entry := &runEntry{startedAt: time.Now().UTC(), program: p, cancel: cancel, done: make(chan struct{}), view: RunView{RunID: id, State: workflow.State{Phase: "admitted"}, Capability: p.Capability(), EvidenceDir: filepath.Join(a.cfg.Root, "evidence", "private", id), Records: []computer.Record{}}}
-	entry.assisted = req.Assisted
-	entry.view.ProgramGeneration = 1
-	entry.view.Operator = a.cfg.Operator
-	inputs := make(map[string]workflow.Value, len(req.Inputs))
-	for k, v := range req.Inputs {
-		inputs[k] = v
-	}
 	req.Inputs = inputs
-	if admitGate != nil {
-		admitGate()
-	}
-	a.mu.Lock()
-	if err := a.ctx.Err(); err != nil {
-		a.mu.Unlock()
-		cancel()
-		return "", err
-	}
-	if a.active != "" {
-		a.mu.Unlock()
-		cancel()
-		return "", errors.New("interactive desktop already owned by run " + a.active)
-	}
-	if len(a.runs) >= 512 {
-		a.mu.Unlock()
-		cancel()
-		return "", errors.New("512-run session limit reached; restart host after exporting evidence")
-	}
-	a.active = id
-	a.runs[id] = entry
-	a.mu.Unlock()
+	id := entry.view.RunID
 	go a.execute(ctx, entry, p, binding, contract, req)
 	return id, nil
 }
 func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest) {
 	var failure error
 	defer func() {
-		e.cancel()
-		a.mu.Lock()
-		if a.active == e.view.RunID {
-			a.active = ""
-		}
-		a.mu.Unlock()
-		e.mu.Lock()
-		if failure != nil {
-			e.view.Error = failure.Error()
-		}
-		e.view.Finished = true
-		e.mu.Unlock()
-		close(e.done)
+		a.finishRun(e, func(e *runEntry) {
+			if failure != nil {
+				e.view.Error = failure.Error()
+			}
+		})
 	}()
-	client, err := a.broker()
+	var extraArgs []string
+	if req.Fault != "" && req.Fault != "none" {
+		extraArgs = append(extraArgs, "--fault", req.Fault)
+	}
+	if req.Variant != "" && req.Variant != "none" {
+		extraArgs = append(extraArgs, "--variant", req.Variant)
+	}
+	bs, err := a.openBankSession(ctx, bankSessionOptions{
+		RunID:           e.view.RunID,
+		Tenant:          req.Tenant,
+		PID:             req.PID,
+		BankDirName:     e.view.RunID,
+		ExtraArgs:       extraArgs,
+		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
+		ExpectedTitle:   binding.Profile.WindowTitle,
+		OnAdmission: func(admission computer.AttachmentReadiness) {
+			e.mu.Lock()
+			e.view.Admission = admission
+			e.mu.Unlock()
+		},
+		MismatchError: func(string) error {
+			return errors.New("attached window does not match the bank profile")
+		},
+	})
 	if err != nil {
 		failure = err
 		return
 	}
-	pid := req.PID
-	var bank *ownedBank
-	if pid == 0 {
-		bankDir := filepath.Join(a.cfg.Root, ".local", "bank", e.view.RunID)
-		if err = os.MkdirAll(bankDir, 0700); err != nil {
-			failure = err
-			return
-		}
-		args := []string{"--tenant", req.Tenant, "--state", filepath.Join(bankDir, "state.json")}
-		if req.Fault != "" && req.Fault != "none" {
-			args = append(args, "--fault", req.Fault)
-		}
-		if req.Variant != "" && req.Variant != "none" {
-			args = append(args, "--variant", req.Variant)
-		}
-		bank, err = startOwnedBank(ctx, a.cfg.Bank, args...)
-		if err != nil {
-			failure = err
-			return
-		}
-		pid = uint32(bank.cmd.Process.Pid)
-		defer func() {
-			failure = errors.Join(failure, bank.stop())
-		}()
-
-	}
-	// No deadline of Jarvis's own: AttachFocusedReady bounds itself (25 s) and
-	// lets an attempt in flight finish, where a shorter deadline here would cut
-	// it off and retire the broker for a slow window instead of reporting it.
-	session, admission, err := client.AttachFocusedReady(ctx, e.view.RunID, pid, binding.Profile.ReadOnlyTargets)
-	e.mu.Lock()
-	e.view.Admission = admission
-	e.mu.Unlock()
-	if err != nil {
-		err = bank.admissionError(err)
-		failure = errors.Join(err, a.discardBroker(client))
-		return
-	}
-	defer func() {
+	defer bs.close(&failure, func() computer.Session {
 		e.mu.Lock()
 		s := e.session
 		if e.run != nil {
 			s.Epoch = e.run.Snapshot().Epoch
 		}
 		e.mu.Unlock()
-		if s.ID == "" {
-			s = session
-		}
-		c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if _, err := client.Control(c, s, "detach"); err != nil && failure == nil {
-			failure = err
-		}
-	}()
-	if session.Window.Title != binding.Profile.WindowTitle {
-		failure = errors.New("attached window does not match the bank profile")
-		return
-	}
+		return s
+	})
+	client, session := bs.client, bs.session
 	recorder, err := NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
 	if err != nil {
 		failure = err
@@ -439,22 +524,21 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	if result.State.Phase == workflow.Unknown {
 		fenced := session
 		fenced.Epoch = result.State.Epoch
-		reconciliation, observation := observeUnknown(ctx, client, fenced, privacy, result.State, recorder.lastActionID())
-		if observation != nil {
-			if err = onRecord(computer.Record{Kind: "observation", Stage: "outcome_reconciliation", ActionID: reconciliation.ActionID, Actor: "coordinator", Epoch: fenced.Epoch, Observation: observation}); err != nil {
-				failure = err
-				recorder.file.Close()
-				return
-			}
-		}
-		if err = recorder.RecordReconciliation(reconciliation); err != nil {
+		if err = reconcileUnknownOutcome(ctx, reconciliationRequest{
+			observer: client,
+			session:  fenced,
+			privacy:  privacy,
+			state:    result.State,
+			actionID: recorder.lastActionID(),
+			onRecord: onRecord,
+			persist:  recorder.RecordReconciliation,
+			entry:    e,
+			failFast: true,
+		}); err != nil {
 			failure = err
 			recorder.file.Close()
 			return
 		}
-		e.mu.Lock()
-		e.view.Reconciliation = &reconciliation
-		e.mu.Unlock()
 	}
 	if err = recorder.Finish(result, run.Interventions()); err != nil {
 		failure = err
@@ -536,10 +620,21 @@ func (a *App) Get(id string) (RunView, error) { return a.GetSince(id, 0) }
 // The view is a private copy: nothing in it aliases run state, so a caller may
 // write to any part of it (TestGetViewCannotMutateRunState).
 func (a *App) GetSince(id string, cursor int) (RunView, error) {
+	return a.runView(id, cursor, nil)
+}
+
+// recordPage selects the page of source records a paged query returns and
+// reports how many source records matched and the page's offset.
+type recordPage func(source []computer.Record) (page []computer.Record, matched, offset int)
+
+// runView assembles a private copy of the run view holding the records from
+// index cursor on, narrowed by sel when it is non-nil.
+func (a *App) runView(id string, cursor int, sel recordPage) (RunView, error) {
 	e, err := a.entry(id)
 	if err != nil {
 		return RunView{}, err
 	}
+	geminiConfigured := a.geminiConfigured()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if cursor < 0 || cursor > len(e.view.Records) {
@@ -548,8 +643,16 @@ func (a *App) GetSince(id string, cursor int) (RunView, error) {
 	total := len(e.view.Records)
 	v := e.view
 	v.Records = v.Records[cursor:]
+	if sel != nil {
+		v.Records, v.MatchedRecords, v.Offset = sel(v.Records)
+	}
 	v.Assisted = e.assisted
 	v.TotalRecords = total
+	if v.DiscoveryProgress != nil && !v.Finished && !e.startedAt.IsZero() {
+		p := *v.DiscoveryProgress
+		p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+		v.DiscoveryProgress = &p
+	}
 	live := e.liveSource
 	if live == nil && e.run != nil {
 		live = e.run
@@ -560,6 +663,7 @@ func (a *App) GetSince(id string, cursor int) (RunView, error) {
 		v.Controller = live.Controller()
 		v.Interventions = live.Interventions()
 	}
+	v.AssistanceReadiness = computeAssistanceReadiness(e, v.State, v.Observation, live != nil, geminiConfigured)
 	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
 		if e.program != nil {
 			v.PendingActionID = v.State.ActionID(e.program)
@@ -572,6 +676,116 @@ func (a *App) GetSince(id string, cursor int) (RunView, error) {
 	// The copy is the last step, after every live value is in v, so nothing the
 	// caller can reach is owned by the run, whether or not the run copied it.
 	return ownedCopy(v), nil
+}
+
+// RunQuery carries optional filter and pagination parameters for jarvis.run.get.
+// When all filter and paging fields are empty/zero, QueryRun delegates to
+// GetSince to preserve incremental cursor polling semantics.
+type RunQuery struct {
+	RunID         string  `json:"run_id"`
+	CursorRecords int     `json:"cursor_records,omitempty"`
+	Query         string  `json:"query,omitempty"`
+	Kind          string  `json:"kind,omitempty"`
+	Stage         string  `json:"stage,omitempty"`
+	Actor         string  `json:"actor,omitempty"`
+	Epoch         *uint64 `json:"epoch,omitempty"`
+	RefusalsOnly  bool    `json:"refusals_only,omitempty"`
+	Offset        int     `json:"offset,omitempty"`
+	Limit         int     `json:"limit,omitempty"`
+}
+
+const (
+	defaultTimelinePageLimit = 200
+	maxTimelinePageLimit     = 4096
+)
+
+func (q RunQuery) isPagedOrFiltered() bool {
+	return strings.TrimSpace(q.Query) != "" ||
+		strings.TrimSpace(q.Kind) != "" ||
+		strings.TrimSpace(q.Stage) != "" ||
+		strings.TrimSpace(q.Actor) != "" ||
+		q.Epoch != nil ||
+		q.RefusalsOnly ||
+		q.Offset != 0 ||
+		q.Limit != 0
+}
+
+// QueryRun returns a RunView filtered and/or paginated according to q. When no
+// filter or pagination fields are set, it delegates to GetSince.
+func (a *App) QueryRun(q RunQuery) (RunView, error) {
+	if !q.isPagedOrFiltered() {
+		return a.GetSince(q.RunID, q.CursorRecords)
+	}
+	if q.Offset < 0 {
+		return RunView{}, errors.New("record offset must be non-negative")
+	}
+	if q.Limit < 0 {
+		return RunView{}, errors.New("record limit must be non-negative")
+	}
+	limit := q.Limit
+	if limit == 0 {
+		limit = defaultTimelinePageLimit
+	}
+	if limit > maxTimelinePageLimit {
+		limit = maxTimelinePageLimit
+	}
+	return a.runView(q.RunID, q.CursorRecords, func(source []computer.Record) ([]computer.Record, int, int) {
+		matched := 0
+		page := make([]computer.Record, 0, min(limit, len(source)))
+		for _, rec := range source {
+			if !recordMatches(rec, q) {
+				continue
+			}
+			if matched >= q.Offset && len(page) < limit {
+				page = append(page, rec)
+			}
+			matched++
+		}
+		return page, matched, q.Offset
+	})
+}
+
+func recordMatches(r computer.Record, q RunQuery) bool {
+	if kind := strings.TrimSpace(q.Kind); kind != "" {
+		if !strings.Contains(strings.ToLower(r.Kind), strings.ToLower(kind)) {
+			return false
+		}
+	}
+	if stage := strings.TrimSpace(q.Stage); stage != "" {
+		if !strings.Contains(strings.ToLower(r.Stage), strings.ToLower(stage)) {
+			return false
+		}
+	}
+	if actor := strings.TrimSpace(q.Actor); actor != "" {
+		if !strings.Contains(strings.ToLower(r.Actor), strings.ToLower(actor)) {
+			return false
+		}
+	}
+	if q.Epoch != nil && r.Epoch != *q.Epoch {
+		return false
+	}
+	if q.RefusalsOnly {
+		if r.Reason == "" && !strings.Contains(strings.ToLower(r.Kind), "refus") {
+			return false
+		}
+	}
+	if query := strings.ToLower(strings.TrimSpace(q.Query)); query != "" {
+		matched := strings.Contains(strings.ToLower(r.Kind), query) ||
+			strings.Contains(strings.ToLower(r.Stage), query) ||
+			strings.Contains(strings.ToLower(r.ActionID), query) ||
+			strings.Contains(strings.ToLower(r.Actor), query) ||
+			strings.Contains(strings.ToLower(r.Reason), query) ||
+			strings.Contains(strings.ToLower(r.StepKind), query) ||
+			strings.Contains(strings.ToLower(r.RecoveryID), query)
+		if !matched && r.Observation != nil {
+			matched = strings.Contains(strings.ToLower(r.Observation.ID), query) ||
+				strings.Contains(strings.ToLower(r.Observation.Window.Title), query)
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 // liveSource is what the view reads from a running run. *computer.Run is the
@@ -623,15 +837,22 @@ func (a *App) ListRuns() RunList {
 		out.Runs = append(out.Runs, RunSummary{RunID: e.view.RunID, StartedAt: e.startedAt, State: RunStateSummary{SessionID: s.SessionID, Epoch: s.Epoch, Phase: s.Phase}, Finished: e.view.Finished, Error: e.view.Error, EvidenceDir: e.view.EvidenceDir})
 		e.mu.Unlock()
 	}
-	sort.Slice(out.Runs, func(i, j int) bool {
-		if out.Runs[i].StartedAt.Equal(out.Runs[j].StartedAt) {
-			return out.Runs[i].RunID < out.Runs[j].RunID
-		}
-		return out.Runs[i].StartedAt.After(out.Runs[j].StartedAt)
+	slices.SortFunc(out.Runs, func(a, b RunSummary) int {
+		return cmp.Or(b.StartedAt.Compare(a.StartedAt), cmp.Compare(a.RunID, b.RunID))
 	})
 	return out
 }
 func (a *App) Control(ctx context.Context, id string, c computer.Control) error {
+	switch strings.ToLower(strings.TrimSpace(c.Kind)) {
+	case "human_act":
+		return errors.New(`control kind "human_act" must use jarvis.run.act (ActHuman)`)
+	case "assisted_action":
+		return errors.New(`control kind "assisted_action" must use jarvis.run.assist (Assist)`)
+	case "takeover":
+		return errors.New(`control kind "takeover" must use jarvis.run.takeover (Takeover)`)
+	case "handback":
+		return errors.New(`control kind "handback" must use jarvis.run.handback (Handback)`)
+	}
 	e, err := a.entry(id)
 	if err != nil {
 		return err
@@ -646,6 +867,12 @@ func (a *App) Control(ctx context.Context, id string, c computer.Control) error 
 	if c.Kind == "cancel" {
 		if run != nil && c.Epoch != run.Snapshot().Epoch {
 			return errors.New("stale control epoch")
+		}
+		e.mu.Lock()
+		assistCancel := e.assistCancel
+		e.mu.Unlock()
+		if assistCancel != nil {
+			assistCancel()
 		}
 		e.cancel()
 		return nil
@@ -679,7 +906,9 @@ type Diagnostic struct {
 	// Gusset is the in-process Rust policy engine: "ok", "not_linked" (a
 	// cgo-off build, which is what `dev build` ships), or the failure. A
 	// not_linked engine is a fact about the build, not a fault.
-	Gusset string `json:"gusset"`
+	Gusset string            `json:"gusset"`
+	Ready  bool              `json:"ready"`
+	Checks []DiagnosticCheck `json:"checks"`
 }
 
 // gussetStatus renders the result of gussetcheck.SelfTest for the doctor report.
@@ -708,7 +937,7 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	c, err := a.broker()
 	if err != nil {
 		d.Error = err.Error()
-		return d
+		return finalizeDiagnostic(d)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -716,5 +945,5 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	if err != nil {
 		d.Error = err.Error()
 	}
-	return d
+	return finalizeDiagnostic(d)
 }

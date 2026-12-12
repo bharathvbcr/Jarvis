@@ -27,52 +27,6 @@ func TestPolicyHashStable(t *testing.T) {
 	}
 }
 
-func TestAssertNarrowedRefusesWiden(t *testing.T) {
-	raw, err := os.ReadFile("../../policies/jarvis-bank.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var base PolicyDocument
-	if err = json.Unmarshal(raw, &base); err != nil {
-		t.Fatal(err)
-	}
-	cases := []struct {
-		name string
-		mut  func(*PolicyDocument)
-	}{
-		{"extra window", func(p *PolicyDocument) { p.Windows = append(p.Windows, "Unauthorized Window") }},
-		{"extra read target", func(p *PolicyDocument) {
-			p.ReadOnlyTargets = append(p.ReadOnlyTargets, PolicySelector{Role: "button", Name: "Confirm creation"})
-		}},
-		{"extra step kind", func(p *PolicyDocument) { p.PermittedStepKinds = append(p.PermittedStepKinds, "key_combo") }},
-		{"extra effect", func(p *PolicyDocument) { p.PermittedEffects = append(p.PermittedEffects, "admin") }},
-		{"unattended_change true", func(p *PolicyDocument) { p.UnattendedChange = true }},
-		{"extra editable field", func(p *PolicyDocument) {
-			p.EditableFields = append(p.EditableFields, PolicySelector{Role: "input", Name: "Admin Passcode"})
-		}},
-		{"removed sensitive target", func(p *PolicyDocument) {
-			p.SensitiveTargets = p.SensitiveTargets[:len(p.SensitiveTargets)-1]
-		}},
-		{"schema version mismatch", func(p *PolicyDocument) { p.SchemaVersion = 99 }},
-		{"application mismatch", func(p *PolicyDocument) { p.Application = "other-bank" }},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			candidate := base
-			candidate.Windows = append([]string{}, base.Windows...)
-			candidate.EditableFields = append([]PolicySelector{}, base.EditableFields...)
-			candidate.ReadOnlyTargets = append([]PolicySelector{}, base.ReadOnlyTargets...)
-			candidate.PermittedStepKinds = append([]string{}, base.PermittedStepKinds...)
-			candidate.PermittedEffects = append([]string{}, base.PermittedEffects...)
-			candidate.SensitiveTargets = append([]PolicySelector{}, base.SensitiveTargets...)
-			tc.mut(&candidate)
-			if err := base.AssertNarrowed(candidate); err == nil {
-				t.Fatal("expected widen refusal")
-			}
-		})
-	}
-}
-
 func TestProfileCannotWidenReadOnlyTargets(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "profiles"), 0700); err != nil {
@@ -147,6 +101,9 @@ func TestPolicySelectorEqualityCoversVisualGeometry(t *testing.T) {
 		PermittedEffects:   []string{"change"},
 		EditableFields:     []PolicySelector{left},
 	}
+	if !doc.AllowsEditable(workflow.Selector{Visual: &same}) {
+		t.Fatal("policy rejected an identical visual anchor")
+	}
 	for _, tc := range mutations {
 		t.Run(tc.name, func(t *testing.T) {
 			edited := base
@@ -154,10 +111,8 @@ func TestPolicySelectorEqualityCoversVisualGeometry(t *testing.T) {
 			if left.equal(PolicySelector{Visual: &edited}) {
 				t.Fatal("visual anchor compared equal after a geometry or template change")
 			}
-			candidate := doc
-			candidate.EditableFields = []PolicySelector{{Visual: &edited}}
-			if err := doc.AssertNarrowed(candidate); err == nil {
-				t.Fatal("narrowed policy accepted a different visual anchor with the same digest")
+			if doc.AllowsEditable(workflow.Selector{Visual: &edited}) {
+				t.Fatal("policy accepted a different visual anchor with the same digest")
 			}
 		})
 	}

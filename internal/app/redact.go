@@ -1,7 +1,8 @@
 package app
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"strings"
 )
 
@@ -32,7 +33,7 @@ func redactWatched(text string, watched []string) string {
 	if len(spans) == 0 {
 		return text
 	}
-	sort.Slice(spans, func(a, b int) bool { return spans[a].lo < spans[b].lo })
+	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.lo, b.lo) })
 	var out strings.Builder
 	at := 0
 	for i := 0; i < len(spans); {

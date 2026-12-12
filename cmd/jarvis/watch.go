@@ -14,6 +14,7 @@ import (
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
@@ -50,17 +51,18 @@ type watchOptions struct {
 
 // runEvent is one --events line.
 type runEvent struct {
-	Event         string       `json:"event"`
-	RunID         string       `json:"run_id"`
-	Phase         string       `json:"phase,omitempty"`
-	Epoch         uint64       `json:"epoch,omitempty"`
-	ActionID      string       `json:"action_id,omitempty"`
-	ObservationID string       `json:"observation_id,omitempty"`
-	Controller    string       `json:"controller,omitempty"`
-	Reason        string       `json:"reason,omitempty"`
-	Answer        string       `json:"answer,omitempty"`
-	Path          string       `json:"path,omitempty"`
-	Run           *app.RunView `json:"run,omitempty"`
+	Event         string                 `json:"event"`
+	RunID         string                 `json:"run_id"`
+	Phase         string                 `json:"phase,omitempty"`
+	Epoch         uint64                 `json:"epoch,omitempty"`
+	ActionID      string                 `json:"action_id,omitempty"`
+	ObservationID string                 `json:"observation_id,omitempty"`
+	Controller    string                 `json:"controller,omitempty"`
+	Reason        string                 `json:"reason,omitempty"`
+	Answer        string                 `json:"answer,omitempty"`
+	Path          string                 `json:"path,omitempty"`
+	Progress      *app.DiscoveryProgress `json:"progress,omitempty"`
+	Run           *app.RunView           `json:"run,omitempty"`
 }
 
 // controlEvent acknowledges one answer line. Sent means the control reached
@@ -137,6 +139,8 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 	ticker := time.NewTicker(o.poll)
 	defer ticker.Stop()
 	var prompted, lastPhase string
+	var haveProgress bool
+	var lastProgress discoveryProgressKey
 	var gate *runEvent
 	var gateDeadline, cancelDeadline <-chan time.Time
 	answering, stdinClosed, cancelledAtGate := o.answers != nil, false, false
@@ -149,6 +153,21 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 			return nil
 		}
 		return writeLine(o.stdout, v)
+	}
+	emitProgress := func(phase workflow.Phase, p *app.DiscoveryProgress) error {
+		if p == nil {
+			return nil
+		}
+		key := progressKey(*p)
+		if haveProgress && key == lastProgress {
+			return nil
+		}
+		haveProgress, lastProgress = true, key
+		if o.events {
+			return writeLine(o.stdout, runEvent{Event: "progress", RunID: id, Phase: string(phase), Progress: p})
+		}
+		_, err := fmt.Fprintln(o.stderr, formatDiscoveryProgress(*p))
+		return err
 	}
 	cancelAtGate := func(epoch uint64) error {
 		gateDeadline = nil
@@ -228,6 +247,9 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 				if v, err = h.Get(id); err != nil {
 					return err
 				}
+				if err := emitProgress(v.State.Phase, v.DiscoveryProgress); err != nil {
+					return err
+				}
 				if o.events {
 					err = writeLine(o.stdout, runEvent{Event: "finished", RunID: id, Phase: string(v.State.Phase), Run: &v})
 				} else {
@@ -253,6 +275,9 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 					return err
 				}
 			}
+			if err := emitProgress(v.State.Phase, v.DiscoveryProgress); err != nil {
+				return err
+			}
 			if !atHumanGate(v.State.Phase) {
 				// The gate was answered; its timer no longer applies.
 				gateDeadline = nil
@@ -271,7 +296,7 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 					}
 					continue
 				}
-				fmt.Fprintf(o.stderr, "%s: action=%s observation=%s epoch=%d controller=%s reason=%s\nType approve, deny, cancel, pause, takeover, act <kind name>, handback, refresh, focus, or resume.\n", v.State.Phase, v.PendingActionID, v.State.Observation.ID, v.State.Epoch, v.Controller, v.State.Reason)
+				fmt.Fprint(o.stderr, formatGatePrompt(v))
 				continue
 			}
 			if cancelledAtGate {
@@ -368,11 +393,14 @@ func humanOnlyLine(kind string) bool {
 // operatorLine forwards one stdin line as a control. Failures are reported
 // and the run goes on, as they always have been.
 func operatorLine(ctx context.Context, h runHost, id, text string, o watchOptions) error {
+	line := strings.TrimSpace(text)
+	if line == "" {
+		return nil
+	}
 	v, err := h.Get(id)
 	if err != nil {
 		return err
 	}
-	line := strings.TrimSpace(text)
 	kind := strings.ToLower(line)
 	if humanOnlyLine(kind) && !o.stdinTTY {
 		fmt.Fprintf(o.stderr, "refused %q: it needs a person at a terminal, and stdin is not one. Piped stdin may send deny, cancel, pause, refresh or focus; agents answer gates with --events --yolo.\n", line)
@@ -385,15 +413,95 @@ func operatorLine(ctx context.Context, h runHost, id, text string, o watchOption
 		err = h.Takeover(ctx, id)
 	case kind == "handback":
 		err = h.Handback(ctx, id)
-	case strings.HasPrefix(kind, "act "):
-		err = h.ActHuman(ctx, id, strings.TrimSpace(line[3:]))
+	case kind == "act" || strings.HasPrefix(kind, "act "):
+		spec := ""
+		if len(line) > 3 {
+			spec = strings.TrimSpace(line[3:])
+		}
+		if spec == "" {
+			fmt.Fprintln(o.stderr, `act needs a spec, such as "act press Submit"`)
+			return nil
+		}
+		err = h.ActHuman(ctx, id, spec)
 	case kind == "approve" || kind == "deny" || kind == "cancel" || kind == "pause" || kind == "resume" || kind == "refresh" || kind == "focus":
 		err = h.Control(ctx, id, computer.Control{Kind: kind, Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID})
+	default:
+		fmt.Fprintf(o.stderr, "unknown command %q; use approve, deny, cancel, pause, resume, refresh, focus, takeover, handback, act or assist\n", line)
+		return nil
 	}
 	if err != nil {
 		fmt.Fprintln(o.stderr, err)
 	}
 	return nil
+}
+
+// formatGatePrompt renders the interactive prompt shown on stderr at a human
+// gate, enriching the raw gate header with pending step, target selector, and
+// selector match diagnostics whenever available on the RunView.
+func formatGatePrompt(v app.RunView) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s: action=%s observation=%s epoch=%d controller=%s reason=%s\n", v.State.Phase, v.PendingActionID, v.State.Observation.ID, v.State.Epoch, v.Controller, v.State.Reason)
+
+	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
+		step := v.Capability.Steps[v.State.StepIndex]
+		var stepParts []string
+		if step.ID != "" {
+			stepParts = append(stepParts, "id="+step.ID)
+		}
+		if step.Kind != "" {
+			stepParts = append(stepParts, "kind="+step.Kind)
+		}
+		if step.Effect != "" {
+			stepParts = append(stepParts, "effect="+step.Effect)
+		}
+		if step.Target != "" {
+			stepParts = append(stepParts, "target="+step.Target)
+		}
+		if len(stepParts) > 0 {
+			fmt.Fprintf(&b, "  step: %s\n", strings.Join(stepParts, " "))
+		}
+
+		if step.Target != "" {
+			if sel, ok := v.Capability.Targets[step.Target]; ok {
+				primary := sel.Primary()
+				var targetParts []string
+				if primary.Role != "" {
+					targetParts = append(targetParts, "role="+primary.Role)
+				}
+				if primary.Name != "" {
+					targetParts = append(targetParts, fmt.Sprintf("name=%q", primary.Name))
+				}
+				if primary.Identifier != "" {
+					targetParts = append(targetParts, "identifier="+primary.Identifier)
+				}
+				if len(targetParts) > 0 {
+					fmt.Fprintf(&b, "  target: %s\n", strings.Join(targetParts, " "))
+				}
+			}
+		}
+	}
+
+	if v.Matching != nil {
+		var matchParts []string
+		if v.Matching.Confidence != "" {
+			matchParts = append(matchParts, "confidence="+v.Matching.Confidence)
+		}
+		matchParts = append(matchParts, fmt.Sprintf("exact=%d", v.Matching.ExactMatches))
+		matchParts = append(matchParts, fmt.Sprintf("candidates=%d", v.Matching.TotalCandidates))
+		if len(v.Matching.Candidates) > 0 {
+			top := v.Matching.Candidates[0]
+			if top.Role != "" {
+				matchParts = append(matchParts, "top_role="+top.Role)
+			}
+			if top.Name != "" {
+				matchParts = append(matchParts, fmt.Sprintf("top_name=%q", top.Name))
+			}
+		}
+		fmt.Fprintf(&b, "  match: %s\n", strings.Join(matchParts, " "))
+	}
+
+	b.WriteString("Type approve, deny, cancel, pause, takeover, act <kind name>, handback, refresh, focus, or resume.\n")
+	return b.String()
 }
 
 // gateKey names one human gate: its phase, pending action, observation and
@@ -403,4 +511,53 @@ func operatorLine(ctx context.Context, h runHost, id, text string, o watchOption
 // would leave the second gate unprompted and without a deadline.
 func gateKey(v app.RunView) string {
 	return strings.Join([]string{string(v.State.Phase), v.PendingActionID, v.State.Observation.ID, strconv.FormatUint(v.State.Epoch, 10)}, "\x00")
+}
+
+type discoveryProgressKey struct {
+	modelSteps     int
+	desktopActions int
+	activeTool     string
+	lastTool       string
+	lastToolStatus string
+	usage          app.DiscoveryUsage
+	budget         app.DiscoveryBudgetSummary
+}
+
+func progressKey(p app.DiscoveryProgress) discoveryProgressKey {
+	return discoveryProgressKey{
+		modelSteps:     p.ModelSteps,
+		desktopActions: p.DesktopActions,
+		activeTool:     p.ActiveTool,
+		lastTool:       p.LastTool,
+		lastToolStatus: p.LastToolStatus,
+		usage:          p.Usage,
+		budget:         p.Budget,
+	}
+}
+
+func formatDiscoveryProgress(p app.DiscoveryProgress) string {
+	tool := ""
+	switch {
+	case p.ActiveTool != "":
+		tool = " tool=" + p.ActiveTool
+	case p.LastTool != "":
+		if p.LastToolStatus != "" {
+			tool = fmt.Sprintf(" last=%s(%s)", p.LastTool, p.LastToolStatus)
+		} else {
+			tool = " last=" + p.LastTool
+		}
+	}
+	return fmt.Sprintf(
+		"discovery: step %d/%d actions %d/%d%s tokens=%din/%dout budget=%s/%s (%s left)",
+		p.ModelSteps,
+		p.MaxModelSteps,
+		p.DesktopActions,
+		p.MaxActions,
+		tool,
+		p.Usage.InputTokens,
+		p.Usage.OutputTokens,
+		budget.USD(p.Budget.CommittedNanoUSD),
+		budget.USD(p.Budget.SoftCapNanoUSD),
+		budget.USD(p.Budget.RemainingNanoUSD),
+	)
 }

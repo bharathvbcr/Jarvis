@@ -200,14 +200,14 @@ nor unlisted files. That conclusion comes from reading the `dc-evidence` and
 
 | Code | Meaning |
 |---|---|
-| 0 | ok |
+| 0 | ok, or help (`-h`, `--help`, `help`) |
 | 1 | The operation ran and failed, the run failed, or verification did not pass |
-| 2 | Usage error, or `E_BAD_REQUEST` / `E_TOO_LARGE` |
+| 2 | Usage error (unknown command, invalid flag, bad arguments), or `E_BAD_REQUEST` / `E_TOO_LARGE` |
 | 3 | Refused by the agent gate (`E_AGENT_REFUSED`, `E_PROCESS_SCOPED`) |
 | 4 | A run reached a human gate under `--events` that no one answered, and was cancelled |
 | 5 | `--timeout` passed (`E_TIMEOUT`) |
 
-The other commands keep exiting 1 on any failure.
+All `jarvis` commands exit 0 on help (`-h`, `--help`, `help [command]`) and exit 2 on usage or flag errors, writing help and usage diagnostics to stderr. Non-agent commands exit 1 on runtime failures.
 
 ## Security
 

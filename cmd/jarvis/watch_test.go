@@ -28,6 +28,7 @@ type fakeHost struct {
 	finished       bool
 	finalPhase     workflow.Phase
 	controls       []computer.Control
+	actSpecs       []string
 }
 
 func view(phase workflow.Phase, epoch uint64, action, observation string) app.RunView {
@@ -90,7 +91,10 @@ func (f *fakeHost) Handback(context.Context, string) error {
 	f.record(computer.Control{Kind: "handback"})
 	return nil
 }
-func (f *fakeHost) ActHuman(context.Context, string, string) error {
+func (f *fakeHost) ActHuman(_ context.Context, _ string, spec string) error {
+	f.mu.Lock()
+	f.actSpecs = append(f.actSpecs, spec)
+	f.mu.Unlock()
 	f.record(computer.Control{Kind: "act"})
 	return nil
 }
@@ -222,5 +226,278 @@ func TestGateKeysOfDifferentGatesDiffer(t *testing.T) {
 	b := view(workflow.AwaitingApproval, 2, "a", "1")
 	if gateKey(a) == gateKey(b) {
 		t.Fatalf("two gates share the key %q", gateKey(a))
+	}
+}
+
+func TestInteractiveGatePromptIncludesStepTargetAndMatchContext(t *testing.T) {
+	v := view(workflow.AwaitingApproval, 5, "act-submit", "obs-12")
+	v.Controller = "agent"
+	v.State.Reason = "external side effect"
+	v.State.StepIndex = 1
+	v.Capability = workflow.Capability{
+		Steps: []workflow.Step{
+			{ID: "fill_amount", Kind: "type", Target: "amount_input"},
+			{ID: "submit_transfer", Kind: "press", Effect: "external", Target: "submit_btn"},
+		},
+		Targets: map[string]workflow.Selector{
+			"submit_btn": {
+				Role:       "button",
+				Name:       "Submit Transfer",
+				Identifier: "btn-submit",
+			},
+		},
+	}
+	v.Matching = &computer.MatchDiagnostics{
+		Confidence:      "high",
+		ExactMatches:    1,
+		TotalCandidates: 3,
+		Candidates: []computer.MatchCandidate{
+			{NodeID: "n1", Role: "button", Name: "Submit Transfer"},
+			{NodeID: "n2", Role: "button", Name: "Cancel"},
+		},
+	}
+
+	h := &fakeHost{finishOnCancel: true, views: []app.RunView{v}}
+	input := make(chan string, 1)
+	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Send cancel after the gate has been prompted.
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		input <- "cancel"
+	}()
+
+	if err := watchRun(ctx, h, "run-1", watchOptions{
+		lines:       input,
+		stdinTTY:    true,
+		stdout:      &stdout,
+		stderr:      &stderr,
+		poll:        2 * time.Millisecond,
+		cancelGrace: time.Second,
+	}); err != nil {
+		t.Fatalf("watchRun: %v", err)
+	}
+
+	got := stderr.String()
+	for _, want := range []string{
+		"awaiting_approval: action=act-submit observation=obs-12 epoch=5 controller=agent reason=external side effect",
+		"step: id=submit_transfer kind=press effect=external target=submit_btn",
+		`target: role=button name="Submit Transfer" identifier=btn-submit`,
+		`match: confidence=high exact=1 candidates=3 top_role=button top_name="Submit Transfer"`,
+		"Type approve, deny, cancel, pause, takeover, act <kind name>, handback, refresh, focus, or resume.",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("gate prompt missing %q\ngot:\n%s", want, got)
+		}
+	}
+}
+
+func TestFormatGatePromptFallbackWhenMetadataMissing(t *testing.T) {
+	t.Run("out_of_range_step_and_nil_matching", func(t *testing.T) {
+		v := view(workflow.AwaitingApproval, 2, "act-1", "obs-1")
+		v.Controller = "agent"
+		v.State.Reason = "approval required"
+		v.State.StepIndex = 99
+		v.Capability.Steps = []workflow.Step{{ID: "only_step", Kind: "press"}}
+
+		got := formatGatePrompt(v)
+		wantHeader := "awaiting_approval: action=act-1 observation=obs-1 epoch=2 controller=agent reason=approval required\n"
+		wantHelp := "Type approve, deny, cancel, pause, takeover, act <kind name>, handback, refresh, focus, or resume.\n"
+		if got != wantHeader+wantHelp {
+			t.Fatalf("unexpected fallback prompt:\ngot:\n%s\nwant:\n%s", got, wantHeader+wantHelp)
+		}
+	})
+
+	t.Run("negative_step_index", func(t *testing.T) {
+		v := view(workflow.Paused, 1, "", "obs-0")
+		v.State.StepIndex = -1
+		v.Capability.Steps = []workflow.Step{{ID: "s1", Kind: "press", Target: "t1"}}
+
+		got := formatGatePrompt(v)
+		if strings.Contains(got, "step:") || strings.Contains(got, "target:") || strings.Contains(got, "match:") {
+			t.Fatalf("negative StepIndex should omit step/target/match lines; got:\n%s", got)
+		}
+	})
+
+	t.Run("missing_target_and_empty_candidates", func(t *testing.T) {
+		v := view(workflow.AwaitingApproval, 3, "act-2", "obs-2")
+		v.State.StepIndex = 0
+		v.Capability = workflow.Capability{
+			Steps:   []workflow.Step{{ID: "click_ok", Kind: "press", Target: "missing_target"}},
+			Targets: map[string]workflow.Selector{},
+		}
+		v.Matching = &computer.MatchDiagnostics{
+			Confidence:      "none",
+			ExactMatches:    0,
+			TotalCandidates: 0,
+			Candidates:      nil,
+		}
+
+		got := formatGatePrompt(v)
+		if !strings.Contains(got, "step: id=click_ok kind=press target=missing_target") {
+			t.Errorf("expected step line in prompt; got:\n%s", got)
+		}
+		if strings.Contains(got, "target:") {
+			t.Errorf("missing target key should omit target line; got:\n%s", got)
+		}
+		if !strings.Contains(got, "match: confidence=none exact=0 candidates=0") {
+			t.Errorf("expected match line without top candidate; got:\n%s", got)
+		}
+		if strings.Contains(got, "top_role=") || strings.Contains(got, "top_name=") {
+			t.Errorf("empty candidates should omit top candidate fields; got:\n%s", got)
+		}
+	})
+}
+
+func TestOperatorLineIgnoresBlankLines(t *testing.T) {
+	h, stderr := operatorRun(t, true, "", "   ", "\t", "cancel")
+	if got := strings.Join(h.kinds(), ","); got != "cancel" {
+		t.Fatalf("controls = %q, want only cancel", got)
+	}
+	if strings.Contains(stderr, "unknown command") || strings.Contains(stderr, "act needs") {
+		t.Fatalf("blank lines should not emit errors; got:\n%s", stderr)
+	}
+}
+
+func TestOperatorLineValidatesActSpec(t *testing.T) {
+	h, stderr := operatorRun(t, true, "act", "act   ", "ACT", "act press Submit", "cancel")
+	if got := strings.Join(h.kinds(), ","); got != "act,cancel" {
+		t.Fatalf("controls = %q, want act,cancel", got)
+	}
+	if len(h.actSpecs) != 1 || h.actSpecs[0] != "press Submit" {
+		t.Fatalf("actSpecs = %v, want [press Submit]", h.actSpecs)
+	}
+	if got := strings.Count(stderr, "act needs a spec"); got != 3 {
+		t.Fatalf("expected 3 act usage messages on stderr, got %d:\n%s", got, stderr)
+	}
+}
+
+func TestOperatorLineRejectsMistypedCommands(t *testing.T) {
+	h, stderr := operatorRun(t, true, "y", "yes", "aprove", "cancel")
+	if got := strings.Join(h.kinds(), ","); got != "cancel" {
+		t.Fatalf("mistyped commands sent controls %q, want only cancel", got)
+	}
+	const validList = "use approve, deny, cancel, pause, resume, refresh, focus, takeover, handback, act or assist"
+	for _, bad := range []string{"y", "yes", "aprove"} {
+		want := `unknown command "` + bad + `"; ` + validList
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr missing %q\ngot:\n%s", want, stderr)
+		}
+	}
+}
+
+func discoveryProgressView(step, actions int, activeTool, lastTool, lastStatus string, committed, remaining, elapsed int64, finished bool) app.RunView {
+	phase := workflow.Phase("discovering")
+	if finished {
+		phase = workflow.Completed
+	}
+	return app.RunView{
+		RunID:    "disc-1",
+		Finished: finished,
+		State:    workflow.State{Phase: phase, Epoch: 1},
+		DiscoveryProgress: &app.DiscoveryProgress{
+			ModelSteps:     step,
+			MaxModelSteps:  40,
+			DesktopActions: actions,
+			MaxActions:     40,
+			ActiveTool:     activeTool,
+			LastTool:       lastTool,
+			LastToolStatus: lastStatus,
+			Usage:          app.DiscoveryUsage{InputTokens: step * 100, OutputTokens: step * 25},
+			ElapsedMS:      elapsed,
+			Budget: app.DiscoveryBudgetSummary{
+				CommittedNanoUSD: committed,
+				SoftCapNanoUSD:   25_000_000_000,
+				RemainingNanoUSD: remaining,
+			},
+		},
+	}
+}
+
+func TestWatchRunDefaultModePrintsDiscoveryProgressToStderrAndKeepsStdoutJSON(t *testing.T) {
+	h := &fakeHost{views: []app.RunView{
+		discoveryProgressView(1, 0, "desktop_observe", "", "", 100_000_000, 24_900_000_000, 150, false),
+		// Only ElapsedMS changed: should be deduplicated.
+		discoveryProgressView(1, 0, "desktop_observe", "", "", 100_000_000, 24_900_000_000, 300, false),
+		discoveryProgressView(2, 1, "desktop_step", "desktop_observe", "ok", 250_000_000, 24_750_000_000, 450, false),
+		discoveryProgressView(3, 1, "", "capability_publish", "ok", 400_000_000, 24_600_000_000, 600, true),
+	}}
+	var stdout, stderr bytes.Buffer
+	err := watchRun(context.Background(), h, "disc-1", watchOptions{stdout: &stdout, stderr: &stderr, poll: time.Millisecond, cancelGrace: time.Second})
+	if err != nil {
+		t.Fatalf("watchRun failed: %v", err)
+	}
+	// Stdout must remain strictly the final RunView JSON document.
+	var final app.RunView
+	if err := json.Unmarshal(stdout.Bytes(), &final); err != nil {
+		t.Fatalf("stdout is not a single valid RunView JSON document: %v\n%s", err, stdout.String())
+	}
+	if !final.Finished || final.DiscoveryProgress == nil || final.DiscoveryProgress.ModelSteps != 3 {
+		t.Fatalf("unexpected final RunView: %+v", final)
+	}
+	lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("got %d progress lines on stderr, want 3 (deduplicating idle tick):\n%s", len(lines), stderr.String())
+	}
+	if !strings.Contains(lines[0], "step 1/40") || !strings.Contains(lines[0], "tool=desktop_observe") || !strings.Contains(lines[0], "$24.90 left") {
+		t.Fatalf("unexpected first stderr progress line: %q", lines[0])
+	}
+	if !strings.Contains(lines[1], "step 2/40") || !strings.Contains(lines[1], "actions 1/40") || !strings.Contains(lines[1], "tool=desktop_step") {
+		t.Fatalf("unexpected second stderr progress line: %q", lines[1])
+	}
+	if !strings.Contains(lines[2], "step 3/40") || !strings.Contains(lines[2], "last=capability_publish(ok)") {
+		t.Fatalf("unexpected third stderr progress line: %q", lines[2])
+	}
+}
+
+func TestWatchRunEventsModeEmitsProgressBeforeFinished(t *testing.T) {
+	h := &fakeHost{views: []app.RunView{
+		discoveryProgressView(1, 0, "desktop_observe", "", "", 100_000_000, 24_900_000_000, 150, false),
+		// Only ElapsedMS changed: should not emit duplicate progress event.
+		discoveryProgressView(1, 0, "desktop_observe", "", "", 100_000_000, 24_900_000_000, 300, false),
+		discoveryProgressView(2, 1, "", "capability_publish", "ok", 250_000_000, 24_750_000_000, 450, true),
+	}}
+	var stdout, stderr bytes.Buffer
+	err := watchRun(context.Background(), h, "disc-1", watchOptions{events: true, stdout: &stdout, stderr: &stderr, poll: time.Millisecond, cancelGrace: time.Second})
+	if err != nil {
+		t.Fatalf("watchRun --events failed: %v", err)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("expected no stderr progress lines in --events mode, got:\n%s", stderr.String())
+	}
+	var events []runEvent
+	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
+		var e runEvent
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("invalid NDJSON line %q: %v", line, err)
+		}
+		events = append(events, e)
+	}
+	var progressEvents []runEvent
+	finishedIdx := -1
+	for i, e := range events {
+		if e.Event == "progress" {
+			if finishedIdx != -1 {
+				t.Fatal("progress event emitted after finished")
+			}
+			progressEvents = append(progressEvents, e)
+		}
+		if e.Event == "finished" {
+			finishedIdx = i
+		}
+	}
+	if finishedIdx == -1 {
+		t.Fatal("missing finished event")
+	}
+	if len(progressEvents) != 2 {
+		t.Fatalf("got %d progress events, want 2: %+v", len(progressEvents), progressEvents)
+	}
+	if progressEvents[0].Progress == nil || progressEvents[0].Progress.ActiveTool != "desktop_observe" || progressEvents[0].Progress.Budget.SoftCapNanoUSD != 25_000_000_000 {
+		t.Fatalf("unexpected first progress event: %+v", progressEvents[0])
+	}
+	if progressEvents[1].Progress == nil || progressEvents[1].Progress.LastTool != "capability_publish" || progressEvents[1].Progress.ModelSteps != 2 {
+		t.Fatalf("unexpected second progress event: %+v", progressEvents[1])
 	}
 }

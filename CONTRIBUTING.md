@@ -6,8 +6,33 @@ Thank you for your interest in contributing to Jarvis!
 
 - Read [AGENTS.md](AGENTS.md) and [README.md](README.md) for architecture and
   qualification invariants.
-- Run the Go tests (`go test ./...`) and desktop Rust checks
-  (`cargo test --manifest-path desktop/Cargo.toml`) before opening a PR.
+- Enable the tracked pre-commit hook once after cloning:
+  ```bash
+  git config core.hooksPath .githooks
+  ```
+- Run the local security and hygiene checks matching `.github/workflows/security.yml`:
+  ```bash
+  git ls-files -i --exclude-standard -c   # must output nothing
+  gitleaks git --log-opts="--full-history --diff-filter=tuxdb HEAD" --redact --verbose .  # staged diff: gitleaks protect --staged --redact
+  go run ./cmd/dev bootstrap && govulncheck ./...
+  cargo audit --file desktop/Cargo.lock
+  actionlint
+  ```
+- Run `go run ./cmd/dev lint` for fast Go (`gofmt`, `go vet`) and desktop Rust
+  (`cargo fmt --check`, `cargo clippy -- -D warnings`) formatting and static
+  analysis checks.
+- Run the full `cmd/dev` verification sequence before opening a PR (this matches
+  the GitHub Actions `gate` job):
+  - `go run ./cmd/dev bootstrap` — restore pinned upstreams, generate `go.work`,
+    and verify pins (`check-pins`).
+  - `go run ./cmd/dev test` — run the lint checks, Go and Cargo test suites,
+    `dc-verify`, strict spec validation against the compiled `devcouncil` host,
+    dependency-boundary checks, and (on Unix) cgo Gusset `-race` and
+    `gusset-check` checks.
+  - `go run ./cmd/dev build` — build native Cargo binaries, link `build/jarvis`
+    with cgo, run `gusset-check`, and bundle `JarvisWorkbench.app` on macOS.
+  - `go run ./cmd/dev check-specs` — standalone strict spec validation when
+    `devcouncil` is already installed on `PATH`.
 - Keep commits scoped and describe the verification you ran in your PR description.
 
 ## Licensing & Developer Certificate of Origin (DCO 1.1)

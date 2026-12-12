@@ -22,8 +22,8 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
 
-func handler[P, R interface{}](fn func(context.Context, P) (R, error)) serve.Handler {
-	return func(ctx context.Context, raw json.RawMessage) (interface{}, *serve.Error) {
+func handler[P, R any](fn func(context.Context, P) (R, error)) serve.Handler {
+	return func(ctx context.Context, raw json.RawMessage) (any, *serve.Error) {
 		var p P
 		if len(raw) == 0 {
 			raw = json.RawMessage(`{}`)
@@ -71,6 +71,9 @@ type promotion struct {
 
 func (a *App) Configure(r *serve.Router) error {
 	ops := map[string]serve.Handler{
+		"jarvis.budget.get": handler(func(ctx context.Context, _ empty) (CampaignBudget, error) {
+			return a.CampaignBudget(ctx)
+		}),
 		"jarvis.catalog.list": handler(func(_ context.Context, _ empty) (struct {
 			Entries []catalog.Entry `json:"entries"`
 		}, error) {
@@ -142,11 +145,16 @@ func (a *App) Configure(r *serve.Router) error {
 				Admitted bool `json:"admitted"`
 			}{err == nil}, err
 		}),
-		"jarvis.run.get": handler(func(_ context.Context, p struct {
-			RunID         string `json:"run_id"`
-			CursorRecords int    `json:"cursor_records,omitempty"`
-		}) (RunView, error) {
-			return a.GetSince(p.RunID, p.CursorRecords)
+		"jarvis.run.assist.cancel": handler(func(_ context.Context, p runID) (struct {
+			Canceled bool `json:"canceled"`
+		}, error) {
+			err := a.CancelAssist(p.RunID)
+			return struct {
+				Canceled bool `json:"canceled"`
+			}{err == nil}, err
+		}),
+		"jarvis.run.get": handler(func(_ context.Context, p RunQuery) (RunView, error) {
+			return a.QueryRun(p)
 		}),
 		"jarvis.run.control": handler(func(ctx context.Context, p struct {
 			RunID   string           `json:"run_id"`
@@ -185,6 +193,11 @@ func (a *App) Configure(r *serve.Router) error {
 			ID string `json:"id"`
 		}) (JobView, error) {
 			return a.jobs.get(p.ID)
+		}),
+		"jarvis.job.cancel": handler(func(_ context.Context, p struct {
+			ID string `json:"id"`
+		}) (JobView, error) {
+			return a.jobs.cancel(p.ID)
 		}),
 		"jarvis.key.set": handler(func(_ context.Context, p struct {
 			Key string `json:"key"`
@@ -323,9 +336,6 @@ func (a *App) history(id string) ([]promotion, error) {
 	var out []promotion
 	err = json.Unmarshal(b, &out)
 	return out, err
-}
-func (a *App) Frame(id, observation string) (computer.Observation, error) {
-	return a.frame(a.ctx, id, observation)
 }
 func (a *App) frame(ctx context.Context, id, observation string) (computer.Observation, error) {
 	if err := ctx.Err(); err != nil {

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Go 1.27.5: `go.mod`, the `go.work` that `cmd/dev` writes, and the README prerequisites move from 1.27.4 to 1.27.5, which fixes GO-2026-7038 (`encoding/json`), GO-2026-7049, GO-2026-7051 (`net/http`) and GO-2026-7052 (`net/http/internal/http2`), reported by the new `govulncheck` job.
+
 ### Added
 
 - Durable `jarvis serve` log (`docs/logs.md`): redacted, 7 days and 64 MiB, mirrors serve's stderr, never touches stdout. `jarvis logs [--path] [--tail N] [--json]` reads it and `jarvis doctor` reports its directory. Env: `JARVIS_LOG_DIR`, `JARVIS_FILE_LOG`, `JARVIS_LOG_LEVEL`.
