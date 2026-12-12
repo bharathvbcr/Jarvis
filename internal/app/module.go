@@ -346,6 +346,22 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 		return computer.Observation{}, err
 	}
 	e.mu.Lock()
+	live := e.liveSource
+	if live == nil && e.run != nil {
+		live = e.run
+	}
+	if live != nil {
+		if current := live.Observation(); current != nil && current.ID == observation && current.Screenshot.Base64 != "" {
+			out := ownedCopy(*current)
+			e.mu.Unlock()
+			return out, nil
+		}
+	}
+	if current := e.view.Observation; current != nil && current.ID == observation && current.Screenshot.Base64 != "" {
+		out := ownedCopy(*current)
+		e.mu.Unlock()
+		return out, nil
+	}
 	dir := e.view.EvidenceDir
 	e.mu.Unlock()
 	files, err := os.ReadDir(dir)

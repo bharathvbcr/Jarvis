@@ -620,7 +620,7 @@ func (a *App) Get(id string) (RunView, error) { return a.GetSince(id, 0) }
 // The view is a private copy: nothing in it aliases run state, so a caller may
 // write to any part of it (TestGetViewCannotMutateRunState).
 func (a *App) GetSince(id string, cursor int) (RunView, error) {
-	return a.runView(id, cursor, nil)
+	return a.runView(id, cursor, false, nil)
 }
 
 // recordPage selects the page of source records a paged query returns and
@@ -628,8 +628,10 @@ func (a *App) GetSince(id string, cursor int) (RunView, error) {
 type recordPage func(source []computer.Record) (page []computer.Record, matched, offset int)
 
 // runView assembles a private copy of the run view holding the records from
-// index cursor on, narrowed by sel when it is non-nil.
-func (a *App) runView(id string, cursor int, sel recordPage) (RunView, error) {
+// index cursor on, narrowed by sel when it is non-nil. When omitScreenshot is
+// true, Screenshot.Base64 is stripped on a shallow copy of v.Observation before
+// ownedCopy without mutating e.view.Observation or live.Observation().
+func (a *App) runView(id string, cursor int, omitScreenshot bool, sel recordPage) (RunView, error) {
 	e, err := a.entry(id)
 	if err != nil {
 		return RunView{}, err
@@ -673,6 +675,11 @@ func (a *App) runView(id string, cursor int, sel recordPage) (RunView, error) {
 			v.Matching = &diagnostic
 		}
 	}
+	if omitScreenshot && v.Observation != nil {
+		withoutFrame := *v.Observation
+		withoutFrame.Screenshot.Base64 = ""
+		v.Observation = &withoutFrame
+	}
 	// The copy is the last step, after every live value is in v, so nothing the
 	// caller can reach is owned by the run, whether or not the run copied it.
 	return ownedCopy(v), nil
@@ -680,18 +687,19 @@ func (a *App) runView(id string, cursor int, sel recordPage) (RunView, error) {
 
 // RunQuery carries optional filter and pagination parameters for jarvis.run.get.
 // When all filter and paging fields are empty/zero, QueryRun delegates to
-// GetSince to preserve incremental cursor polling semantics.
+// runView without a page selector to preserve incremental cursor polling semantics.
 type RunQuery struct {
-	RunID         string  `json:"run_id"`
-	CursorRecords int     `json:"cursor_records,omitempty"`
-	Query         string  `json:"query,omitempty"`
-	Kind          string  `json:"kind,omitempty"`
-	Stage         string  `json:"stage,omitempty"`
-	Actor         string  `json:"actor,omitempty"`
-	Epoch         *uint64 `json:"epoch,omitempty"`
-	RefusalsOnly  bool    `json:"refusals_only,omitempty"`
-	Offset        int     `json:"offset,omitempty"`
-	Limit         int     `json:"limit,omitempty"`
+	RunID          string  `json:"run_id"`
+	CursorRecords  int     `json:"cursor_records,omitempty"`
+	OmitScreenshot bool    `json:"omit_screenshot,omitempty"`
+	Query          string  `json:"query,omitempty"`
+	Kind           string  `json:"kind,omitempty"`
+	Stage          string  `json:"stage,omitempty"`
+	Actor          string  `json:"actor,omitempty"`
+	Epoch          *uint64 `json:"epoch,omitempty"`
+	RefusalsOnly   bool    `json:"refusals_only,omitempty"`
+	Offset         int     `json:"offset,omitempty"`
+	Limit          int     `json:"limit,omitempty"`
 }
 
 const (
@@ -711,10 +719,10 @@ func (q RunQuery) isPagedOrFiltered() bool {
 }
 
 // QueryRun returns a RunView filtered and/or paginated according to q. When no
-// filter or pagination fields are set, it delegates to GetSince.
+// filter or pagination fields are set, it uses incremental cursor polling.
 func (a *App) QueryRun(q RunQuery) (RunView, error) {
 	if !q.isPagedOrFiltered() {
-		return a.GetSince(q.RunID, q.CursorRecords)
+		return a.runView(q.RunID, q.CursorRecords, q.OmitScreenshot, nil)
 	}
 	if q.Offset < 0 {
 		return RunView{}, errors.New("record offset must be non-negative")
@@ -729,7 +737,7 @@ func (a *App) QueryRun(q RunQuery) (RunView, error) {
 	if limit > maxTimelinePageLimit {
 		limit = maxTimelinePageLimit
 	}
-	return a.runView(q.RunID, q.CursorRecords, func(source []computer.Record) ([]computer.Record, int, int) {
+	return a.runView(q.RunID, q.CursorRecords, q.OmitScreenshot, func(source []computer.Record) ([]computer.Record, int, int) {
 		matched := 0
 		page := make([]computer.Record, 0, min(limit, len(source)))
 		for _, rec := range source {

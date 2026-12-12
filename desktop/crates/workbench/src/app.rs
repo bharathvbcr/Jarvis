@@ -410,6 +410,7 @@ pub struct Workbench {
     discovery_subaccount: String,
     discovery_id: String,
     discovery: AsyncResult<Payload<DiscoveryStatus>>,
+    discovery_records: Vec<Value>,
     discovery_finished: bool,
     inputs_profiles: Vec<InputsProfile>,
     selected_inputs_app: String,
@@ -526,6 +527,7 @@ impl Workbench {
             discovery_subaccount: String::new(),
             discovery_id: String::new(),
             discovery: AsyncResult::Idle,
+            discovery_records: Vec::new(),
             discovery_finished: true,
             inputs_profiles: Vec::new(),
             selected_inputs_app: String::new(),
@@ -807,6 +809,7 @@ impl Workbench {
         self.evidence.reset();
         self.discovery_id.clear();
         self.discovery.reset();
+        self.discovery_records.clear();
         self.discovery_finished = true;
     }
 
@@ -1005,6 +1008,11 @@ impl Workbench {
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(0);
+        let cursor = params
+            .get("cursor_records")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(self.records.len());
         let Some(backend) = self.backend() else {
             self.error = "Backend is not running.".into();
             return false;
@@ -1022,7 +1030,7 @@ impl Workbench {
                         subject: subject.into(),
                         sent: Instant::now(),
                         source,
-                        cursor: self.records.len(),
+                        cursor,
                         paged,
                         offset,
                         run_binding,
@@ -1222,7 +1230,15 @@ impl Workbench {
                 && !self.busy("jarvis.discovery.get")
             {
                 let id = self.discovery_id.clone();
-                self.request("jarvis.discovery.get", json!({"run_id":id}), &id);
+                self.request(
+                    "jarvis.discovery.get",
+                    json!({
+                        "run_id": id,
+                        "cursor_records": self.discovery_records.len(),
+                        "omit_screenshot": true
+                    }),
+                    &id,
+                );
             }
         }
         if self.is_connected()
@@ -1345,7 +1361,8 @@ impl Workbench {
                 return;
             }
         };
-        let result = self.apply_result(&pending, value);
+        let attached_frame_id = frame.as_ref().map(|f| f.observation_id.clone());
+        let result = self.apply_result_with_frame_id(&pending, value, attached_frame_id.as_deref());
         if let Err(error) = result {
             if pending.op == "jarvis.run.get" {
                 self.snapshot_valid = false;
@@ -1359,7 +1376,7 @@ impl Workbench {
             return;
         }
         let frame_matches = match pending.op.as_str() {
-            "jarvis.frame.get" => self.selected_observation_id() == Some(pending.subject.as_str()),
+            "jarvis.frame.get" => self.target_observation_id() == Some(pending.subject.as_str()),
             "jarvis.run.get" => self.selected_record.is_none(),
             _ => true,
         };
@@ -1369,29 +1386,35 @@ impl Workbench {
         if let Some(frame) = frame {
             let accept = match pending.op.as_str() {
                 "jarvis.frame.get" => {
-                    self.selected_observation_id() == Some(frame.observation_id.as_str())
-                        && self
-                            .displayed_observation
-                            .as_ref()
-                            .is_some_and(|o| o.observation_id == frame.observation_id)
+                    if self.selected_record.is_some() {
+                        self.selected_observation_id() == Some(frame.observation_id.as_str())
+                            && self
+                                .displayed_observation
+                                .as_ref()
+                                .is_some_and(|o| o.observation_id == frame.observation_id)
+                    } else {
+                        self.live_observation_id() == Some(frame.observation_id.as_str())
+                    }
                 }
                 "jarvis.run.get" => {
                     self.selected_record.is_none()
-                        && self
-                            .run
-                            .as_ref()
-                            .and_then(|r| r.observation.as_ref())
-                            .is_some_and(|o| o.observation_id == frame.observation_id)
+                        && self.live_observation_id() == Some(frame.observation_id.as_str())
                 }
                 _ => false,
             };
             if accept {
-                let texture = context.load_texture(
-                    format!("sanitized-{}", frame.observation_id),
-                    frame.image,
-                    egui::TextureOptions::LINEAR,
-                );
-                self.texture = Some((frame.observation_id, texture));
+                let already_loaded = self
+                    .texture
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &frame.observation_id);
+                if !already_loaded {
+                    let texture = context.load_texture(
+                        format!("sanitized-{}", frame.observation_id),
+                        frame.image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.texture = Some((frame.observation_id, texture));
+                }
                 self.image_error.clear();
             }
         }
@@ -1404,21 +1427,81 @@ impl Workbench {
             .map(|observation| observation.observation_id.as_str())
     }
 
+    fn live_observation_id(&self) -> Option<&str> {
+        self.run
+            .as_ref()
+            .and_then(|r| r.observation.as_ref())
+            .map(|o| o.observation_id.as_str())
+            .filter(|id| !id.is_empty())
+    }
+
+    fn target_observation_id(&self) -> Option<&str> {
+        if self.selected_record.is_some() {
+            self.selected_observation_id()
+        } else {
+            self.live_observation_id()
+        }
+    }
+
+    fn frame_in_flight(&self, observation_id: &str) -> bool {
+        if self
+            .desired_frame
+            .as_ref()
+            .is_some_and(|(run_id, obs_id)| run_id == &self.run_id && obs_id == observation_id)
+        {
+            return true;
+        }
+        self.pending
+            .values()
+            .chain(self.jobs.values().map(|job| &job.original))
+            .any(|pending| {
+                pending.op == "jarvis.frame.get"
+                    && pending.run_binding.as_deref() == Some(self.run_id.as_str())
+                    && pending.subject == observation_id
+            })
+    }
+
+    fn ensure_live_frame(&mut self, attached_frame_id: Option<&str>) {
+        if self.selected_record.is_some()
+            || !self.is_connected()
+            || !self.ops.contains("jarvis.frame.get")
+        {
+            return;
+        }
+        let Some(observation_id) = self.live_observation_id().map(str::to_owned) else {
+            return;
+        };
+        if attached_frame_id == Some(observation_id.as_str()) {
+            return;
+        }
+        if self
+            .texture
+            .as_ref()
+            .is_some_and(|(id, _)| id == &observation_id)
+        {
+            return;
+        }
+        if self.frame_in_flight(&observation_id) {
+            return;
+        }
+        self.request_frame(observation_id);
+    }
+
     fn loading_frame_id(&self) -> Option<&str> {
+        let target_id = self.target_observation_id()?;
         if let Some((run_id, observation_id)) = &self.desired_frame
             && run_id == &self.run_id
-            && self.selected_observation_id() == Some(observation_id.as_str())
+            && observation_id == target_id
         {
             return Some(observation_id.as_str());
         }
-        let selected_id = self.selected_observation_id()?;
         self.pending
             .values()
             .chain(self.jobs.values().map(|job| &job.original))
             .find(|pending| {
                 pending.op == "jarvis.frame.get"
                     && pending.run_binding.as_deref() == Some(self.run_id.as_str())
-                    && pending.subject == selected_id
+                    && pending.subject == target_id
             })
             .map(|pending| pending.subject.as_str())
     }
@@ -1456,18 +1539,23 @@ impl Workbench {
         if run_id != self.run_id {
             return;
         }
-        if self.selected_observation_id() != Some(observation_id.as_str()) {
+        if self.target_observation_id() != Some(observation_id.as_str()) {
             return;
         }
-        if self
-            .displayed_observation
-            .as_ref()
-            .is_some_and(|o| o.observation_id == observation_id)
-            && self
-                .texture
+        let already_loaded = if self.selected_record.is_some() {
+            self.displayed_observation
+                .as_ref()
+                .is_some_and(|o| o.observation_id == observation_id)
+                && self
+                    .texture
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &observation_id)
+        } else {
+            self.texture
                 .as_ref()
                 .is_some_and(|(id, _)| id == &observation_id)
-        {
+        };
+        if already_loaded {
             return;
         }
         self.request(
@@ -1486,12 +1574,7 @@ impl Workbench {
         self.hovered_node_id = None;
         self.next_poll = Instant::now();
         if self.is_connected() && !self.run_id.is_empty() && !self.busy("jarvis.run.get") {
-            let id = self.run_id.clone();
-            self.request(
-                "jarvis.run.get",
-                json!({"run_id": id, "cursor_records": self.records.len()}),
-                &id,
-            );
+            self.request_run_get();
         }
     }
 
@@ -1627,7 +1710,17 @@ impl Workbench {
         }
     }
 
+    #[cfg(test)]
     fn apply_result(&mut self, pending: &Pending, value: Value) -> Result<(), String> {
+        self.apply_result_with_frame_id(pending, value, None)
+    }
+
+    fn apply_result_with_frame_id(
+        &mut self,
+        pending: &Pending,
+        value: Value,
+        attached_frame_id: Option<&str>,
+    ) -> Result<(), String> {
         match pending.op.as_str() {
             "hello" => {
                 #[derive(Deserialize)]
@@ -1937,6 +2030,7 @@ impl Workbench {
                 }
                 self.run = Some(snapshot);
                 self.snapshot_valid = true;
+                self.ensure_live_frame(attached_frame_id);
             }
             "jarvis.run.control" => {
                 self.notice = match &self.run {
@@ -1978,11 +2072,15 @@ impl Workbench {
                 if captured.observation.observation_id != pending.subject {
                     return Err("Historical frame identity mismatch.".into());
                 }
-                if self.selected_observation_id() != Some(pending.subject.as_str()) {
+                if self.selected_record.is_some() {
+                    if self.selected_observation_id() != Some(pending.subject.as_str()) {
+                        return Ok(());
+                    }
+                    captured.observation.screenshot.base64.clear();
+                    self.displayed_observation = Some(captured.observation);
+                } else if self.live_observation_id() != Some(pending.subject.as_str()) {
                     return Ok(());
                 }
-                captured.observation.screenshot.base64.clear();
-                self.displayed_observation = Some(captured.observation);
             }
             "jarvis.doctor" => {
                 self.doctor.set_loaded(Payload::from_value(value));
@@ -2115,10 +2213,46 @@ impl Workbench {
                     .ok_or("Discovery omitted run_id")?
                     .into();
                 self.discovery.begin_loading("Discovery running…");
+                self.discovery_records.clear();
                 self.discovery_finished = false;
                 self.next_poll = Instant::now();
             }
             "jarvis.discovery.get" => {
+                if !self.discovery_id.is_empty()
+                    && !pending.subject.is_empty()
+                    && pending.subject != self.discovery_id
+                {
+                    return Ok(());
+                }
+                let mut value = value;
+                if let Some(obs) = value.get_mut("observation") {
+                    strip_observation_screenshot(obs);
+                }
+                if let Some(map) = value.as_object_mut() {
+                    let has_records_field = map.contains_key("records");
+                    if let Some(Value::Array(mut incoming)) = map.remove("records") {
+                        for record in &mut incoming {
+                            if let Some(obs) = record.get_mut("observation") {
+                                strip_observation_screenshot(obs);
+                            }
+                        }
+                        if pending.cursor == self.discovery_records.len() {
+                            self.discovery_records.append(&mut incoming);
+                        } else if pending.cursor == 0 {
+                            self.discovery_records = incoming;
+                        } else {
+                            return Err(
+                                "Discovery timeline cursor no longer matches local history.".into(),
+                            );
+                        }
+                    }
+                    if has_records_field || !self.discovery_records.is_empty() {
+                        map.insert(
+                            "records".into(),
+                            Value::Array(self.discovery_records.clone()),
+                        );
+                    }
+                }
                 let was_finished = self.discovery_finished;
                 self.discovery_finished = value.get("finished") == Some(&Value::Bool(true));
                 let payload = Payload::from_value(value);
@@ -4002,17 +4136,14 @@ impl Workbench {
             }
         });
         if let Some(id) = refusal_frame_id {
-            self.request(
-                "jarvis.frame.get",
-                json!({"run_id":self.run_id,"observation_id":id}),
-                &id,
-            );
+            self.request_frame(id);
         }
     }
 
     fn run_get_params(&self) -> Result<Value, String> {
         let mut params = Map::new();
         params.insert("run_id".into(), Value::String(self.run_id.clone()));
+        params.insert("omit_screenshot".into(), Value::Bool(true));
         let use_paged = self.timeline_paged
             || self.timeline_filter.is_filtered()
             || self.timeline_filter.offset > 0
@@ -6397,6 +6528,14 @@ fn selected_record_summary_ui(ui: &mut egui::Ui, record: &Record) {
     });
     if let Ok(value) = serde_json::to_value(record) {
         technical_details_json(ui, "selected-record-json", &value);
+    }
+}
+
+fn strip_observation_screenshot(value: &mut Value) {
+    if let Some(shot) = value.get_mut("screenshot").and_then(Value::as_object_mut)
+        && let Some(base64) = shot.get_mut("base64")
+    {
+        *base64 = Value::String(String::new());
     }
 }
 
@@ -10928,5 +11067,579 @@ mod tests {
                 "{button} must be enabled once prerequisites are met"
             );
         }
+    }
+
+    fn run_get_reply_value(run_id: &str, sequence: u64, obs_id: &str) -> Value {
+        json!({
+            "run_id": run_id,
+            "state": {
+                "run_id": run_id,
+                "session_id": "desktop-1",
+                "epoch": 3,
+                "sequence": sequence,
+                "phase": "observing",
+                "step_index": 0,
+                "observation": {
+                    "id": obs_id,
+                    "complete": true,
+                    "actionable": true
+                }
+            },
+            "finished": false,
+            "records": [],
+            "total_records": 0,
+            "observation": {
+                "observation_id": obs_id,
+                "epoch": 3,
+                "complete": true,
+                "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                "nodes": [],
+                "screenshot": {"mime_type": "image/png", "base64": "", "width": 32, "height": 32}
+            }
+        })
+    }
+
+    #[test]
+    fn poll_sends_omit_screenshot_and_discovery_cursor_records() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.run.get".into());
+        app.ops.insert("jarvis.discovery.get".into());
+        app.run_id = "run-1".into();
+        app.discovery_id = "disc-1".into();
+        app.discovery_finished = false;
+        app.next_poll = Instant::now() - Duration::from_secs(1);
+
+        let ctx = egui::Context::default();
+        app.poll(&ctx);
+
+        let run_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(run_req["op"], "jarvis.run.get");
+        assert_eq!(run_req["params"]["run_id"], "run-1");
+        assert_eq!(run_req["params"]["omit_screenshot"], true);
+
+        let disc_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(disc_req["op"], "jarvis.discovery.get");
+        assert_eq!(disc_req["params"]["run_id"], "disc-1");
+        assert_eq!(disc_req["params"]["cursor_records"], 0);
+        assert_eq!(disc_req["params"]["omit_screenshot"], true);
+        assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn live_observation_fetches_frame_once_and_skips_redundant_fetches_and_texture_uploads() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.run.get".into());
+        app.ops.insert("jarvis.frame.get".into());
+        app.ops.insert("jarvis.job.get".into());
+        app.run_id = "run-1".into();
+        let ctx = egui::Context::default();
+
+        // 1. First jarvis.run.get poll with obs-1 triggers exactly one jarvis.frame.get.
+        app.pending
+            .insert("run-poll-1".into(), pending("jarvis.run.get", "run-1"));
+        app.reply(
+            &ctx,
+            Response {
+                id: "run-poll-1".into(),
+                ok: true,
+                result: Some(run_get_reply_value("run-1", 1, "obs-1")),
+                error: None,
+            },
+            None,
+            None,
+        );
+        let frame_req_1: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(frame_req_1["op"], "jarvis.frame.get");
+        assert_eq!(frame_req_1["params"]["run_id"], "run-1");
+        assert_eq!(frame_req_1["params"]["observation_id"], "obs-1");
+        assert!(input.try_recv().is_err());
+
+        // Transition jarvis.frame.get into an async job (matching asyncHandler in Go).
+        app.reply(
+            &ctx,
+            Response {
+                id: frame_req_1["id"].as_str().unwrap().into(),
+                ok: true,
+                result: Some(json!({
+                    "job_id": "job-frame-1",
+                    "operation": "jarvis.frame.get",
+                    "status": "pending"
+                })),
+                error: None,
+            },
+            None,
+            None,
+        );
+        assert!(app.jobs.contains_key("job-frame-1"));
+
+        // 2. Repeated jarvis.run.get with the same obs-1 while async job is in flight triggers zero fetches.
+        app.pending
+            .insert("run-poll-2".into(), pending("jarvis.run.get", "run-1"));
+        app.reply(
+            &ctx,
+            Response {
+                id: "run-poll-2".into(),
+                ok: true,
+                result: Some(run_get_reply_value("run-1", 1, "obs-1")),
+                error: None,
+            },
+            None,
+            None,
+        );
+        assert!(
+            input.try_recv().is_err(),
+            "in-flight async jarvis.frame.get must suppress duplicate fetches"
+        );
+
+        // 3. Async job completes and delivers obs-1 texture.
+        app.pending.insert(
+            "job-poll-1".into(),
+            pending("jarvis.job.get", "job-frame-1"),
+        );
+        app.reply(
+            &ctx,
+            Response {
+                id: "job-poll-1".into(),
+                ok: true,
+                result: Some(json!({
+                    "job_id": "job-frame-1",
+                    "operation": "jarvis.frame.get",
+                    "status": "succeeded",
+                    "result": {
+                        "observation": {
+                            "observation_id": "obs-1",
+                            "epoch": 3,
+                            "complete": true,
+                            "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                            "nodes": [],
+                            "screenshot": {"mime_type": "image/png", "base64": "", "width": 2, "height": 2}
+                        }
+                    }
+                })),
+                error: None,
+            },
+            Some(crate::transport::Frame {
+                observation_id: "obs-1".into(),
+                image: egui::ColorImage::filled([2, 2], egui::Color32::GRAY),
+            }),
+            None,
+        );
+        assert!(app.displayed_observation.is_none());
+        let first_texture_id = app
+            .texture
+            .as_ref()
+            .map(|(id, tex)| {
+                assert_eq!(id, "obs-1");
+                tex.id()
+            })
+            .expect("live texture should be loaded");
+
+        // 4. Another jarvis.run.get with the same obs-1 triggers zero fetches.
+        app.pending
+            .insert("run-poll-3".into(), pending("jarvis.run.get", "run-1"));
+        app.reply(
+            &ctx,
+            Response {
+                id: "run-poll-3".into(),
+                ok: true,
+                result: Some(run_get_reply_value("run-1", 1, "obs-1")),
+                error: None,
+            },
+            None,
+            None,
+        );
+        assert!(
+            input.try_recv().is_err(),
+            "loaded live texture must suppress duplicate jarvis.frame.get fetches"
+        );
+
+        // 5. A duplicate frame reply with the same observation_id must not re-upload the texture.
+        let mut dup_req = pending("jarvis.frame.get", "obs-1");
+        dup_req.run_binding = Some("run-1".into());
+        app.pending.insert("dup-frame".into(), dup_req);
+        app.reply(
+            &ctx,
+            Response {
+                id: "dup-frame".into(),
+                ok: true,
+                result: Some(json!({
+                    "observation": {
+                        "observation_id": "obs-1",
+                        "epoch": 3,
+                        "complete": true,
+                        "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                        "nodes": [],
+                        "screenshot": {"mime_type": "image/png", "base64": "", "width": 2, "height": 2}
+                    }
+                })),
+                error: None,
+            },
+            Some(crate::transport::Frame {
+                observation_id: "obs-1".into(),
+                image: egui::ColorImage::filled([2, 2], egui::Color32::WHITE),
+            }),
+            None,
+        );
+        assert_eq!(
+            app.texture.as_ref().map(|(_, tex)| tex.id()),
+            Some(first_texture_id),
+            "context.load_texture must be skipped when self.texture already holds frame.observation_id"
+        );
+
+        // 6. New live observation obs-2 triggers exactly one jarvis.frame.get fetch.
+        app.pending
+            .insert("run-poll-4".into(), pending("jarvis.run.get", "run-1"));
+        app.reply(
+            &ctx,
+            Response {
+                id: "run-poll-4".into(),
+                ok: true,
+                result: Some(run_get_reply_value("run-1", 2, "obs-2")),
+                error: None,
+            },
+            None,
+            None,
+        );
+        let frame_req_2: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(frame_req_2["op"], "jarvis.frame.get");
+        assert_eq!(frame_req_2["params"]["observation_id"], "obs-2");
+        assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn switching_between_live_and_historical_records_discards_stale_frames_cleanly() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.run.get".into());
+        app.ops.insert("jarvis.frame.get".into());
+        app.run_id = "run-1".into();
+        app.records = vec![record_with_observation("act-1", Some("obs-hist"))];
+        app.total_records = 1;
+        let ctx = egui::Context::default();
+
+        // Live poll triggers jarvis.frame.get for obs-live-1.
+        let mut poll_1 = pending("jarvis.run.get", "run-1");
+        poll_1.cursor = 1;
+        app.pending.insert("poll-1".into(), poll_1);
+        app.reply(
+            &ctx,
+            Response {
+                id: "poll-1".into(),
+                ok: true,
+                result: Some(json!({
+                    "run_id": "run-1",
+                    "state": {"run_id":"run-1","session_id":"desktop-1","epoch":3,"sequence":1,"phase":"observing","step_index":0},
+                    "finished": false,
+                    "records": [],
+                    "total_records": 1,
+                    "observation": {
+                        "observation_id": "obs-live-1",
+                        "epoch": 3,
+                        "complete": true,
+                        "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                        "nodes": [],
+                        "screenshot": {"mime_type": "image/png", "base64": "", "width": 2, "height": 2}
+                    }
+                })),
+                error: None,
+            },
+            None,
+            None,
+        );
+        let live_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(live_req["op"], "jarvis.frame.get");
+        assert_eq!(live_req["params"]["observation_id"], "obs-live-1");
+
+        // User clicks historical record obs-hist while obs-live-1 is still in flight.
+        app.selected_record = Some(0);
+        app.request_frame("obs-hist".into());
+        assert_eq!(app.desired_frame, Some(("run-1".into(), "obs-hist".into())));
+        assert!(input.try_recv().is_err());
+
+        // Stale obs-live-1 reply arrives: must be discarded and obs-hist flushed.
+        if let Message::Reply {
+            response,
+            frame,
+            image_error,
+        } = frame_reply(live_req["id"].as_str().unwrap(), "obs-live-1")
+        {
+            app.reply(&ctx, response, frame, image_error);
+        }
+        assert!(app.error.is_empty());
+        assert!(app.texture.is_none());
+        assert!(app.displayed_observation.is_none());
+
+        let hist_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(hist_req["op"], "jarvis.frame.get");
+        assert_eq!(hist_req["params"]["observation_id"], "obs-hist");
+
+        // User returns to live mode while obs-hist is still in flight.
+        app.show_latest_frame();
+        let return_poll: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(return_poll["op"], "jarvis.run.get");
+        assert_eq!(return_poll["params"]["omit_screenshot"], true);
+
+        // Live poll returns obs-live-2, which queues behind in-flight obs-hist.
+        app.reply(
+            &ctx,
+            Response {
+                id: return_poll["id"].as_str().unwrap().into(),
+                ok: true,
+                result: Some(json!({
+                    "run_id": "run-1",
+                    "state": {"run_id":"run-1","session_id":"desktop-1","epoch":3,"sequence":2,"phase":"observing","step_index":0},
+                    "finished": false,
+                    "records": [],
+                    "total_records": 1,
+                    "observation": {
+                        "observation_id": "obs-live-2",
+                        "epoch": 3,
+                        "complete": true,
+                        "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                        "nodes": [],
+                        "screenshot": {"mime_type": "image/png", "base64": "", "width": 2, "height": 2}
+                    }
+                })),
+                error: None,
+            },
+            None,
+            None,
+        );
+        assert_eq!(
+            app.desired_frame,
+            Some(("run-1".into(), "obs-live-2".into()))
+        );
+
+        // Stale obs-hist reply arrives: must be discarded and obs-live-2 flushed.
+        if let Message::Reply {
+            response,
+            frame,
+            image_error,
+        } = frame_reply(hist_req["id"].as_str().unwrap(), "obs-hist")
+        {
+            app.reply(&ctx, response, frame, image_error);
+        }
+        assert!(app.error.is_empty());
+        assert!(app.texture.is_none());
+        assert!(app.displayed_observation.is_none());
+
+        let live_req_2: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(live_req_2["op"], "jarvis.frame.get");
+        assert_eq!(live_req_2["params"]["observation_id"], "obs-live-2");
+
+        // obs-live-2 reply arrives and loads live texture cleanly.
+        if let Message::Reply {
+            response,
+            frame,
+            image_error,
+        } = frame_reply(live_req_2["id"].as_str().unwrap(), "obs-live-2")
+        {
+            app.reply(&ctx, response, frame, image_error);
+        }
+        assert!(app.error.is_empty());
+        assert!(app.displayed_observation.is_none());
+        assert_eq!(
+            app.texture.as_ref().map(|(id, _)| id.as_str()),
+            Some("obs-live-2")
+        );
+    }
+
+    #[test]
+    fn visual_frame_ready_waits_for_live_frame_get_texture() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.run.get".into());
+        app.ops.insert("jarvis.frame.get".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.next_poll = Instant::now() - Duration::from_secs(1);
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        let run_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(run_req["op"], "jarvis.run.get");
+        assert_eq!(run_req["params"]["omit_screenshot"], true);
+
+        let anchor = json!({"png_base64":"test-only-unrendered","sha256":"a".repeat(64),"width":8,"height":8,"frame_width":32,"frame_height":32,"window_width":32.0,"window_height":32.0,"scale":1.0,"search":{"x":0,"y":0,"width":16,"height":16},"click":{"x":4,"y":4}});
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: run_req["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({
+                        "run_id": "run-1",
+                        "state": {
+                            "run_id": "run-1",
+                            "session_id": "desktop-1",
+                            "epoch": 3,
+                            "sequence": 14,
+                            "phase": "awaiting_approval",
+                            "step_index": 0,
+                            "observation": {
+                                "id": "obs-14",
+                                "target_id": "visual-1",
+                                "matches": 1,
+                                "complete": true,
+                                "actionable": true,
+                                "visual": {
+                                    "target_id": "visual-1",
+                                    "anchor_sha256": "a".repeat(64),
+                                    "frame_sha256": "b".repeat(64),
+                                    "matched": {"x": 4, "y": 4, "width": 8, "height": 8},
+                                    "screen_bounds": {"x": 4.0, "y": 4.0, "width": 8.0, "height": 8.0}
+                                }
+                            }
+                        },
+                        "finished": false,
+                        "pending_action_id": "run-1:click",
+                        "records": [],
+                        "total_records": 0,
+                        "capability": {
+                            "schema_version": 1,
+                            "id": "visual",
+                            "revision": "1",
+                            "description": "",
+                            "parameters": null,
+                            "steps": [{"id": "click", "kind": "click", "effect": "change", "target": "icon"}],
+                            "targets": {"icon": {"visual": anchor}}
+                        },
+                        "observation": {
+                            "observation_id": "obs-14",
+                            "epoch": 3,
+                            "complete": true,
+                            "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                            "nodes": [],
+                            "screenshot": {"mime_type": "image/png", "base64": "", "width": 32, "height": 32}
+                        }
+                    })),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(2);
+
+        // Approve remains disabled until jarvis.frame.get delivers the matching live texture.
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Approve this action")
+                .accesskit_node()
+                .is_disabled()
+        );
+        let frame_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(frame_req["op"], "jarvis.frame.get");
+        assert_eq!(frame_req["params"]["observation_id"], "obs-14");
+
+        output
+            .send(frame_reply(frame_req["id"].as_str().unwrap(), "obs-14"))
+            .unwrap();
+        harness.run_steps(2);
+
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Approve this action")
+                .accesskit_node()
+                .is_disabled()
+        );
+    }
+
+    #[test]
+    fn discovery_get_merges_incremental_records_and_strips_screenshot_base64() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.discovery.get".into());
+        app.discovery_id = "disc-1".into();
+        app.discovery_finished = false;
+        let ctx = egui::Context::default();
+
+        // First poll starts at cursor 0.
+        app.next_poll = Instant::now() - Duration::from_secs(1);
+        app.poll(&ctx);
+        let req1: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req1["op"], "jarvis.discovery.get");
+        assert_eq!(req1["params"]["cursor_records"], 0);
+        assert_eq!(req1["params"]["omit_screenshot"], true);
+
+        app.reply(
+            &ctx,
+            Response {
+                id: req1["id"].as_str().unwrap().into(),
+                ok: true,
+                result: Some(json!({
+                    "run_id": "disc-1",
+                    "finished": false,
+                    "state": {"phase": "discovering", "epoch": 1, "step_index": 1},
+                    "total_records": 2,
+                    "observation": {
+                        "observation_id": "disc-obs-1",
+                        "epoch": 1,
+                        "complete": true,
+                        "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                        "nodes": [],
+                        "screenshot": {"mime_type": "image/png", "base64": "SHOULD_BE_STRIPPED", "width": 2, "height": 2}
+                    },
+                    "records": [
+                        {
+                            "kind": "observation",
+                            "stage": "discovery_capture",
+                            "action_id": "",
+                            "actor": "discovery",
+                            "epoch": 1,
+                            "observation": {
+                                "observation_id": "disc-obs-1",
+                                "epoch": 1,
+                                "complete": true,
+                                "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                                "nodes": [],
+                                "screenshot": {"mime_type": "image/png", "base64": "STRIP_REC", "width": 2, "height": 2}
+                            }
+                        },
+                        {"kind": "action", "stage": "after", "action_id": "a1", "actor": "discovery", "epoch": 1}
+                    ]
+                })),
+                error: None,
+            },
+            None,
+            None,
+        );
+
+        let payload1 = app.discovery.value().expect("discovery payload loaded");
+        assert_eq!(payload1.raw["records"].as_array().unwrap().len(), 2);
+        assert_eq!(payload1.raw["observation"]["screenshot"]["base64"], "");
+        assert_eq!(
+            payload1.raw["records"][0]["observation"]["screenshot"]["base64"],
+            ""
+        );
+
+        // Second poll advances cursor_records to 2 and merges the 3rd record.
+        app.next_poll = Instant::now() - Duration::from_secs(1);
+        app.poll(&ctx);
+        let req2: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req2["op"], "jarvis.discovery.get");
+        assert_eq!(req2["params"]["cursor_records"], 2);
+        assert_eq!(req2["params"]["omit_screenshot"], true);
+
+        app.reply(
+            &ctx,
+            Response {
+                id: req2["id"].as_str().unwrap().into(),
+                ok: true,
+                result: Some(json!({
+                    "run_id": "disc-1",
+                    "finished": true,
+                    "state": {"phase": "completed", "epoch": 1, "step_index": 2},
+                    "total_records": 3,
+                    "records": [
+                        {"kind": "action", "stage": "after", "action_id": "a2", "actor": "discovery", "epoch": 1}
+                    ]
+                })),
+                error: None,
+            },
+            None,
+            None,
+        );
+
+        let payload2 = app.discovery.value().expect("final discovery payload");
+        assert_eq!(payload2.raw["records"].as_array().unwrap().len(), 3);
+        assert_eq!(payload2.parsed.as_ref().unwrap().records.len(), 3);
+        assert_eq!(payload2.raw["records"][2]["action_id"], "a2");
     }
 }
