@@ -198,6 +198,91 @@ enum EditorMode {
     RawJson,
 }
 
+#[derive(Clone, Default)]
+enum AsyncResult<T> {
+    #[default]
+    Idle,
+    Loading {
+        status: String,
+        previous: Option<T>,
+    },
+    Loaded(T),
+    Failed {
+        error: String,
+        previous: Option<T>,
+    },
+}
+
+impl<T> AsyncResult<T> {
+    fn value(&self) -> Option<&T> {
+        match self {
+            Self::Loaded(value) => Some(value),
+            Self::Loading { previous, .. } | Self::Failed { previous, .. } => previous.as_ref(),
+            Self::Idle => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn loaded(&self) -> Option<&T> {
+        match self {
+            Self::Loaded(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading { .. })
+    }
+
+    fn take_previous(&mut self) -> Option<T> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Loaded(value) => Some(value),
+            Self::Loading { previous, .. } | Self::Failed { previous, .. } => previous,
+            Self::Idle => None,
+        }
+    }
+
+    fn begin_loading(&mut self, status: impl Into<String>) {
+        let previous = self.take_previous();
+        *self = Self::Loading {
+            status: status.into(),
+            previous,
+        };
+    }
+
+    fn set_loaded(&mut self, value: T) {
+        *self = Self::Loaded(value);
+    }
+
+    fn set_failed(&mut self, error: impl Into<String>) {
+        let previous = self.take_previous();
+        *self = Self::Failed {
+            error: error.into(),
+            previous,
+        };
+    }
+
+    fn reset(&mut self) {
+        *self = Self::Idle;
+    }
+}
+
+fn async_status_ui<T>(ui: &mut egui::Ui, result: &AsyncResult<T>) {
+    match result {
+        AsyncResult::Loading { status, .. } => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(status);
+            });
+        }
+        AsyncResult::Failed { error, .. } => {
+            ui.colored_label(egui::Color32::from_rgb(180, 40, 35), error);
+        }
+        AsyncResult::Idle | AsyncResult::Loaded(_) => {}
+    }
+}
+
 struct Pending {
     op: String,
     subject: String,
@@ -251,7 +336,7 @@ pub struct Workbench {
     notice: String,
     error: String,
     entries: Vec<Entry>,
-    history: Option<Payload<PromotionHistory>>,
+    history: AsyncResult<Payload<PromotionHistory>>,
     selected_id: String,
     session: EditorSession,
     pending_transition: Option<PendingTransition>,
@@ -302,13 +387,13 @@ pub struct Workbench {
     anchor_crop: PixelRect,
     anchor_search: PixelRect,
     anchor_click: PixelPoint,
-    doctor: Option<Payload<DoctorReport>>,
+    doctor: AsyncResult<Payload<DoctorReport>>,
     doctor_refresh_needed: bool,
-    evidence: Option<Payload<EvidenceReport>>,
+    evidence: AsyncResult<Payload<EvidenceReport>>,
     export_path: String,
     trace_path: String,
-    trace_journal: Option<Payload<TraceJournal>>,
-    trace_replay: Option<Payload<TraceReplay>>,
+    trace_journal: AsyncResult<Payload<TraceJournal>>,
+    trace_replay: AsyncResult<Payload<TraceReplay>>,
     generated: String,
     package_name: String,
     key: String,
@@ -316,7 +401,7 @@ pub struct Workbench {
     discovery_member: String,
     discovery_subaccount: String,
     discovery_id: String,
-    discovery: Option<Payload<DiscoveryStatus>>,
+    discovery: AsyncResult<Payload<DiscoveryStatus>>,
     discovery_finished: bool,
     inputs_profiles: Vec<InputsProfile>,
     selected_inputs_app: String,
@@ -355,7 +440,7 @@ impl Workbench {
             notice: String::new(),
             error: String::new(),
             entries: Vec::new(),
-            history: None,
+            history: AsyncResult::Idle,
             selected_id: String::new(),
             session: EditorSession::new(),
             pending_transition: None,
@@ -416,13 +501,13 @@ impl Workbench {
                 height: 256,
             },
             anchor_click: PixelPoint { x: 16, y: 16 },
-            doctor: None,
+            doctor: AsyncResult::Idle,
             doctor_refresh_needed: false,
-            evidence: None,
+            evidence: AsyncResult::Idle,
             export_path: String::new(),
             trace_path: String::new(),
-            trace_journal: None,
-            trace_replay: None,
+            trace_journal: AsyncResult::Idle,
+            trace_replay: AsyncResult::Idle,
             generated: String::new(),
             package_name: "capability".into(),
             key: String::new(),
@@ -430,7 +515,7 @@ impl Workbench {
             discovery_member: "M-1001".into(),
             discovery_subaccount: String::new(),
             discovery_id: String::new(),
-            discovery: None,
+            discovery: AsyncResult::Idle,
             discovery_finished: true,
             inputs_profiles: Vec::new(),
             selected_inputs_app: String::new(),
@@ -552,6 +637,7 @@ impl Workbench {
         self.jobs.clear();
         self.desired_frame = None;
         self.ops.clear();
+        self.fail_loading_results(&reason);
         self.lifecycle = BackendLifecycle::Disconnected {
             reason: reason.clone(),
             exit_code: code,
@@ -706,11 +792,11 @@ impl Workbench {
         self.displayed_observation = None;
         self.texture = None;
         self.image_error.clear();
-        self.doctor = None;
+        self.doctor.reset();
         self.doctor_refresh_needed = false;
-        self.evidence = None;
+        self.evidence.reset();
         self.discovery_id.clear();
-        self.discovery = None;
+        self.discovery.reset();
         self.discovery_finished = true;
     }
 
@@ -728,6 +814,12 @@ impl Workbench {
             self.pending.remove(&req_id);
             self.record_expired_request(req_id);
         }
+        let abandoned = if timed_out {
+            format!("{} exceeded its 45s deadline.", op_label(&job.original.op))
+        } else {
+            format!("{} was cancelled.", op_label(&job.original.op))
+        };
+        self.fail_async_op(&job.original.op, &job.original.subject, &abandoned);
         if self.is_connected() && self.ops.contains("jarvis.job.cancel") {
             let sent = self.request("jarvis.job.cancel", json!({"id": job_id}), job_id);
             if sent {
@@ -741,6 +833,95 @@ impl Workbench {
                 };
             }
         }
+    }
+
+    fn action_button(
+        &self,
+        ui: &mut egui::Ui,
+        label: &str,
+        busy_label: &str,
+        op: &str,
+        extra_enabled: bool,
+    ) -> bool {
+        if self.busy(op) {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.add_enabled(false, egui::Button::new(busy_label));
+            });
+            return false;
+        }
+        let enabled = self.is_connected() && self.pending.len() < MAX_PENDING && extra_enabled;
+        ui.add_enabled(enabled, egui::Button::new(label)).clicked()
+    }
+
+    fn fail_async_op(&mut self, op: &str, subject: &str, error: &str) {
+        match op {
+            "jarvis.catalog.history" => self.history.set_failed(error),
+            "jarvis.doctor" => self.doctor.set_failed(error),
+            "jarvis.evidence.verify" if subject == self.run_id => {
+                self.evidence.set_failed(error);
+            }
+            "jarvis.trace.load" => self.trace_journal.set_failed(error),
+            "jarvis.trace.replay" => self.trace_replay.set_failed(error),
+            "jarvis.discovery.start" | "jarvis.discovery.get" => {
+                self.discovery.set_failed(error);
+            }
+            _ => {}
+        }
+    }
+
+    fn fail_loading_results(&mut self, error: &str) {
+        fn fail<T>(field: &mut AsyncResult<T>, error: &str) {
+            if matches!(field, AsyncResult::Loading { .. }) {
+                field.set_failed(error);
+            }
+        }
+        fail(&mut self.history, error);
+        fail(&mut self.doctor, error);
+        fail(&mut self.evidence, error);
+        fail(&mut self.trace_journal, error);
+        fail(&mut self.trace_replay, error);
+        fail(&mut self.discovery, error);
+    }
+
+    fn next_repaint_delay(&self, now: Instant) -> Option<Duration> {
+        let animating = !self.pending.is_empty()
+            || self.desired_frame.is_some()
+            || self.durable_log_rx.is_some()
+            || self.session.has_pending_raw_edit()
+            || matches!(self.lifecycle, BackendLifecycle::Connecting { .. })
+            || matches!(
+                self.lifecycle,
+                BackendLifecycle::Disconnected {
+                    exit_code: None,
+                    ..
+                }
+            ) && self.last_exit_code.is_some();
+        if animating {
+            return Some(Duration::from_millis(100));
+        }
+        if !self.is_connected() {
+            return None;
+        }
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |deadline: Instant| {
+            earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
+        };
+        for job in self.jobs.values() {
+            consider(job.next_poll);
+        }
+        let needs_run_poll = !self.run_id.is_empty()
+            && self.run.as_ref().is_none_or(|r| {
+                !r.finished || (!self.timeline_paged && self.records.len() < self.total_records)
+            });
+        let needs_discovery_poll = !self.discovery_id.is_empty() && !self.discovery_finished;
+        if needs_run_poll || needs_discovery_poll {
+            consider(self.next_poll);
+        }
+        if self.ops.contains("jarvis.run.list") {
+            consider(self.next_list_poll);
+        }
+        earliest.map(|deadline| deadline.saturating_duration_since(now))
     }
 
     fn request(&mut self, op: &str, params: Value, subject: &str) -> bool {
@@ -818,6 +999,25 @@ impl Workbench {
                         run_binding,
                     },
                 );
+                match op {
+                    "jarvis.catalog.history" => {
+                        self.history.begin_loading("Loading promotion history…");
+                    }
+                    "jarvis.doctor" => self.doctor.begin_loading("Running doctor…"),
+                    "jarvis.evidence.verify" => {
+                        self.evidence.begin_loading("Verifying recorded evidence…");
+                    }
+                    "jarvis.trace.load" => {
+                        self.trace_journal.begin_loading("Loading offline trace…")
+                    }
+                    "jarvis.trace.replay" => {
+                        self.trace_replay.begin_loading("Replaying offline trace…");
+                    }
+                    "jarvis.discovery.start" => {
+                        self.discovery.begin_loading("Starting discovery…");
+                    }
+                    _ => {}
+                }
                 if !matches!(
                     op,
                     "jarvis.run.get"
@@ -922,24 +1122,26 @@ impl Workbench {
                 None,
             );
         } else {
-            let expired_ids: Vec<(String, String)> = self
+            let expired_ids: Vec<(String, String, String)> = self
                 .pending
                 .iter()
                 .filter(|(_, p)| {
                     classify_op(&p.op) != OpClass::Mutating
                         && p.sent.elapsed() > Duration::from_secs(30)
                 })
-                .map(|(id, p)| (id.clone(), p.op.clone()))
+                .map(|(id, p)| (id.clone(), p.op.clone(), p.subject.clone()))
                 .collect();
-            for (id, op) in expired_ids {
+            for (id, op, subject) in expired_ids {
                 self.pending.remove(&id);
                 self.record_expired_request(id);
                 if op == "jarvis.run.get" {
                     self.snapshot_valid = false;
                 }
-                self.error = format!(
+                let message = format!(
                     "Request {op} exceeded its 30s deadline and was expired locally; backend remains connected."
                 );
+                self.fail_async_op(&op, &subject, &message);
+                self.error = message;
             }
             let expired_jobs: Vec<String> = self
                 .jobs
@@ -1051,9 +1253,12 @@ impl Workbench {
             return;
         }
         if !response.ok {
-            if matches!(pending.op.as_str(), "jarvis.job.get" | "jarvis.job.cancel") {
-                self.jobs.remove(&pending.subject);
-            }
+            let failed_job =
+                if matches!(pending.op.as_str(), "jarvis.job.get" | "jarvis.job.cancel") {
+                    self.jobs.remove(&pending.subject)
+                } else {
+                    None
+                };
             if pending.op == "jarvis.run.get" {
                 self.snapshot_valid = false;
             }
@@ -1077,6 +1282,11 @@ impl Workbench {
             if pending.op == "jarvis.capability.compile" {
                 self.compiler_error = message.clone();
             }
+            if let Some(job) = failed_job {
+                self.fail_async_op(&job.original.op, &job.original.subject, &message);
+            } else {
+                self.fail_async_op(&pending.op, &pending.subject, &message);
+            }
             if pending.op == "hello" {
                 self.disconnect(message, None);
             } else {
@@ -1089,6 +1299,7 @@ impl Workbench {
                 self.snapshot_valid = false;
             }
             let message = "Backend success omitted its result.".to_owned();
+            self.fail_async_op(&pending.op, &pending.subject, &message);
             if pending.op == "hello" {
                 self.disconnect(message, None);
             } else {
@@ -1110,6 +1321,7 @@ impl Workbench {
             if pending.op == "jarvis.run.get" {
                 self.snapshot_valid = false;
             }
+            self.fail_async_op(&pending.op, &pending.subject, &error);
             if pending.op == "hello" {
                 self.disconnect(error, None);
             } else {
@@ -1264,12 +1476,32 @@ impl Workbench {
                 .jobs
                 .remove(&pending.subject)
                 .ok_or("Received an unknown asynchronous job.")?;
-            let reply: JobReply = decode(value)?;
+            let reply: JobReply = match decode(value) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    self.fail_async_op(&job.original.op, &job.original.subject, &error);
+                    return Err(error);
+                }
+            };
             if reply.job_id != pending.subject || reply.operation != job.original.op {
-                return Err("Asynchronous job identity or operation mismatch.".into());
+                let error = "Asynchronous job identity or operation mismatch.";
+                self.fail_async_op(&job.original.op, &job.original.subject, error);
+                return Err(error.into());
             }
             return match reply.status.as_str() {
                 "pending" | "running" if reply.result.is_none() && reply.error.is_none() => {
+                    match job.original.op.as_str() {
+                        "jarvis.doctor" => self
+                            .doctor
+                            .begin_loading(format!("Diagnostics job {}…", reply.status)),
+                        "jarvis.evidence.verify" if job.original.subject == self.run_id => {
+                            self.evidence.begin_loading(format!(
+                                "Evidence verification job {}…",
+                                reply.status
+                            ));
+                        }
+                        _ => {}
+                    }
                     self.jobs.insert(
                         reply.job_id,
                         Job {
@@ -1280,19 +1512,34 @@ impl Workbench {
                     Ok(None)
                 }
                 "succeeded" if reply.error.is_none() => {
-                    let result = reply.result.ok_or("Completed job omitted its result.")?;
+                    let result = match reply.result {
+                        Some(result) => result,
+                        None => {
+                            let error = "Completed job omitted its result.";
+                            self.fail_async_op(&job.original.op, &job.original.subject, error);
+                            return Err(error.into());
+                        }
+                    };
                     self.notice = format!("{} completed.", op_label(&job.original.op));
                     Ok(Some((job.original, result)))
                 }
-                "failed" | "cancelled" if reply.result.is_none() => Err(format!(
-                    "{} {}: {}",
-                    op_label(&job.original.op),
-                    job_status_label(&reply.status),
-                    reply
-                        .error
-                        .unwrap_or_else(|| "No successful result was produced.".into())
-                )),
-                _ => Err("Asynchronous job status and result are inconsistent.".into()),
+                "failed" | "cancelled" if reply.result.is_none() => {
+                    let error = format!(
+                        "{} {}: {}",
+                        op_label(&job.original.op),
+                        job_status_label(&reply.status),
+                        reply
+                            .error
+                            .unwrap_or_else(|| "No successful result was produced.".into())
+                    );
+                    self.fail_async_op(&job.original.op, &job.original.subject, &error);
+                    Err(error)
+                }
+                _ => {
+                    let error = "Asynchronous job status and result are inconsistent.";
+                    self.fail_async_op(&job.original.op, &job.original.subject, error);
+                    Err(error.into())
+                }
             };
         }
         if matches!(
@@ -1325,8 +1572,11 @@ impl Workbench {
                 );
             }
             match pending.op.as_str() {
-                "jarvis.doctor" => self.doctor = None,
-                "jarvis.evidence.verify" => self.evidence = None,
+                "jarvis.doctor" => self.doctor.begin_loading("Diagnostics job pending…"),
+                "jarvis.evidence.verify" if pending.subject == self.run_id => {
+                    self.evidence
+                        .begin_loading("Evidence verification job pending…");
+                }
                 _ => {}
             }
             self.notice = format!(
@@ -1462,7 +1712,7 @@ impl Workbench {
                 self.capability = Some(compiled.capability);
                 self.notice = format!("Compiled revision · {}", self.digest);
             }
-            "jarvis.catalog.history" => self.history = Some(Payload::from_value(value)),
+            "jarvis.catalog.history" => self.history.set_loaded(Payload::from_value(value)),
             "jarvis.run.list" => {
                 let list: RunList = decode(value)?;
                 let unique: BTreeSet<_> = list.runs.iter().map(|r| r.run_id.as_str()).collect();
@@ -1645,7 +1895,8 @@ impl Workbench {
                     self.control_pending = None;
                 }
                 if let Some(report) = &snapshot.report {
-                    self.evidence = Some(Payload::from_value(report.clone()));
+                    self.evidence
+                        .set_loaded(Payload::from_value(report.clone()));
                 }
                 self.run_assisted = snapshot.assisted;
                 if self.control_pending.is_none()
@@ -1704,7 +1955,7 @@ impl Workbench {
                 self.displayed_observation = Some(captured.observation);
             }
             "jarvis.doctor" => {
-                self.doctor = Some(Payload::from_value(value));
+                self.doctor.set_loaded(Payload::from_value(value));
                 if self.doctor_refresh_needed {
                     self.doctor_refresh_needed = false;
                     if self.ops.contains("jarvis.doctor") && !self.busy("jarvis.doctor") {
@@ -1718,7 +1969,7 @@ impl Workbench {
                         "Run selection changed; stale evidence result was discarded.".into(),
                     );
                 }
-                self.evidence = Some(Payload::from_value(value));
+                self.evidence.set_loaded(Payload::from_value(value));
             }
             "jarvis.evidence.export" => {
                 self.notice = format!(
@@ -1731,11 +1982,11 @@ impl Workbench {
                 );
             }
             "jarvis.trace.load" => {
-                self.trace_journal = Some(Payload::from_value(value));
-                self.trace_replay = None;
+                self.trace_journal.set_loaded(Payload::from_value(value));
+                self.trace_replay.reset();
             }
             "jarvis.trace.replay" => {
-                self.trace_replay = Some(Payload::from_value(value));
+                self.trace_replay.set_loaded(Payload::from_value(value));
             }
             "jarvis.codegen" => {
                 self.generated = value
@@ -1833,14 +2084,22 @@ impl Workbench {
                     .and_then(Value::as_str)
                     .ok_or("Discovery omitted run_id")?
                     .into();
-                self.discovery = None;
+                self.discovery.begin_loading("Discovery running…");
                 self.discovery_finished = false;
                 self.next_poll = Instant::now();
             }
             "jarvis.discovery.get" => {
                 let was_finished = self.discovery_finished;
                 self.discovery_finished = value.get("finished") == Some(&Value::Bool(true));
-                self.discovery = Some(Payload::from_value(value));
+                let payload = Payload::from_value(value);
+                if self.discovery_finished {
+                    self.discovery.set_loaded(payload);
+                } else {
+                    self.discovery = AsyncResult::Loading {
+                        status: "Discovery in progress…".into(),
+                        previous: Some(payload),
+                    };
+                }
                 if self.discovery_finished && !was_finished {
                     self.request("jarvis.catalog.list", json!({}), "");
                 }
@@ -1901,7 +2160,7 @@ impl Workbench {
             });
             if let Some(diagnostic) = self
                 .doctor
-                .as_ref()
+                .value()
                 .and_then(|payload| payload.parsed.as_ref())
                 .filter(|diag| diag.has_core_failures())
             {
@@ -2060,7 +2319,9 @@ impl Workbench {
                 });
         });
         self.transition_modal_ui(ui.ctx());
-        ui.ctx().request_repaint_after(Duration::from_millis(100));
+        if let Some(delay) = self.next_repaint_delay(Instant::now()) {
+            ui.ctx().request_repaint_after(delay);
+        }
     }
 
     fn interrupted_run_banner_ui(&mut self, ui: &mut egui::Ui) {
@@ -2439,16 +2700,37 @@ impl Workbench {
     fn catalog_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Capability catalog");
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Refresh catalog").clicked() {
+            if self.action_button(
+                ui,
+                "Refresh catalog",
+                "Refreshing catalog…",
+                "jarvis.catalog.list",
+                true,
+            ) {
                 self.request("jarvis.catalog.list", json!({}), "");
             }
-            if ui.button("Load balance example").clicked() {
+            if self.action_button(
+                ui,
+                "Load balance example",
+                "Loading capability…",
+                "jarvis.capability.read",
+                true,
+            ) {
                 self.load_example(false, ui.ctx());
             }
-            if ui.button("Load subaccount example").clicked() {
+            if self.action_button(
+                ui,
+                "Load subaccount example",
+                "Loading capability…",
+                "jarvis.capability.read",
+                true,
+            ) {
                 self.load_example(true, ui.ctx());
             }
         });
+        let can_open = self.is_connected()
+            && !self.busy("jarvis.catalog.history")
+            && self.pending.len() < MAX_PENDING;
         ui.separator();
         let mut clicked_entry: Option<Entry> = None;
         let mut route_action: Option<(Entry, Tab)> = None;
@@ -2472,7 +2754,13 @@ impl Workbench {
                 master.group(|ui| {
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .selectable_label(is_selected, format!("{} / {}", entry.id, entry.revision))
+                            .add_enabled(
+                                can_open,
+                                egui::Button::selectable(
+                                    is_selected,
+                                    format!("{} / {}", entry.id, entry.revision),
+                                ),
+                            )
                             .clicked()
                         {
                             clicked_entry = Some(entry.clone());
@@ -2513,11 +2801,13 @@ impl Workbench {
                 });
                 detail.separator();
                 detail.heading("Promotion history");
-                promotion_history_ui(detail, self.history.as_ref());
+                async_status_ui(detail, &self.history);
+                promotion_history_ui(detail, self.history.value());
             } else {
                 detail.heading("Promotion history");
-                if self.history.is_some() {
-                    promotion_history_ui(detail, self.history.as_ref());
+                if self.history.value().is_some() {
+                    async_status_ui(detail, &self.history);
+                    promotion_history_ui(detail, self.history.value());
                 } else {
                     detail.label("Select a capability from the catalog to inspect its promotion history and actions.");
                 }
@@ -2525,7 +2815,7 @@ impl Workbench {
         });
         if let Some(entry) = clicked_entry {
             if self.selected_id != entry.id {
-                self.history = None;
+                self.history.reset();
             }
             self.selected_id = entry.id.clone();
             self.selected_catalog = Some((entry.id.clone(), entry.revision.clone()));
@@ -2578,7 +2868,13 @@ impl Workbench {
             4096,
             false,
         );
-        if ui.button("Load capability").clicked() {
+        if self.action_button(
+            ui,
+            "Load capability",
+            "Loading capability…",
+            "jarvis.capability.read",
+            true,
+        ) {
             let path = self.capability_path.clone();
             self.request_transition(PendingTransition::LoadCapabilityPath(path), ui.ctx());
         }
@@ -2669,27 +2965,39 @@ impl Workbench {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Compile").clicked() {
+            if self.action_button(
+                ui,
+                "Compile",
+                "Compiling…",
+                "jarvis.capability.compile",
+                true,
+            ) {
                 self.request(
                     "jarvis.capability.compile",
                     json!({"source":self.session.source,"register":false}),
                     "",
                 );
             }
-            if ui.button("Compile & register revision").clicked() {
+            if self.action_button(
+                ui,
+                "Compile & register revision",
+                "Compiling & registering…",
+                "jarvis.capability.compile",
+                true,
+            ) {
                 self.request(
                     "jarvis.capability.compile",
                     json!({"source":self.session.source,"register":true}),
                     "",
                 );
             }
-            if ui
-                .add_enabled(
-                    self.current_compilation() && !self.capability_path.is_empty(),
-                    egui::Button::new("Promote revision"),
-                )
-                .clicked()
-                && let Some(capability) = &self.capability
+            if self.action_button(
+                ui,
+                "Promote revision",
+                "Promoting revision…",
+                "jarvis.catalog.promote",
+                self.current_compilation() && !self.capability_path.is_empty(),
+            ) && let Some(capability) = &self.capability
             {
                 let params = json!({"id":capability.id,"revision":capability.revision});
                 self.request("jarvis.catalog.promote", params, "");
@@ -2752,10 +3060,13 @@ impl Workbench {
             96,
             false,
         );
-        if ui
-            .add_enabled(ready, egui::Button::new("Generate Go binding"))
-            .clicked()
-        {
+        if self.action_button(
+            ui,
+            "Generate Go binding",
+            "Generating Go binding…",
+            "jarvis.codegen",
+            ready,
+        ) {
             self.request(
                 "jarvis.codegen",
                 json!({"capability_path":self.capability_path,"package_name":self.package_name}),
@@ -2995,13 +3306,15 @@ impl Workbench {
                     && self.run_list.desktop_owner.is_empty()
                     && !self.capability_path.is_empty()
                     && !self.contract_path.is_empty()
-                    && !self.busy("jarvis.run.start")
                     && self.discovery_finished
                     && self.run.as_ref().is_none_or(|r| r.finished);
-                if ui
-                    .add_enabled(can_start, egui::Button::new("Start native run"))
-                    .clicked()
-                {
+                if self.action_button(
+                    ui,
+                    "Start native run",
+                    "Starting native run…",
+                    "jarvis.run.start",
+                    can_start,
+                ) {
                     self.start_run();
                 }
             });
@@ -3598,7 +3911,7 @@ impl Workbench {
         self.texture = None;
         self.displayed_observation = None;
         self.desired_frame = None;
-        self.evidence = None;
+        self.evidence.reset();
         self.control_pending = None;
         self.selected_node.clear();
         self.picked_node_id = None;
@@ -4045,7 +4358,7 @@ impl Workbench {
 
     fn diagnostic(&self) -> Option<&DoctorReport> {
         self.doctor
-            .as_ref()
+            .value()
             .and_then(|payload| payload.parsed.as_ref())
     }
 
@@ -4144,7 +4457,7 @@ impl Workbench {
         {
             let epoch = self
                 .discovery
-                .as_ref()
+                .value()
                 .and_then(|payload| {
                     payload.parsed.as_ref().map(|d| d.state.epoch).or_else(|| {
                         payload
@@ -4161,11 +4474,12 @@ impl Workbench {
                 "",
             );
         }
-        discovery_status_ui(ui, self.discovery.as_ref());
+        async_status_ui(ui, &self.discovery);
+        discovery_status_ui(ui, self.discovery.value());
         if !self.discovery_id.is_empty() && ui.button("Inspect live discovery session").clicked() {
             self.select_run(self.discovery_id.clone());
         }
-        let published = self.discovery.as_ref().and_then(|payload| {
+        let published = self.discovery.value().and_then(|payload| {
             let (id, revision) = if let Some(cap) = payload
                 .parsed
                 .as_ref()
@@ -4255,21 +4569,19 @@ impl Workbench {
         });
         ui.separator();
         ui.heading("Diagnostics");
-        let button_label = if self.doctor.is_some() {
+        let button_label = if self.doctor.value().is_some() {
             "Re-check"
         } else {
             "Run doctor"
         };
-        if ui
-            .add_enabled(!self.busy("jarvis.doctor"), egui::Button::new(button_label))
-            .clicked()
-        {
+        if self.action_button(ui, button_label, "Running doctor…", "jarvis.doctor", true) {
             self.request("jarvis.doctor", json!({}), "");
         }
-        doctor_checklist_ui(ui, self.doctor.as_ref());
+        async_status_ui(ui, &self.doctor);
+        doctor_checklist_ui(ui, self.doctor.value());
         if let Some(diagnostic) = self
             .doctor
-            .as_ref()
+            .value()
             .and_then(|payload| payload.parsed.clone())
         {
             ui.horizontal_wrapped(|ui| {
@@ -4338,13 +4650,13 @@ impl Workbench {
                 16384,
                 true,
             );
-            if ui
-                .add_enabled(
-                    !self.key.is_empty() && !self.busy("jarvis.key.set"),
-                    egui::Button::new("Set session credential"),
-                )
-                .clicked()
-            {
+            if self.action_button(
+                ui,
+                "Set session credential",
+                "Setting credential…",
+                "jarvis.key.set",
+                !self.key.is_empty(),
+            ) {
                 self.send_key();
             }
         });
@@ -4507,17 +4819,18 @@ impl Workbench {
         if let Some(run) = &self.run {
             ui.label(format!("Evidence directory: {}", run.evidence_dir));
         }
-        if ui
-            .add_enabled(
-                !self.run_id.is_empty() && self.run.as_ref().is_some_and(|r| r.finished),
-                egui::Button::new("Verify recorded evidence"),
-            )
-            .clicked()
-        {
+        if self.action_button(
+            ui,
+            "Verify recorded evidence",
+            "Verifying recorded evidence…",
+            "jarvis.evidence.verify",
+            !self.run_id.is_empty() && self.run.as_ref().is_some_and(|r| r.finished),
+        ) {
             let id = self.run_id.clone();
             self.request("jarvis.evidence.verify", json!({"run_id":id}), &id);
         }
-        evidence_report_ui(ui, self.evidence.as_ref());
+        async_status_ui(ui, &self.evidence);
+        evidence_report_ui(ui, self.evidence.value());
         editable_text(
             ui,
             "Export ZIP path",
@@ -4526,15 +4839,15 @@ impl Workbench {
             4096,
             false,
         );
-        if ui
-            .add_enabled(
-                !self.run_id.is_empty()
-                    && self.export_path.ends_with(".zip")
-                    && self.run.as_ref().is_some_and(|r| r.finished),
-                egui::Button::new("Export evidence bundle"),
-            )
-            .clicked()
-        {
+        if self.action_button(
+            ui,
+            "Export evidence bundle",
+            "Exporting evidence bundle…",
+            "jarvis.evidence.export",
+            !self.run_id.is_empty()
+                && self.export_path.ends_with(".zip")
+                && self.run.as_ref().is_some_and(|r| r.finished),
+        ) {
             let id = self.run_id.clone();
             self.request(
                 "jarvis.evidence.export",
@@ -4553,18 +4866,24 @@ impl Workbench {
             4096,
             false,
         );
-        if ui.button("Load offline trace").clicked() {
+        if self.action_button(
+            ui,
+            "Load offline trace",
+            "Loading offline trace…",
+            "jarvis.trace.load",
+            true,
+        ) {
             self.request("jarvis.trace.load", json!({"path":self.trace_path}), "");
         }
-        if ui
-            .add_enabled(
-                self.current_compilation()
-                    && !self.capability_path.is_empty()
-                    && !self.trace_path.is_empty(),
-                egui::Button::new("Replay trace & compare final state"),
-            )
-            .clicked()
-        {
+        if self.action_button(
+            ui,
+            "Replay trace & compare final state",
+            "Replaying trace…",
+            "jarvis.trace.replay",
+            self.current_compilation()
+                && !self.capability_path.is_empty()
+                && !self.trace_path.is_empty(),
+        ) {
             match self.invocation() {
                 Ok(params) => {
                     self.request("jarvis.trace.replay", json!({"path":self.trace_path,"capability_path":self.capability_path,"inputs":params["inputs"]}), "");
@@ -4572,7 +4891,9 @@ impl Workbench {
                 Err(error) => self.error = error,
             }
         }
-        trace_summary_ui(ui, self.trace_journal.as_ref(), self.trace_replay.as_ref());
+        async_status_ui(ui, &self.trace_journal);
+        async_status_ui(ui, &self.trace_replay);
+        trace_summary_ui(ui, self.trace_journal.value(), self.trace_replay.value());
     }
 }
 
@@ -5577,8 +5898,8 @@ impl eframe::App for Workbench {
 #[cfg(test)]
 mod tests {
     use super::{
-        BackendLifecycle, EditorMode, InterruptedRun, LogSource, Pending, TIMELINE_PAGE_SIZE, Tab,
-        TimelineFilter, Workbench,
+        AsyncResult, BackendLifecycle, EditorMode, InterruptedRun, LogSource, Pending,
+        TIMELINE_PAGE_SIZE, Tab, TimelineFilter, Workbench,
     };
     use crate::editor::Document;
     use crate::model::{Capability, Entry, Input, Observation, Parameter, Payload, RunSnapshot};
@@ -6163,7 +6484,8 @@ mod tests {
         app.tab = Tab::Run;
         app.run_id = "run-1".into();
         app.run = Some(snapshot());
-        app.doctor = Some(Payload::from_value(json!({"qualification":"old_result"})));
+        app.doctor =
+            AsyncResult::Loaded(Payload::from_value(json!({"qualification":"old_result"})));
         assert!(
             app.resolve_job(
                 pending("jarvis.doctor", ""),
@@ -6172,7 +6494,12 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        assert!(app.doctor.is_none());
+        assert!(app.doctor.is_loading());
+        assert_eq!(
+            app.doctor.value().unwrap().raw["qualification"],
+            "old_result",
+            "pending job receipt must preserve previous result while loading"
+        );
         assert!(app.busy("jarvis.doctor"));
         assert_eq!(app.notice, "Diagnostics check · pending");
         let mut harness = harness(app);
@@ -6187,21 +6514,21 @@ mod tests {
         let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
         assert_eq!(request["op"], "jarvis.run.control");
         assert_eq!(request["params"]["control"]["observation_id"], "obs-14");
-        assert!(harness.state().doctor.is_none());
+        assert!(harness.state().doctor.is_loading());
         let result = harness.state_mut().resolve_job(pending("jarvis.job.get", "job-1"), json!({"job_id":"job-1","operation":"jarvis.doctor","status":"succeeded","result":{"qualification":"not_tested"}})).unwrap().unwrap();
         harness
             .state_mut()
             .apply_result(&result.0, result.1)
             .unwrap();
         assert_eq!(
-            harness.state().doctor.as_ref().unwrap().raw["qualification"],
+            harness.state().doctor.loaded().unwrap().raw["qualification"],
             "not_tested"
         );
         assert_eq!(
             harness
                 .state()
                 .doctor
-                .as_ref()
+                .loaded()
                 .unwrap()
                 .parsed
                 .as_ref()
@@ -6232,8 +6559,12 @@ mod tests {
                 app.resolve_job(pending("jarvis.job.get", "job-1"), payload)
                     .is_err()
             );
-            assert!(app.doctor.is_none());
-            assert!(app.evidence.is_none());
+            assert!(app.doctor.loaded().is_none());
+            assert!(app.evidence.loaded().is_none());
+            assert!(
+                matches!(app.doctor, AsyncResult::Failed { .. }),
+                "a rejected job must surface as a failed diagnostics state"
+            );
         }
     }
 
@@ -6249,7 +6580,7 @@ mod tests {
         app.run_id = "run-2".into();
         let result = app.resolve_job(pending("jarvis.job.get", "job-1"), json!({"job_id":"job-1","operation":"jarvis.evidence.verify","status":"succeeded","result":{"verdict":"passed"}})).unwrap().unwrap();
         assert!(app.apply_result(&result.0, result.1).is_err());
-        assert!(app.evidence.is_none());
+        assert!(app.evidence.loaded().is_none());
     }
 
     #[test]
@@ -6851,10 +7182,10 @@ mod tests {
         app.texture = Some(("obs-14".into(), tex));
         app.image_error = "old image error".into();
         app.control_pending = Some((3, 14, "obs-14".into()));
-        app.evidence = Some(Payload::from_value(json!({"verdict": "passed"})));
-        app.doctor = Some(Payload::from_value(json!({"ok": true})));
+        app.evidence = AsyncResult::Loaded(Payload::from_value(json!({"verdict": "passed"})));
+        app.doctor = AsyncResult::Loaded(Payload::from_value(json!({"ok": true})));
         app.discovery_id = "disc-1".into();
-        app.discovery = Some(Payload::from_value(json!({"state": "running"})));
+        app.discovery = AsyncResult::Loaded(Payload::from_value(json!({"state": "running"})));
         app.discovery_finished = false;
 
         let (new_backend, new_input, _new_output) = Backend::test_pair();
@@ -6879,10 +7210,10 @@ mod tests {
         assert!(state.texture.is_none());
         assert!(state.image_error.is_empty());
         assert!(state.control_pending.is_none());
-        assert!(state.evidence.is_none());
-        assert!(state.doctor.is_none());
+        assert!(state.evidence.value().is_none());
+        assert!(state.doctor.value().is_none());
         assert!(state.discovery_id.is_empty());
-        assert!(state.discovery.is_none());
+        assert!(state.discovery.value().is_none());
         assert!(state.discovery_finished);
     }
 
@@ -7775,7 +8106,7 @@ mod tests {
         app.tab = Tab::Diagnostics;
         app.apply_result(&pending("jarvis.doctor", ""), json!(["unexpected-array"]))
             .unwrap();
-        assert!(app.doctor.as_ref().unwrap().parsed.is_none());
+        assert!(app.doctor.value().unwrap().parsed.is_none());
         let harness = harness(app);
         assert!(harness.query_by_label("Partial summary").is_some());
         assert!(
@@ -8244,7 +8575,7 @@ mod tests {
             path: "examples/create-subaccount.json".into(),
             promoted: false,
         });
-        app.discovery = Some(Payload::from_value(
+        app.discovery = AsyncResult::Loaded(Payload::from_value(
             json!({"capability": {"id": "disc", "revision": "3"}}),
         ));
         let mut harness = harness(app);
@@ -8855,7 +9186,7 @@ mod tests {
         let (mut app, _, _) = app();
         app.entries = sample_entries();
         app.selected_catalog = Some(("balance".into(), "1".into()));
-        app.history = Some(Payload::from_value(
+        app.history = AsyncResult::Loaded(Payload::from_value(
             json!({"history":[{"id":"balance","revision":"1","sha256":"abc","promoted_at":"","promoted_by":""}]}),
         ));
         load_compiled_balance(&mut app);
@@ -8879,5 +9210,315 @@ mod tests {
                 "expected button {expected_button} on {tab:?} at 960x720"
             );
         }
+    }
+
+    #[test]
+    fn raw_json_mode_keeps_capability_json_anchored_during_edits() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Editor;
+        load_compiled_balance(&mut app);
+
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        harness.get_by_label("Raw JSON").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().editor_mode, EditorMode::RawJson);
+
+        let before = harness
+            .get_by_role_and_label(Role::MultilineTextInput, "Capability JSON")
+            .accesskit_node()
+            .raw_bounds()
+            .expect("Capability JSON editor should have bounds");
+        harness
+            .get_by_role_and_label(Role::MultilineTextInput, "Capability JSON")
+            .click();
+        harness.run_steps(2);
+        harness.event(egui::Event::Text(" ".into()));
+        harness.run_steps(3);
+        let after = harness
+            .get_by_role_and_label(Role::MultilineTextInput, "Capability JSON")
+            .accesskit_node()
+            .raw_bounds()
+            .expect("Capability JSON editor should still have bounds");
+        assert_eq!(
+            before.y0, after.y0,
+            "typing in Raw JSON must not shift Capability JSON vertically"
+        );
+        assert_eq!(before.y1, after.y1);
+    }
+
+    #[test]
+    fn doctor_and_evidence_loading_states_preserve_previous_output_until_completion() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.doctor".into());
+        app.ops.insert("jarvis.evidence.verify".into());
+        app.tab = Tab::Diagnostics;
+        app.doctor =
+            AsyncResult::Loaded(Payload::from_value(json!({"qualification":"prior_doctor"})));
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Re-check")
+            .click();
+        harness.run_steps(3);
+
+        let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(request["op"], "jarvis.doctor");
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Running doctor…")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(harness.state().doctor.is_loading());
+        assert_eq!(
+            harness.state().doctor.value().unwrap().raw["qualification"],
+            "prior_doctor"
+        );
+
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: request["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({"job_id":"doc-1","status":"pending"})),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(3);
+        assert!(harness.state().doctor.is_loading());
+        assert_eq!(
+            harness.state().doctor.value().unwrap().raw["qualification"],
+            "prior_doctor"
+        );
+
+        let resolved = harness
+            .state_mut()
+            .resolve_job(
+                pending("jarvis.job.get", "doc-1"),
+                json!({"job_id":"doc-1","operation":"jarvis.doctor","status":"succeeded","result":{"qualification":"fresh_doctor"}}),
+            )
+            .unwrap()
+            .unwrap();
+        harness
+            .state_mut()
+            .apply_result(&resolved.0, resolved.1)
+            .unwrap();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state().doctor.loaded().unwrap().raw["qualification"],
+            "fresh_doctor"
+        );
+
+        let mut finished_run = snapshot();
+        finished_run.finished = true;
+        {
+            let state = harness.state_mut();
+            state.tab = Tab::Evidence;
+            state.run_id = "run-1".into();
+            state.run = Some(finished_run);
+            state.evidence =
+                AsyncResult::Loaded(Payload::from_value(json!({"verdict":"prior_verdict"})));
+        }
+        harness.run_steps(3);
+        harness
+            .get_by_role_and_label(Role::Button, "Verify recorded evidence")
+            .click();
+        harness.run_steps(3);
+        let ev_request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(ev_request["op"], "jarvis.evidence.verify");
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Verifying recorded evidence…")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert_eq!(
+            harness.state().evidence.value().unwrap().raw["verdict"],
+            "prior_verdict"
+        );
+    }
+
+    #[test]
+    fn disconnect_fails_loading_results_instead_of_spinning_forever() {
+        let (mut app, _input, _output) = app();
+        app.ops.insert("jarvis.doctor".into());
+        assert!(app.request("jarvis.doctor", json!({}), ""));
+        assert!(app.doctor.is_loading());
+        app.disconnect("Backend stopped.".into(), None);
+        assert!(matches!(app.doctor, AsyncResult::Failed { .. }));
+    }
+
+    #[test]
+    fn guarded_action_buttons_disable_while_pending_and_prevent_double_click_errors() {
+        let all_ops = [
+            "jarvis.catalog.list",
+            "jarvis.capability.read",
+            "jarvis.capability.compile",
+            "jarvis.catalog.promote",
+            "jarvis.codegen",
+            "jarvis.doctor",
+            "jarvis.evidence.verify",
+            "jarvis.evidence.export",
+            "jarvis.trace.load",
+            "jarvis.trace.replay",
+        ];
+        let cases: &[(Tab, &str, &str, &str)] = &[
+            (
+                Tab::Catalog,
+                "Refresh catalog",
+                "Refreshing catalog…",
+                "jarvis.catalog.list",
+            ),
+            (
+                Tab::Editor,
+                "Load capability",
+                "Loading capability…",
+                "jarvis.capability.read",
+            ),
+            (
+                Tab::Editor,
+                "Compile",
+                "Compiling…",
+                "jarvis.capability.compile",
+            ),
+            (
+                Tab::Editor,
+                "Compile & register revision",
+                "Compiling & registering…",
+                "jarvis.capability.compile",
+            ),
+            (
+                Tab::Editor,
+                "Promote revision",
+                "Promoting revision…",
+                "jarvis.catalog.promote",
+            ),
+            (
+                Tab::Bindings,
+                "Generate Go binding",
+                "Generating Go binding…",
+                "jarvis.codegen",
+            ),
+            (
+                Tab::Diagnostics,
+                "Run doctor",
+                "Running doctor…",
+                "jarvis.doctor",
+            ),
+            (
+                Tab::Evidence,
+                "Verify recorded evidence",
+                "Verifying recorded evidence…",
+                "jarvis.evidence.verify",
+            ),
+            (
+                Tab::Evidence,
+                "Export evidence bundle",
+                "Exporting evidence bundle…",
+                "jarvis.evidence.export",
+            ),
+            (
+                Tab::Evidence,
+                "Load offline trace",
+                "Loading offline trace…",
+                "jarvis.trace.load",
+            ),
+            (
+                Tab::Evidence,
+                "Replay trace & compare final state",
+                "Replaying trace…",
+                "jarvis.trace.replay",
+            ),
+        ];
+
+        for &(tab, label, busy_label, expected_op) in cases {
+            let (mut app, input, _output) = app();
+            for op in all_ops {
+                app.ops.insert(op.into());
+            }
+            app.tab = tab;
+            load_compiled_balance(&mut app);
+            let mut finished_run = snapshot();
+            finished_run.finished = true;
+            app.run_id = "run-1".into();
+            app.run = Some(finished_run);
+            app.export_path = "/tmp/evidence.zip".into();
+            app.trace_path = "/tmp/trace.json".into();
+
+            let mut harness = harness(app);
+            harness.run_steps(2);
+            harness.get_by_role_and_label(Role::Button, label).click();
+            harness.run_steps(3);
+
+            let sent: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+            assert_eq!(sent["op"], expected_op, "button {label} sent wrong op");
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, busy_label)
+                    .accesskit_node()
+                    .is_disabled(),
+                "button {label} should be disabled while {expected_op} is pending"
+            );
+            harness
+                .get_by_role_and_label(Role::Button, busy_label)
+                .click();
+            harness.run_steps(3);
+            assert!(
+                input.try_recv().is_err(),
+                "double-clicking {label} must not send a duplicate request"
+            );
+            assert!(
+                harness.state().error.is_empty(),
+                "double-clicking {label} must not produce a queue-error banner: {}",
+                harness.state().error
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_repaint_schedules_100ms_only_for_pending_and_uses_earliest_poll_deadline() {
+        let (mut app, _input, _output) = app();
+        let now = Instant::now();
+        app.next_poll = now + Duration::from_millis(600);
+        app.next_list_poll = now + Duration::from_secs(1);
+
+        assert_eq!(app.next_repaint_delay(now), None);
+
+        app.ops.insert("jarvis.run.list".into());
+        assert_eq!(app.next_repaint_delay(now), Some(Duration::from_secs(1)));
+
+        app.run_id = "run-1".into();
+        app.run = Some(snapshot());
+        assert_eq!(
+            app.next_repaint_delay(now),
+            Some(Duration::from_millis(600))
+        );
+
+        app.resolve_job(
+            pending("jarvis.doctor", ""),
+            json!({"job_id":"job-1","status":"pending"}),
+        )
+        .unwrap();
+        app.jobs.get_mut("job-1").unwrap().next_poll = now + Duration::from_millis(250);
+        assert_eq!(
+            app.next_repaint_delay(now),
+            Some(Duration::from_millis(250))
+        );
+
+        app.pending
+            .insert("req-1".into(), pending("jarvis.doctor", ""));
+        assert_eq!(
+            app.next_repaint_delay(now),
+            Some(Duration::from_millis(100))
+        );
+
+        app.pending.clear();
+        app.disconnect("stopped".into(), Some(1));
+        assert_eq!(app.next_repaint_delay(now), None);
     }
 }
