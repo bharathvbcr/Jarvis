@@ -227,6 +227,97 @@ func identifier() (string, error) {
 	}
 	return hex.EncodeToString(b[:]), nil
 }
+
+type runAdmission struct {
+	phase             workflow.Phase
+	timeout           time.Duration
+	program           *workflow.Program
+	assisted          bool
+	programGeneration uint64
+	inputs            map[string]workflow.Value
+}
+
+func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[string]workflow.Value, error) {
+	id, err := identifier()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if spec.timeout > 0 {
+		ctx, cancel = context.WithTimeout(a.ctx, spec.timeout)
+	} else {
+		ctx, cancel = context.WithCancel(a.ctx)
+	}
+	view := RunView{
+		RunID:             id,
+		State:             workflow.State{Phase: spec.phase},
+		ProgramGeneration: spec.programGeneration,
+		EvidenceDir:       filepath.Join(a.cfg.Root, "evidence", "private", id),
+		Records:           []computer.Record{},
+		Operator:          a.cfg.Operator,
+	}
+	if spec.program != nil {
+		view.Capability = spec.program.Capability()
+	}
+	entry := &runEntry{
+		startedAt: time.Now().UTC(),
+		program:   spec.program,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		assisted:  spec.assisted,
+		view:      view,
+	}
+	inputs := make(map[string]workflow.Value, len(spec.inputs))
+	for k, v := range spec.inputs {
+		inputs[k] = v
+	}
+	if admitGate != nil {
+		admitGate()
+	}
+	a.mu.Lock()
+	if err := a.ctx.Err(); err != nil {
+		a.mu.Unlock()
+		cancel()
+		return nil, nil, nil, err
+	}
+	if a.active != "" {
+		owner := a.active
+		a.mu.Unlock()
+		cancel()
+		return nil, nil, nil, errors.New("interactive desktop already owned by run " + owner)
+	}
+	if len(a.runs) >= 512 {
+		a.mu.Unlock()
+		cancel()
+		return nil, nil, nil, errors.New("512-run session limit reached; restart host after exporting evidence")
+	}
+	a.active = id
+	a.runs[id] = entry
+	a.mu.Unlock()
+	return ctx, entry, inputs, nil
+}
+
+func (a *App) finishRun(e *runEntry, finalize func(*runEntry)) {
+	if e.cancel != nil {
+		e.cancel()
+	}
+	a.mu.Lock()
+	if a.active == e.view.RunID {
+		a.active = ""
+	}
+	a.mu.Unlock()
+	e.mu.Lock()
+	if finalize != nil {
+		finalize(e)
+	}
+	e.view.Finished = true
+	e.mu.Unlock()
+	close(e.done)
+}
+
 func (a *App) Start(req StartRequest) (string, error) {
 	if err := a.ctx.Err(); err != nil {
 		return "", err
@@ -265,61 +356,29 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if contractDoc.SchemaVersion != 1 || len(contractDoc.Criteria) == 0 {
 		return "", errors.New("independent acceptance contract required")
 	}
-	id, err := identifier()
+	ctx, entry, inputs, err := a.admitRun(runAdmission{
+		phase:             "admitted",
+		program:           p,
+		assisted:          req.Assisted,
+		programGeneration: 1,
+		inputs:            req.Inputs,
+	})
 	if err != nil {
 		return "", err
 	}
-	ctx, cancel := context.WithCancel(a.ctx)
-	entry := &runEntry{startedAt: time.Now().UTC(), program: p, cancel: cancel, done: make(chan struct{}), view: RunView{RunID: id, State: workflow.State{Phase: "admitted"}, Capability: p.Capability(), EvidenceDir: filepath.Join(a.cfg.Root, "evidence", "private", id), Records: []computer.Record{}}}
-	entry.assisted = req.Assisted
-	entry.view.ProgramGeneration = 1
-	entry.view.Operator = a.cfg.Operator
-	inputs := make(map[string]workflow.Value, len(req.Inputs))
-	for k, v := range req.Inputs {
-		inputs[k] = v
-	}
 	req.Inputs = inputs
-	if admitGate != nil {
-		admitGate()
-	}
-	a.mu.Lock()
-	if err := a.ctx.Err(); err != nil {
-		a.mu.Unlock()
-		cancel()
-		return "", err
-	}
-	if a.active != "" {
-		a.mu.Unlock()
-		cancel()
-		return "", errors.New("interactive desktop already owned by run " + a.active)
-	}
-	if len(a.runs) >= 512 {
-		a.mu.Unlock()
-		cancel()
-		return "", errors.New("512-run session limit reached; restart host after exporting evidence")
-	}
-	a.active = id
-	a.runs[id] = entry
-	a.mu.Unlock()
+	id := entry.view.RunID
 	go a.execute(ctx, entry, p, binding, contract, req)
 	return id, nil
 }
 func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest) {
 	var failure error
 	defer func() {
-		e.cancel()
-		a.mu.Lock()
-		if a.active == e.view.RunID {
-			a.active = ""
-		}
-		a.mu.Unlock()
-		e.mu.Lock()
-		if failure != nil {
-			e.view.Error = failure.Error()
-		}
-		e.view.Finished = true
-		e.mu.Unlock()
-		close(e.done)
+		a.finishRun(e, func(e *runEntry) {
+			if failure != nil {
+				e.view.Error = failure.Error()
+			}
+		})
 	}()
 	client, err := a.broker()
 	if err != nil {
@@ -441,22 +500,21 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	if result.State.Phase == workflow.Unknown {
 		fenced := session
 		fenced.Epoch = result.State.Epoch
-		reconciliation, observation := observeUnknown(ctx, client, fenced, privacy, result.State, recorder.lastActionID())
-		if observation != nil {
-			if err = onRecord(computer.Record{Kind: "observation", Stage: "outcome_reconciliation", ActionID: reconciliation.ActionID, Actor: "coordinator", Epoch: fenced.Epoch, Observation: observation}); err != nil {
-				failure = err
-				recorder.file.Close()
-				return
-			}
-		}
-		if err = recorder.RecordReconciliation(reconciliation); err != nil {
+		if err = reconcileUnknownOutcome(ctx, reconciliationRequest{
+			observer: client,
+			session:  fenced,
+			privacy:  privacy,
+			state:    result.State,
+			actionID: recorder.lastActionID(),
+			onRecord: onRecord,
+			persist:  recorder.RecordReconciliation,
+			entry:    e,
+			failFast: true,
+		}); err != nil {
 			failure = err
 			recorder.file.Close()
 			return
 		}
-		e.mu.Lock()
-		e.view.Reconciliation = &reconciliation
-		e.mu.Unlock()
 	}
 	if err = recorder.Finish(result, run.Interventions()); err != nil {
 		failure = err
