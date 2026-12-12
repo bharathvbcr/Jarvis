@@ -604,6 +604,11 @@ fn read_responses(
             if response.ok
                 && let Some(value) = response.result.as_ref().and_then(frame_observation)
                 && !value.is_null()
+                && value
+                    .get("screenshot")
+                    .and_then(|shot| shot.get("base64"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|base64| !base64.is_empty())
             {
                 match serde_json::from_value::<Observation>(value.clone()) {
                     Ok(observation) if !observation.screenshot.base64.is_empty() => {
@@ -724,6 +729,41 @@ mod tests {
         changed = result;
         changed["error"] = "inconsistent success".into();
         assert!(super::frame_observation(&changed).is_none());
+    }
+
+    #[test]
+    fn metadata_only_observation_skips_frame_decode_without_error() {
+        use std::sync::atomic::AtomicBool;
+        let line = format!(
+            "{}\n",
+            serde_json::json!({
+                "id": "poll-1",
+                "ok": true,
+                "result": {
+                    "run_id": "run-1",
+                    "observation": {
+                        "observation_id": "obs-1",
+                        "screenshot": {"mime_type": "image/png", "base64": "", "width": 32, "height": 32}
+                    }
+                }
+            })
+        );
+        let (out, input) = std::sync::mpsc::sync_channel(4);
+        super::read_responses(
+            Cursor::new(line.as_bytes()),
+            &out,
+            &AtomicBool::new(false),
+            None,
+        );
+        match input.try_recv().unwrap() {
+            super::Message::Reply {
+                frame, image_error, ..
+            } => {
+                assert!(frame.is_none());
+                assert!(image_error.is_none());
+            }
+            _ => panic!("expected Reply message"),
+        }
     }
 
     #[test]
