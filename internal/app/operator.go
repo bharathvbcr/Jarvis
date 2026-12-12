@@ -66,6 +66,11 @@ func (a *App) replaySink(recorder *Recorder, e *runEntry) func(computer.Record) 
 		if err := recorder.Record(record); err != nil {
 			return err
 		}
+		if record.Kind == "observation" && record.Observation != nil {
+			if prefix, ok := recorder.framePrefix(record.Observation.ID); ok {
+				e.indexFrame(record.Observation.ID, prefix)
+			}
+		}
 		return e.appendRecord(record)
 	}
 }

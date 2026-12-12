@@ -337,6 +337,38 @@ func (a *App) history(id string) ([]promotion, error) {
 	err = json.Unmarshal(b, &out)
 	return out, err
 }
+func readFrameByPrefix(ctx context.Context, dir, prefix, observation string) (computer.Observation, bool, error) {
+	if !validFramePrefix(prefix) {
+		return computer.Observation{}, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return computer.Observation{}, false, err
+	}
+	raw, err := readBounded(filepath.Join(dir, prefix+".json"), 1<<20)
+	if err != nil {
+		return computer.Observation{}, false, nil
+	}
+	var o computer.Observation
+	if err = json.Unmarshal(raw, &o); err != nil {
+		return computer.Observation{}, false, nil
+	}
+	if o.ID != observation {
+		return computer.Observation{}, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return computer.Observation{}, false, err
+	}
+	png, err := readBounded(filepath.Join(dir, prefix+".png"), 16<<20)
+	if err != nil {
+		return computer.Observation{}, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return computer.Observation{}, false, err
+	}
+	o.Screenshot.Base64 = encodeImage(png)
+	return o, true, nil
+}
+
 func (a *App) frame(ctx context.Context, id, observation string) (computer.Observation, error) {
 	if err := ctx.Err(); err != nil {
 		return computer.Observation{}, err
@@ -347,7 +379,46 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 	}
 	e.mu.Lock()
 	dir := e.view.EvidenceDir
+	prefix, ok := e.frameIndex[observation]
+	loaded := e.frameIndexLoaded
 	e.mu.Unlock()
+
+	if ok {
+		o, found, err := readFrameByPrefix(ctx, dir, prefix, observation)
+		if err != nil {
+			return computer.Observation{}, err
+		}
+		if found {
+			return o, nil
+		}
+	}
+	if !loaded && dir != "" {
+		diskIndex, loadErr := loadFrameIndex(dir)
+		e.mu.Lock()
+		if loadErr == nil {
+			if e.frameIndex == nil {
+				e.frameIndex = map[string]string{}
+			}
+			for k, v := range diskIndex {
+				if _, exists := e.frameIndex[k]; !exists {
+					e.frameIndex[k] = v
+				}
+			}
+		}
+		e.frameIndexLoaded = true
+		diskPrefix, hasDiskPrefix := e.frameIndex[observation]
+		e.mu.Unlock()
+		if hasDiskPrefix && (!ok || diskPrefix != prefix) {
+			o, found, err := readFrameByPrefix(ctx, dir, diskPrefix, observation)
+			if err != nil {
+				return computer.Observation{}, err
+			}
+			if found {
+				return o, nil
+			}
+		}
+	}
+
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		return computer.Observation{}, err
@@ -370,13 +441,15 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 		if o.ID != observation {
 			continue
 		}
-		png, err := readBounded(filepath.Join(dir, strings.TrimSuffix(f.Name(), ".json")+".png"), 16<<20)
+		foundPrefix := strings.TrimSuffix(f.Name(), ".json")
+		png, err := readBounded(filepath.Join(dir, foundPrefix+".png"), 16<<20)
 		if err != nil {
 			return o, err
 		}
 		if err := ctx.Err(); err != nil {
 			return o, err
 		}
+		e.indexFrame(observation, foundPrefix)
 		o.Screenshot.Base64 = encodeImage(png)
 		return o, nil
 	}

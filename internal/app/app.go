@@ -143,6 +143,8 @@ type runEntry struct {
 	assistanceRunning bool
 	assistanceUsed    bool
 	assistCancel      context.CancelFunc
+	frameIndex        map[string]string
+	frameIndexLoaded  bool
 }
 
 func New(ctx context.Context, cfg Config) (*App, error) {
@@ -474,28 +476,28 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	}
 	// Before StartRun, so no control can reach an unmarked run.
 	if err = writeOperatorSidecar(e.view.EvidenceDir, a.cfg.Operator); err != nil {
-		recorder.file.Close()
+		recorder.close()
 		failure = err
 		return
 	}
 	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "binding.json"), binding.BindingBytes); err != nil {
-		recorder.file.Close()
+		recorder.close()
 		failure = err
 		return
 	}
 	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.json"), binding.PolicyBytes); err != nil {
-		recorder.file.Close()
+		recorder.close()
 		failure = err
 		return
 	}
 	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.sha256"), []byte(binding.PolicySHA256+"\n")); err != nil {
-		recorder.file.Close()
+		recorder.close()
 		failure = err
 		return
 	}
 	if len(binding.OverlayBytes) > 0 {
 		if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "overlay.json"), binding.OverlayBytes); err != nil {
-			recorder.file.Close()
+			recorder.close()
 			failure = err
 			return
 		}
@@ -514,7 +516,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OnRecord: onRecord, Assisted: req.Assisted})
 	if err != nil {
 		failure = err
-		recorder.file.Close()
+		recorder.close()
 		return
 	}
 	e.mu.Lock()
@@ -536,7 +538,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 			failFast: true,
 		}); err != nil {
 			failure = err
-			recorder.file.Close()
+			recorder.close()
 			return
 		}
 	}
@@ -585,6 +587,20 @@ func (a *App) entry(id string) (*runEntry, error) {
 		return nil, errors.New("unknown run")
 	}
 	return e, nil
+}
+
+func (e *runEntry) indexFrame(observationID, prefix string) {
+	if observationID == "" || !validFramePrefix(prefix) {
+		return
+	}
+	e.mu.Lock()
+	if e.frameIndex == nil {
+		e.frameIndex = map[string]string{}
+	}
+	if _, exists := e.frameIndex[observationID]; !exists {
+		e.frameIndex[observationID] = prefix
+	}
+	e.mu.Unlock()
 }
 
 // appendRecord stores a frame-free copy of record in the run view. Frames are

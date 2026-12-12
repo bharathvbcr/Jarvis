@@ -16,7 +16,7 @@ func TestDiscoveryActionAdmissionIsDurableBeforeReturning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer journal.file.Close()
+	defer journal.close()
 	w := discoveryWriter{journal: journal}
 	e := &runEntry{view: RunView{EvidenceDir: dir}}
 	if err = w.record(e, computer.Record{Kind: "action_started", ActionID: "run:confirm", Epoch: 3}); err != nil {

@@ -71,14 +71,19 @@ func NewRecorder(dir string, program *workflow.Program, contract []byte, session
 		},
 	}
 	if err := writeAtomic(filepath.Join(dir, "contract.json"), contract); err != nil {
-		journal.file.Close()
+		journal.close()
 		return nil, err
 	}
 	if err := writeAtomic(filepath.Join(dir, "capability.json"), program.Bytes()); err != nil {
-		journal.file.Close()
+		journal.close()
 		return nil, err
 	}
 	return r, nil
+}
+func (r *Recorder) framePrefix(observationID string) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.desktopJournal.framePrefix(observationID)
 }
 func (r *Recorder) appendAction(id, disposition string) {
 	r.sequence++
@@ -306,7 +311,7 @@ func (r *Recorder) Finish(result computer.RunResult, interventions []computer.In
 			})
 		}
 	}
-	if err := r.file.Close(); err != nil {
+	if err := r.close(); err != nil {
 		return err
 	}
 	if err := writeJSON(filepath.Join(r.dir, "trace.json"), result); err != nil {

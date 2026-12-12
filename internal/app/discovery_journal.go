@@ -31,6 +31,11 @@ func (w *discoveryWriter) record(e *runEntry, r computer.Record) error {
 	if r.Kind == "action_started" {
 		w.lastAction = r.ActionID
 	}
+	if stored.Kind == "observation" && stored.Observation != nil {
+		if prefix, ok := w.journal.framePrefix(stored.Observation.ID); ok {
+			e.indexFrame(stored.Observation.ID, prefix)
+		}
+	}
 	return e.appendRecord(stored)
 }
 func (w *discoveryWriter) lastActionID() string {
@@ -51,7 +56,7 @@ func (w *discoveryWriter) reconciliation(report Reconciliation) error {
 func (w *discoveryWriter) finish(runID string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if err := w.journal.file.Close(); err != nil {
+	if err := w.journal.close(); err != nil {
 		return err
 	}
 	raw, err := readBounded(filepath.Join(w.journal.dir, "events.jsonl"), 64<<20)

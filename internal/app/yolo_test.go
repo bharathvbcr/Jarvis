@@ -135,7 +135,7 @@ func TestAgentSinksNeverJournalAHumanActor(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		journal.file.Close()
+		journal.close()
 		for name, text := range map[string]string{"replay": journalActors(t, recorder.dir), "discovery": journalActors(t, dir)} {
 			human := strings.Contains(text, `"actor":"human"`)
 			if operator == OperatorAgent && (human || strings.Count(text, `"actor":"agent"`) != 3) {

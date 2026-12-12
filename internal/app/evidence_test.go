@@ -52,7 +52,7 @@ func testRecorder(t *testing.T) *Recorder {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { r.file.Close() })
+	t.Cleanup(func() { r.close() })
 	return r
 }
 func TestHumanReceiptUpdatesAdmissionAndEpochChain(t *testing.T) {

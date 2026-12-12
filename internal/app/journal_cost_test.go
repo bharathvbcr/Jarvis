@@ -100,7 +100,7 @@ func openTestJournal(tb testing.TB, dir string) *desktopJournal {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() {
-		if err := j.file.Close(); err != nil {
+		if err := j.close(); err != nil {
 			tb.Errorf("closing the test journal: %v", err)
 		}
 	})
