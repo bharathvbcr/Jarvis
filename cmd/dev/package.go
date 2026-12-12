@@ -378,12 +378,12 @@ func packageBuild(root string) (err error) {
 			return err
 		}
 	}
-	for _, name := range []string{"README.md", "REPORT.md", "go.mod", "upstream.lock.json"} {
+	for _, name := range []string{"README.md", "REPORT.md", "LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "go.mod", "go.sum", "upstream.lock.json"} {
 		if err := add(filepath.Join(root, name), name); err != nil {
 			return err
 		}
 	}
-	for _, dir := range []string{"cmd", "internal", "examples", "profiles", "scenarios", "docs", "tests", "desktop/crates", "desktop/packaging", "build/upstream"} {
+	for _, dir := range []string{"cmd", "internal", "examples", "profiles", "policies", "overlays", "scenarios", "docs", "tests", "desktop/crates", "desktop/packaging", "build/upstream"} {
 		if err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -403,7 +403,7 @@ func packageBuild(root string) (err error) {
 			return err
 		}
 	}
-	for _, name := range []string{"desktop/Cargo.toml", "desktop/Cargo.lock", "desktop/README.md", "desktop/WORKBENCH.md"} {
+	for _, name := range []string{"desktop/.cargo/config.toml", "desktop/Cargo.toml", "desktop/Cargo.lock", "desktop/README.md", "desktop/WORKBENCH.md"} {
 		if err := add(filepath.Join(root, name), name); err != nil {
 			return err
 		}

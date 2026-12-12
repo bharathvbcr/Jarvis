@@ -39,7 +39,7 @@ func sourceRoot(t *testing.T) string {
 func packageFixture(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
-	for _, path := range []string{"README.md", "REPORT.md", "go.mod", "upstream.lock.json", "cmd/dev/main.go", "internal/app/app.go", "examples/balance.json", "profiles/north.json", "scenarios/balance.contract.json", "docs/IMPLEMENTATION.md", "tests/native-platform/test.go", "desktop/crates/bank-demo/Cargo.toml", "desktop/crates/workbench/Cargo.toml", "desktop/crates/desktop-ui/Cargo.toml", "desktop/crates/desktop-ui/src/lib.rs", "desktop/packaging/macos/Info.plist", "desktop/Cargo.toml", "desktop/Cargo.lock", "desktop/README.md", "desktop/WORKBENCH.md", "build/upstream/Manvi.bundle", "build/upstream/DevCouncil.bundle", "evidence/report.json", "evidence/examples/reviewed/frame.png", "evidence/private/secret.json", "evidence/unreviewed/frame.png"} {
+	for _, path := range []string{"README.md", "REPORT.md", "LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "go.mod", "go.sum", "upstream.lock.json", "cmd/dev/main.go", "internal/app/app.go", "examples/balance.json", "profiles/north.json", "policies/jarvis-bank.json", "policies/vani.json", "overlays/south-balance.json", "scenarios/balance.contract.json", "docs/IMPLEMENTATION.md", "tests/native-platform/test.go", "desktop/.cargo/config.toml", "desktop/crates/bank-demo/Cargo.toml", "desktop/crates/workbench/Cargo.toml", "desktop/crates/desktop-ui/Cargo.toml", "desktop/crates/desktop-ui/src/lib.rs", "desktop/packaging/macos/Info.plist", "desktop/Cargo.toml", "desktop/Cargo.lock", "desktop/README.md", "desktop/WORKBENCH.md", "build/upstream/Manvi.bundle", "build/upstream/DevCouncil.bundle", "evidence/report.json", "evidence/examples/reviewed/frame.png", "evidence/private/secret.json", "evidence/unreviewed/frame.png"} {
 		writeFixture(t, root, path, []byte(path))
 	}
 	suffix := ""
@@ -81,7 +81,24 @@ func TestPackageIncludesCuratedEvidenceAndCompleteRustWorkspace(t *testing.T) {
 		}
 		entries[file.Name] = data
 	}
-	for _, path := range []string{"evidence/report.json", "evidence/examples/reviewed/frame.png", "desktop/Cargo.toml", "desktop/Cargo.lock", "desktop/crates/desktop-ui/Cargo.toml", "desktop/crates/desktop-ui/src/lib.rs"} {
+	required := []string{
+		"LICENSE",
+		"LICENSE-MIT",
+		"LICENSE-APACHE",
+		"NOTICE",
+		"go.sum",
+		"policies/jarvis-bank.json",
+		"policies/vani.json",
+		"overlays/south-balance.json",
+		"desktop/.cargo/config.toml",
+		"evidence/report.json",
+		"evidence/examples/reviewed/frame.png",
+		"desktop/Cargo.toml",
+		"desktop/Cargo.lock",
+		"desktop/crates/desktop-ui/Cargo.toml",
+		"desktop/crates/desktop-ui/src/lib.rs",
+	}
+	for _, path := range required {
 		if _, ok := entries[path]; !ok {
 			t.Errorf("required package entry missing: %s", path)
 		}
@@ -98,11 +115,21 @@ func TestPackageIncludesCuratedEvidenceAndCompleteRustWorkspace(t *testing.T) {
 	if len(manifest) != len(entries)-1 {
 		t.Fatal("manifest inventory does not match ZIP")
 	}
+	manifestByPath := map[string]packageFile{}
 	for _, item := range manifest {
 		data, ok := entries[item.Path]
 		sum := sha256.Sum256(data)
 		if !ok || int64(len(data)) != item.Bytes || hex.EncodeToString(sum[:]) != item.SHA256 {
 			t.Fatalf("manifest mismatch: %+v", item)
+		}
+		if _, dup := manifestByPath[item.Path]; dup {
+			t.Fatalf("duplicate manifest entry: %s", item.Path)
+		}
+		manifestByPath[item.Path] = item
+	}
+	for _, path := range required {
+		if _, ok := manifestByPath[path]; !ok {
+			t.Errorf("required package entry missing from manifest: %s", path)
 		}
 	}
 }
