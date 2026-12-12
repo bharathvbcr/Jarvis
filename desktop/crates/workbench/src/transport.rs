@@ -425,7 +425,7 @@ impl Backend {
         let reader_stop = stop.clone();
         let reader_exit_code = exit_code.clone();
         std::thread::spawn(move || {
-            read_responses(output, &outgoing, &reader_stop, Some(&reader_exit_code));
+            read_responses(output, &outgoing, Some(&reader_exit_code));
             reader_stop.store(true, Ordering::Release);
         });
         let supervisor_stop = stop.clone();
@@ -582,12 +582,17 @@ fn bounded_line(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, String> {
 fn read_responses(
     output: impl Read,
     outgoing: &SyncSender<Message>,
-    stop: &AtomicBool,
     exit_code: Option<&Mutex<Option<i32>>>,
 ) {
     let mut reader = BufReader::new(output);
     let result = (|| -> Result<(), String> {
-        while !stop.load(Ordering::Acquire) {
+        // Read until the stream ends. The shared stop flag is also raised by
+        // the supervisor as soon as it reaps the child and by the writer on a
+        // failed write, both of which can happen before this thread has seen
+        // EOF; honoring it here would drop buffered replies and the
+        // Disconnected message. A stopped backend still reaches EOF because
+        // the supervisor kills the child after its grace period.
+        loop {
             let Some(bytes) = bounded_line(&mut reader)? else {
                 return Err("Backend closed its response stream.".into());
             };
@@ -630,7 +635,6 @@ fn read_responses(
                 return Err("Backend response queue overflowed; connection stopped.".into());
             }
         }
-        Ok(())
     })();
     if let Err(reason) = result {
         let code = exit_code.and_then(|slot| slot.lock().ok().and_then(|guard| *guard));
@@ -780,10 +784,9 @@ mod tests {
 
     #[test]
     fn malformed_stream_withholds_raw_content_and_inconsistent_envelopes() {
-        use std::sync::atomic::AtomicBool;
         for raw in [b"secret text\n".as_slice(), b"{\"id\":\"x\",\"ok\":true}\n"] {
             let (out, input) = std::sync::mpsc::sync_channel(8);
-            super::read_responses(Cursor::new(raw), &out, &AtomicBool::new(false), None);
+            super::read_responses(Cursor::new(raw), &out, None);
             match input.try_recv().unwrap() {
                 super::Message::Disconnected { reason, .. } => {
                     assert!(!reason.contains("secret text"))
@@ -791,6 +794,50 @@ mod tests {
                 _ => panic!("invalid stream accepted"),
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_flag_raised_before_eof_does_not_lose_reply_or_disconnect() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        // The supervisor raises the shared stop flag as soon as it reaps the
+        // child, which can be before the reader has seen EOF. Raise it first
+        // here: the backend only writes after the flag is set.
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-workbench-stop-before-eof-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("late-reply.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nsleep 0.3\necho '{\"id\":\"r1\",\"ok\":true,\"result\":{}}'\nexit 3\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let backend = Backend::spawn(&script, &dir).unwrap();
+        backend.stop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut saw_reply, mut saw_disconnect) = (false, false);
+        while Instant::now() < deadline && !saw_disconnect {
+            match backend.poll() {
+                Ok(super::Message::Reply { response, .. }) => {
+                    assert_eq!(response.id, "r1");
+                    saw_reply = true;
+                }
+                Ok(super::Message::Disconnected { .. }) => saw_disconnect = true,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saw_reply, "reply written before EOF was dropped");
+        assert!(saw_disconnect, "no Disconnected message after stop + EOF");
     }
 
     #[test]
