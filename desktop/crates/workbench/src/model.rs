@@ -24,6 +24,13 @@ pub struct Parameter {
 }
 
 #[derive(Clone, Deserialize)]
+pub struct InputsProfile {
+    pub application: String,
+    #[serde(default, deserialize_with = "null_vec")]
+    pub parameters: Vec<Parameter>,
+}
+
+#[derive(Clone, Deserialize)]
 pub struct Step {
     pub kind: String,
     #[serde(default)]

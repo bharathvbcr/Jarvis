@@ -31,6 +31,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.trace.load` | agent | params may be inline; path params confined to the product root |
 | `jarvis.trace.replay` | agent | path params confined to the product root |
 | `jarvis.inputs.list-keys` | agent | params may be inline |
+| `jarvis.inputs.profiles` | agent | params may be inline |
 | `jarvis.doctor` | agent | background job (`jarvis.job.get`); params may be inline |
 | `jarvis.run.start` | process-scoped | - |
 | `jarvis.run.list` | process-scoped | - |
@@ -45,6 +46,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.discovery.get` | process-scoped | - |
 | `jarvis.catalog.promote` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
 | `jarvis.inputs.put` | human-only | admitted to `jarvis call` in yolo mode |
+| `jarvis.inputs.delete` | human-only | admitted to `jarvis call` in yolo mode |
 | `jarvis.run.assist` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.run.takeover` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.run.handback` | human-only | needs a live run or credential; yolo reaches it through `--events` |
@@ -73,7 +75,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 ## Consumers
 
 - **Manvi.** Jarvis imports Manvi's `serve` package and registers its `jarvis.*` ops as a `serve.Module` (`App.Configure` in `internal/app/module.go`), so they are served on the same host plane as Manvi's own ops.
-- **Vani.** What the code shows: `profiles/vani.json` and `policies/vani.json` define an inputs catalog of contact fields (given and family name, email, phone, city, country, LinkedIn, GitHub, website), served by `jarvis.inputs.put`, `jarvis.inputs.list-keys` and `jarvis.inputs.get`. A Vani profile has `kind: "inputs"`; the desktop loader refuses that kind, so Vani profiles never drive a desktop window (`internal/app/profile.go`).
+- **Vani.** What the code shows: `profiles/vani.json` and `policies/vani.json` define an inputs catalog of contact fields (given and family name, email, phone, city, country, LinkedIn, GitHub, website), served by `jarvis.inputs.profiles`, `jarvis.inputs.put`, `jarvis.inputs.list-keys`, `jarvis.inputs.delete` and `jarvis.inputs.get`. A Vani profile has `kind: "inputs"`; the desktop loader refuses that kind, so Vani profiles never drive a desktop window (`internal/app/profile.go`).
 - **Open gap.** There is no documented path yet for a Manvi agent to load Jarvis at runtime. Manvi only build-checks Jarvis, through its `scripts/check-consumers.sh`; nothing in this repository shows an agent loading Jarvis as a module.
 
 ## System Architecture

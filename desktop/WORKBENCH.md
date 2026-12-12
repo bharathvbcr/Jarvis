@@ -49,10 +49,17 @@ usable while backend requests run; errors and pending work are visible at the to
   are masked. Select a tenant, supply an independent acceptance contract, and
   either attach a PID or let the backend launch its native bank. Assisted
   recovery is disabled by default and may be enabled for that invocation.
-  The stdio host also exposes `jarvis.inputs.put`, `jarvis.inputs.list-keys`,
-  and `jarvis.inputs.get` for non-bank `kind: "inputs"` catalogs (such as
-  `vani`), keeping sensitive user inputs in host storage without admitting a
-  desktop window.
+  The stdio host also exposes `jarvis.inputs.profiles`, `jarvis.inputs.put`,
+  `jarvis.inputs.list-keys`, `jarvis.inputs.delete`, and `jarvis.inputs.get`
+  for non-bank `kind: "inputs"` catalogs (such as `vani`), keeping sensitive
+  user inputs in host storage without admitting a desktop window.
+- **Inputs:** discover non-bank `kind: "inputs"` profiles via
+  `jarvis.inputs.profiles`, inspect stored vs. unset keys via
+  `jarvis.inputs.list-keys`, save masked values via `jarvis.inputs.put`, and
+  remove stored keys via `jarvis.inputs.delete`. Each masked input field clears
+  immediately on submission, put/delete errors never echo backend message text
+  or secret material, and the workbench never calls `jarvis.inputs.get` to
+  display stored plaintext secrets.
 - **Run & takeover:** inspect session ownership, epoch, phase, outputs and
   before/action/after records. Select an observation record to fetch its sanitized
   historical frame; the current capture and accessibility tree are also available.
