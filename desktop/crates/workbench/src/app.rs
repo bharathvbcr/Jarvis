@@ -11,9 +11,8 @@ use crate::model::{
     revision_diff,
 };
 use crate::picker::{
-    TreeItem, build_tree, filter_tree, has_overlay_geometry, hit_test_pixel, node_pixel_box,
-    parent_ancestor_name, pixel_box_to_screen_rect, screen_pos_to_pixel, suggest_target_key,
-    tree_contains_node_id,
+    FlatTreeArena, hit_test_pixel, node_pixel_box, pixel_box_to_screen_rect, screen_pos_to_pixel,
+    suggest_target_key,
 };
 use crate::present::{
     actor_label, job_status_label, op_label, phase_label, platform_label, qualification_label,
@@ -386,6 +385,7 @@ pub struct Workbench {
     human_kind: String,
     human_text: String,
     displayed_observation: Option<Observation>,
+    tree_arena: Option<FlatTreeArena>,
     desired_frame: Option<(String, String)>,
     texture: Option<(String, egui::TextureHandle)>,
     image_error: String,
@@ -493,6 +493,7 @@ impl Workbench {
             human_kind: "press".into(),
             human_text: String::new(),
             displayed_observation: None,
+            tree_arena: None,
             desired_frame: None,
             texture: None,
             image_error: String::new(),
@@ -802,6 +803,7 @@ impl Workbench {
         self.selected_node.clear();
         self.human_text.clear();
         self.displayed_observation = None;
+        self.tree_arena = None;
         self.texture = None;
         self.image_error.clear();
         self.doctor.reset();
@@ -1508,6 +1510,7 @@ impl Workbench {
     fn show_latest_frame(&mut self) {
         self.selected_record = None;
         self.displayed_observation = None;
+        self.tree_arena = None;
         self.texture = None;
         self.desired_frame = None;
         self.picked_node_id = None;
@@ -4136,6 +4139,7 @@ impl Workbench {
         self.selected_record = None;
         self.texture = None;
         self.displayed_observation = None;
+        self.tree_arena = None;
         self.desired_frame = None;
         self.evidence.reset();
         self.control_pending = None;
@@ -4612,18 +4616,14 @@ impl Workbench {
 
     fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let loading = self.loading_frame_id().map(str::to_owned);
-        let observation = self
-            .displayed_observation
-            .as_ref()
-            .or_else(|| {
-                if self.selected_record.is_none() || loading.is_some() {
-                    self.run.as_ref().and_then(|r| r.observation.as_ref())
-                } else {
-                    None
-                }
-            })
-            .cloned();
-        if observation.is_none() && loading.is_none() {
+        let has_observation = active_observation(
+            &self.displayed_observation,
+            &self.run,
+            self.selected_record,
+            loading.is_some(),
+        )
+        .is_some();
+        if !has_observation && loading.is_none() {
             return;
         }
         ui.heading("Sanitized native capture");
@@ -4633,242 +4633,55 @@ impl Workbench {
                 ui.label(format!("Loading capture {loading_id}…"));
             });
         }
-        let Some(observation) = observation else {
-            return;
-        };
-        let scale_note = observation
-            .window
-            .scale
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .map(|s| format!(" · scale {s:.2}x"))
-            .unwrap_or_default();
-        ui.label(format!(
-            "{} · epoch {} · {}{}",
-            observation.observation_id,
-            observation.epoch,
-            if observation.complete {
-                "complete"
-            } else {
-                "incomplete"
-            },
-            scale_note
-        ));
-
-        let overlay_ready = has_overlay_geometry(&observation);
-        let mut clicked_node_idx: Option<usize> = None;
-        let mut hovered_node_idx: Option<usize> = None;
-
-        if let Some((id, texture)) = &self.texture
-            && id == &observation.observation_id
-        {
-            let size =
-                texture.size_vec2() * (ui.available_width() / texture.size_vec2().x).min(1.0);
-            let response = ui.add(
-                egui::Image::new(texture)
-                    .fit_to_exact_size(size)
-                    .sense(egui::Sense::click()),
-            );
-            let image_rect = response.rect;
-
-            if overlay_ready {
-                if let Some(hover_pos) = response.hover_pos()
-                    && let Some((px, py)) =
-                        screen_pos_to_pixel(hover_pos, &observation.screenshot, image_rect)
-                {
-                    hovered_node_idx = hit_test_pixel(
-                        &observation.nodes,
-                        &observation.window,
-                        &observation.screenshot,
-                        px,
-                        py,
-                    );
-                }
-                if response.clicked()
-                    && let Some(click_pos) = response.interact_pointer_pos()
-                    && let Some((px, py)) =
-                        screen_pos_to_pixel(click_pos, &observation.screenshot, image_rect)
-                {
-                    clicked_node_idx = hit_test_pixel(
-                        &observation.nodes,
-                        &observation.window,
-                        &observation.screenshot,
-                        px,
-                        py,
-                    );
-                }
-
-                let painter = ui.painter_at(image_rect);
-                if let Some(selected_id) = self.picked_node_id.as_deref()
-                    && let Some(node) = observation.nodes.iter().find(|n| n.id == selected_id)
-                    && let Some(pbox) =
-                        node_pixel_box(node, &observation.window, &observation.screenshot)
-                    && let Some(rect) =
-                        pixel_box_to_screen_rect(pbox, &observation.screenshot, image_rect)
-                {
-                    painter.rect_filled(
-                        rect,
-                        2.0,
-                        egui::Color32::from_rgba_unmultiplied(30, 144, 255, 45),
-                    );
-                    painter.rect_stroke(
-                        rect,
-                        2.0,
-                        egui::Stroke::new(2.0, egui::Color32::from_rgb(30, 144, 255)),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                if let Some(idx) = hovered_node_idx {
-                    let node = &observation.nodes[idx];
-                    if self.picked_node_id.as_deref() != Some(node.id.as_str())
-                        && let Some(pbox) =
-                            node_pixel_box(node, &observation.window, &observation.screenshot)
-                        && let Some(rect) =
-                            pixel_box_to_screen_rect(pbox, &observation.screenshot, image_rect)
-                    {
-                        painter.rect_filled(
-                            rect,
-                            2.0,
-                            egui::Color32::from_rgba_unmultiplied(255, 193, 7, 40),
-                        );
-                        painter.rect_stroke(
-                            rect,
-                            2.0,
-                            egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 193, 7)),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    let tip = format!(
-                        "{} · {} {}",
-                        node.role,
-                        node.name,
-                        node.identifier
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .map(|id| format!("(#{id})"))
-                            .unwrap_or_default()
-                    );
-                    response.on_hover_text(tip);
-                }
+        let editor_loaded = self.session.editor.is_some();
+        let mutations = {
+            let Some(observation) = active_observation(
+                &self.displayed_observation,
+                &self.run,
+                self.selected_record,
+                loading.is_some(),
+            ) else {
+                return;
+            };
+            let needs_rebuild = !self
+                .tree_arena
+                .as_ref()
+                .is_some_and(|arena| arena.matches_observation(observation));
+            if needs_rebuild {
+                self.tree_arena = Some(FlatTreeArena::from_observation(observation));
             }
-        } else {
-            ui.label("No decoded screenshot is available for this observation.");
+            let Some(arena) = self.tree_arena.as_mut() else {
+                return;
+            };
+            let mut ctx = FrameUiContext {
+                arena,
+                texture: self.texture.as_ref(),
+                image_error: &self.image_error,
+                editor_loaded,
+                picked_node_id: &mut self.picked_node_id,
+                selected_node: &mut self.selected_node,
+                pick_target_key: &mut self.pick_target_key,
+                tree_search: &mut self.tree_search,
+            };
+            render_frame_observation_ui(ui, observation, &mut ctx)
+        };
+        self.hovered_node_id = mutations.hovered_node_id;
+        if let Some(picked) = mutations.tree_clicked {
+            self.picked_node_id = Some(picked.id.clone());
+            self.selected_node = picked.id;
+            self.pick_target_key = picked.target_key;
         }
-
-        self.hovered_node_id = hovered_node_idx.map(|idx| observation.nodes[idx].id.clone());
-        if let Some(idx) = clicked_node_idx {
-            let node = &observation.nodes[idx];
-            self.select_picked_node(node);
+        if let Some(req) = mutations.pick_target
+            && let Err(err) = self.pick_semantic_target(
+                &req.key,
+                &req.role,
+                &req.name,
+                &req.identifier,
+                &req.ancestor,
+            )
+        {
+            self.error = err;
         }
-
-        if !overlay_ready {
-            ui.small("Coordinate overlay unavailable for this capture; use the hierarchical accessibility tree below to pick a target.");
-        }
-        if !self.image_error.is_empty() {
-            ui.label(&self.image_error);
-        }
-
-        // Selected node inspector and semantic target picker.
-        let picked_index = self
-            .picked_node_id
-            .as_deref()
-            .and_then(|id| observation.nodes.iter().position(|n| n.id == id));
-        if let Some(idx) = picked_index {
-            let node = &observation.nodes[idx];
-            let ancestor = parent_ancestor_name(&observation.nodes, idx);
-            ui.group(|ui| {
-                ui.label(format!(
-                    "Picked element: {} · role={} · name={}{}{}",
-                    node.id,
-                    node.role,
-                    node.name,
-                    node.identifier
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .map(|id| format!(" · identifier={id}"))
-                        .unwrap_or_default(),
-                    if ancestor.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · ancestor={ancestor}")
-                    }
-                ));
-                editable_text(
-                    ui,
-                    "Semantic target key",
-                    "pick-target-key",
-                    &mut self.pick_target_key,
-                    96,
-                    false,
-                );
-                if self.session.editor.is_none() {
-                    ui.small("Load or compile a capability in the Editor tab to pick targets.");
-                }
-                if ui
-                    .add_enabled(
-                        self.session.editor.is_some(),
-                        egui::Button::new("Pick as target"),
-                    )
-                    .clicked()
-                {
-                    let key = self.pick_target_key.trim().to_string();
-                    let role = node.role.clone();
-                    let name = node.name.clone();
-                    let identifier = node.identifier.clone().unwrap_or_default();
-                    if let Err(err) =
-                        self.pick_semantic_target(&key, &role, &name, &identifier, &ancestor)
-                    {
-                        self.error = err;
-                    }
-                }
-            });
-        }
-
-        egui::CollapsingHeader::new("Accessibility tree")
-            .default_open(true)
-            .show(ui, |ui| {
-                editable_text(
-                    ui,
-                    "Filter nodes",
-                    "tree-search",
-                    &mut self.tree_search,
-                    128,
-                    false,
-                );
-                let full_tree = build_tree(&observation.nodes);
-                let visible_tree = filter_tree(&full_tree, &observation.nodes, &self.tree_search);
-                if visible_tree.is_empty() {
-                    ui.label("No accessibility nodes match the current filter.");
-                } else {
-                    let mut tree_clicked: Option<usize> = None;
-                    let search_active = !self.tree_search.trim().is_empty();
-                    let picked_id = self.picked_node_id.clone();
-                    egui::ScrollArea::vertical()
-                        .id_salt("a11y-tree")
-                        .max_height(260.0)
-                        .show(ui, |ui| {
-                            for item in &visible_tree {
-                                render_tree_item(
-                                    ui,
-                                    item,
-                                    &observation.nodes,
-                                    picked_id.as_deref(),
-                                    search_active,
-                                    &mut tree_clicked,
-                                );
-                            }
-                        });
-                    if let Some(idx) = tree_clicked {
-                        let node = &observation.nodes[idx];
-                        self.select_picked_node(node);
-                    }
-                }
-            });
-    }
-
-    fn select_picked_node(&mut self, node: &Node) {
-        self.picked_node_id = Some(node.id.clone());
-        self.selected_node = node.id.clone();
-        self.pick_target_key = suggest_target_key(node);
     }
 
     fn pick_semantic_target(
@@ -5496,15 +5309,303 @@ impl Workbench {
     }
 }
 
+struct PickedNodeSelection {
+    id: String,
+    target_key: String,
+}
+
+struct PickTargetRequest {
+    key: String,
+    role: String,
+    name: String,
+    identifier: String,
+    ancestor: String,
+}
+
+#[derive(Default)]
+struct FrameUiMutations {
+    hovered_node_id: Option<String>,
+    tree_clicked: Option<PickedNodeSelection>,
+    pick_target: Option<PickTargetRequest>,
+}
+
+struct FrameUiContext<'a> {
+    arena: &'a mut FlatTreeArena,
+    texture: Option<&'a (String, egui::TextureHandle)>,
+    image_error: &'a str,
+    editor_loaded: bool,
+    picked_node_id: &'a mut Option<String>,
+    selected_node: &'a mut String,
+    pick_target_key: &'a mut String,
+    tree_search: &'a mut String,
+}
+
+fn active_observation<'a>(
+    displayed_observation: &'a Option<Observation>,
+    run: &'a Option<RunSnapshot>,
+    selected_record: Option<usize>,
+    has_loading: bool,
+) -> Option<&'a Observation> {
+    displayed_observation.as_ref().or_else(|| {
+        if selected_record.is_none() || has_loading {
+            run.as_ref().and_then(|r| r.observation.as_ref())
+        } else {
+            None
+        }
+    })
+}
+
+fn render_frame_observation_ui(
+    ui: &mut egui::Ui,
+    observation: &Observation,
+    ctx: &mut FrameUiContext<'_>,
+) -> FrameUiMutations {
+    let mut mutations = FrameUiMutations::default();
+
+    let scale_note = observation
+        .window
+        .scale
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| format!(" · scale {s:.2}x"))
+        .unwrap_or_default();
+    ui.label(format!(
+        "{} · epoch {} · {}{}",
+        observation.observation_id,
+        observation.epoch,
+        if observation.complete {
+            "complete"
+        } else {
+            "incomplete"
+        },
+        scale_note
+    ));
+
+    let overlay_ready = ctx.arena.overlay_ready();
+    let mut clicked_node_idx: Option<usize> = None;
+    let mut hovered_node_idx: Option<usize> = None;
+
+    if let Some((id, texture)) = ctx.texture
+        && id == &observation.observation_id
+    {
+        let size = texture.size_vec2() * (ui.available_width() / texture.size_vec2().x).min(1.0);
+        let response = ui.add(
+            egui::Image::new(texture)
+                .fit_to_exact_size(size)
+                .sense(egui::Sense::click()),
+        );
+        let image_rect = response.rect;
+
+        if overlay_ready {
+            if let Some(hover_pos) = response.hover_pos()
+                && let Some((px, py)) =
+                    screen_pos_to_pixel(hover_pos, &observation.screenshot, image_rect)
+            {
+                hovered_node_idx = hit_test_pixel(
+                    &observation.nodes,
+                    &observation.window,
+                    &observation.screenshot,
+                    px,
+                    py,
+                );
+            }
+            if response.clicked()
+                && let Some(click_pos) = response.interact_pointer_pos()
+                && let Some((px, py)) =
+                    screen_pos_to_pixel(click_pos, &observation.screenshot, image_rect)
+            {
+                clicked_node_idx = hit_test_pixel(
+                    &observation.nodes,
+                    &observation.window,
+                    &observation.screenshot,
+                    px,
+                    py,
+                );
+            }
+
+            let painter = ui.painter_at(image_rect);
+            if let Some(selected_id) = ctx.picked_node_id.as_deref()
+                && let Some(idx) = ctx.arena.node_index_by_id(selected_id)
+                && let Some(node) = observation.nodes.get(idx)
+                && let Some(pbox) =
+                    node_pixel_box(node, &observation.window, &observation.screenshot)
+                && let Some(rect) =
+                    pixel_box_to_screen_rect(pbox, &observation.screenshot, image_rect)
+            {
+                painter.rect_filled(
+                    rect,
+                    2.0,
+                    egui::Color32::from_rgba_unmultiplied(30, 144, 255, 45),
+                );
+                painter.rect_stroke(
+                    rect,
+                    2.0,
+                    egui::Stroke::new(2.0, egui::Color32::from_rgb(30, 144, 255)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if let Some(idx) = hovered_node_idx {
+                let node = &observation.nodes[idx];
+                if ctx.picked_node_id.as_deref() != Some(node.id.as_str())
+                    && let Some(pbox) =
+                        node_pixel_box(node, &observation.window, &observation.screenshot)
+                    && let Some(rect) =
+                        pixel_box_to_screen_rect(pbox, &observation.screenshot, image_rect)
+                {
+                    painter.rect_filled(
+                        rect,
+                        2.0,
+                        egui::Color32::from_rgba_unmultiplied(255, 193, 7, 40),
+                    );
+                    painter.rect_stroke(
+                        rect,
+                        2.0,
+                        egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 193, 7)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let tip = format!(
+                    "{} · {} {}",
+                    node.role,
+                    node.name,
+                    node.identifier
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|id| format!("(#{id})"))
+                        .unwrap_or_default()
+                );
+                response.on_hover_text(tip);
+            }
+        }
+    } else {
+        ui.label("No decoded screenshot is available for this observation.");
+    }
+
+    mutations.hovered_node_id = hovered_node_idx.map(|idx| observation.nodes[idx].id.clone());
+    if let Some(idx) = clicked_node_idx {
+        let node = &observation.nodes[idx];
+        *ctx.picked_node_id = Some(node.id.clone());
+        *ctx.selected_node = node.id.clone();
+        *ctx.pick_target_key = suggest_target_key(node);
+    }
+
+    if !overlay_ready {
+        ui.small("Coordinate overlay unavailable for this capture; use the hierarchical accessibility tree below to pick a target.");
+    }
+    if !ctx.image_error.is_empty() {
+        ui.label(ctx.image_error);
+    }
+
+    // Selected node inspector and semantic target picker.
+    let picked_index = ctx
+        .picked_node_id
+        .as_deref()
+        .and_then(|id| ctx.arena.node_index_by_id(id));
+    if let Some(idx) = picked_index {
+        let node = &observation.nodes[idx];
+        let ancestor = ctx.arena.ancestor_name(&observation.nodes, idx);
+        ui.group(|ui| {
+            ui.label(format!(
+                "Picked element: {} · role={} · name={}{}{}",
+                node.id,
+                node.role,
+                node.name,
+                node.identifier
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|id| format!(" · identifier={id}"))
+                    .unwrap_or_default(),
+                if ancestor.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · ancestor={ancestor}")
+                }
+            ));
+            editable_text(
+                ui,
+                "Semantic target key",
+                "pick-target-key",
+                ctx.pick_target_key,
+                96,
+                false,
+            );
+            if !ctx.editor_loaded {
+                ui.small("Load or compile a capability in the Editor tab to pick targets.");
+            }
+            if ui
+                .add_enabled(ctx.editor_loaded, egui::Button::new("Pick as target"))
+                .clicked()
+            {
+                mutations.pick_target = Some(PickTargetRequest {
+                    key: ctx.pick_target_key.trim().to_string(),
+                    role: node.role.clone(),
+                    name: node.name.clone(),
+                    identifier: node.identifier.clone().unwrap_or_default(),
+                    ancestor: ancestor.to_string(),
+                });
+            }
+        });
+    }
+
+    egui::CollapsingHeader::new("Accessibility tree")
+        .default_open(true)
+        .show(ui, |ui| {
+            editable_text(
+                ui,
+                "Filter nodes",
+                "tree-search",
+                ctx.tree_search,
+                128,
+                false,
+            );
+            let search_active = ctx.arena.update_search(&observation.nodes, ctx.tree_search);
+            ctx.arena
+                .update_picked_ancestors(ctx.picked_node_id.as_deref());
+            if !ctx.arena.has_visible_nodes(search_active) {
+                ui.label("No accessibility nodes match the current filter.");
+            } else {
+                let mut tree_clicked: Option<usize> = None;
+                let picked_id = ctx.picked_node_id.as_deref();
+                egui::ScrollArea::vertical()
+                    .id_salt("a11y-tree")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        for &root_idx in ctx.arena.roots() {
+                            if !search_active || ctx.arena.is_visible(root_idx) {
+                                render_tree_item(
+                                    ui,
+                                    ctx.arena,
+                                    root_idx,
+                                    &observation.nodes,
+                                    picked_id,
+                                    search_active,
+                                    &mut tree_clicked,
+                                );
+                            }
+                        }
+                    });
+                if let Some(idx) = tree_clicked {
+                    let node = &observation.nodes[idx];
+                    mutations.tree_clicked = Some(PickedNodeSelection {
+                        id: node.id.clone(),
+                        target_key: suggest_target_key(node),
+                    });
+                }
+            }
+        });
+
+    mutations
+}
+
 fn render_tree_item(
     ui: &mut egui::Ui,
-    item: &TreeItem,
+    arena: &FlatTreeArena,
+    node_index: usize,
     nodes: &[Node],
     picked_id: Option<&str>,
-    force_open: bool,
+    search_active: bool,
     clicked: &mut Option<usize>,
 ) {
-    let Some(node) = nodes.get(item.node_index) else {
+    let Some(node) = nodes.get(node_index) else {
         return;
     };
     let is_selected = picked_id == Some(node.id.as_str());
@@ -5515,30 +5616,48 @@ fn render_tree_item(
     if let Some(val) = node.value.as_deref().filter(|s| !s.is_empty()) {
         label.push_str(&format!(" = {val}"));
     }
-    if item.children.is_empty() {
+    let children = arena.children(node_index);
+    let has_visible_children = if search_active {
+        children
+            .iter()
+            .any(|&child_idx| arena.is_visible(child_idx))
+    } else {
+        !children.is_empty()
+    };
+    if !has_visible_children {
         if ui.selectable_label(is_selected, label).clicked() {
-            *clicked = Some(item.node_index);
+            *clicked = Some(node_index);
         }
     } else {
-        let contains_picked = picked_id.is_some_and(|id| tree_contains_node_id(item, nodes, id));
-        let header_id = ui.make_persistent_id(("a11y-node", &node.id, item.node_index));
+        let contains_picked = arena.is_picked_ancestor(node_index);
+        let header_id = ui.make_persistent_id(("a11y-node", &node.id, node_index));
         let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
             ui.ctx(),
             header_id,
             true,
         );
-        if force_open || contains_picked {
+        if search_active || contains_picked {
             state.set_open(true);
         }
         state
             .show_header(ui, |ui| {
                 if ui.selectable_label(is_selected, label).clicked() {
-                    *clicked = Some(item.node_index);
+                    *clicked = Some(node_index);
                 }
             })
             .body(|ui| {
-                for child in &item.children {
-                    render_tree_item(ui, child, nodes, picked_id, force_open, clicked);
+                for &child_idx in children {
+                    if !search_active || arena.is_visible(child_idx) {
+                        render_tree_item(
+                            ui,
+                            arena,
+                            child_idx,
+                            nodes,
+                            picked_id,
+                            search_active,
+                            clicked,
+                        );
+                    }
                 }
             });
     }
@@ -8562,6 +8681,124 @@ mod tests {
             updated["targets"]["export_csv"]["strategies"][0]["ancestor"],
             "Lookup Form"
         );
+    }
+
+    #[test]
+    fn tree_arena_caches_search_index_lazily_filters_ui_and_resets_on_frame_and_run_switch() {
+        let (mut app, _input, _output) = app();
+        let obs: Observation = serde_json::from_value(json!({
+            "observation_id": "obs-arena-1",
+            "epoch": 5,
+            "complete": true,
+            "window": {
+                "pid": 42,
+                "window_id": 7,
+                "title": "Demo Bank",
+                "foreground": true,
+                "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0},
+                "scale": 1.0
+            },
+            "nodes": [
+                {
+                    "id": "n-root",
+                    "role": "group",
+                    "name": "Lookup Form",
+                    "value": null,
+                    "enabled": true,
+                    "editable": false,
+                    "actions": [],
+                    "native_path": [0],
+                    "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}
+                },
+                {
+                    "id": "n-export",
+                    "role": "button",
+                    "name": "Export CSV",
+                    "value": null,
+                    "enabled": true,
+                    "editable": false,
+                    "actions": ["press"],
+                    "native_path": [0, 1],
+                    "identifier": "btn-export",
+                    "bounds": {"x": 10.0, "y": 10.0, "width": 100.0, "height": 30.0}
+                },
+                {
+                    "id": "n-cancel",
+                    "role": "button",
+                    "name": "Cancel",
+                    "value": null,
+                    "enabled": true,
+                    "editable": false,
+                    "actions": ["press"],
+                    "native_path": [0, 2],
+                    "bounds": {"x": 120.0, "y": 10.0, "width": 80.0, "height": 30.0}
+                }
+            ],
+            "screenshot": {"mime_type":"image/png","base64":"","width":800,"height":600}
+        }))
+        .unwrap();
+
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        let mut run = snapshot();
+        run.observation = Some(obs);
+        app.run = Some(run);
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        // Arena is populated on first frame, and search index stays lazy while tree_search is empty.
+        {
+            let arena = harness
+                .state()
+                .tree_arena
+                .as_ref()
+                .expect("tree_arena populated");
+            assert!(!arena.has_search_index());
+        }
+        assert!(
+            harness
+                .query_by_label("button · Export CSV (#btn-export)")
+                .is_some()
+        );
+        assert!(harness.query_by_label("button · Cancel").is_some());
+
+        // Typing a non-empty filter builds the search index lazily and hides non-matching leaves.
+        harness.state_mut().tree_search = "export".into();
+        harness.run_steps(2);
+        {
+            let arena = harness
+                .state()
+                .tree_arena
+                .as_ref()
+                .expect("tree_arena reused");
+            assert!(arena.has_search_index());
+        }
+        assert!(
+            harness
+                .query_by_label("button · Export CSV (#btn-export)")
+                .is_some()
+        );
+        assert!(harness.query_by_label("button · Cancel").is_none());
+
+        // Non-matching filter shows the empty-state message.
+        harness.state_mut().tree_search = "no-such-element".into();
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label("No accessibility nodes match the current filter.")
+                .is_some()
+        );
+
+        // show_latest_frame resets tree_arena.
+        harness.state_mut().show_latest_frame();
+        assert!(harness.state().tree_arena.is_none());
+
+        // Re-render populates tree_arena again; select_run_in_place resets it.
+        harness.run_steps(1);
+        assert!(harness.state().tree_arena.is_some());
+        harness.state_mut().select_run_in_place("run-2".into());
+        assert!(harness.state().tree_arena.is_none());
     }
 
     fn record_with_observation(
