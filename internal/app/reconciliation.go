@@ -70,6 +70,48 @@ func observeUnknown(ctx context.Context, observer reconciliationObserver, sessio
 	return report, &safe
 }
 
+type reconciliationRequest struct {
+	observer reconciliationObserver
+	session  computer.Session
+	privacy  computer.PrivacyPolicy
+	state    workflow.State
+	actionID string
+	onRecord func(computer.Record) error
+	persist  func(Reconciliation) error
+	entry    *runEntry
+	failFast bool
+}
+
+func reconcileUnknownOutcome(ctx context.Context, req reconciliationRequest) error {
+	reconciliation, observation := observeUnknown(ctx, req.observer, req.session, req.privacy, req.state, req.actionID)
+	var err error
+	if observation != nil {
+		if recordErr := req.onRecord(computer.Record{
+			Kind:        "observation",
+			Stage:       "outcome_reconciliation",
+			ActionID:    reconciliation.ActionID,
+			Actor:       "coordinator",
+			Epoch:       req.session.Epoch,
+			Observation: observation,
+		}); recordErr != nil {
+			if req.failFast {
+				return recordErr
+			}
+			err = errors.Join(err, recordErr)
+		}
+	}
+	if reportErr := req.persist(reconciliation); reportErr != nil {
+		if req.failFast {
+			return reportErr
+		}
+		err = errors.Join(err, reportErr)
+	}
+	req.entry.mu.Lock()
+	req.entry.view.Reconciliation = &reconciliation
+	req.entry.mu.Unlock()
+	return err
+}
+
 func (r *Recorder) RecordReconciliation(report Reconciliation) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

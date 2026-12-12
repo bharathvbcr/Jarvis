@@ -13,14 +13,31 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
 )
 
+var (
+	releaseVersionPattern    = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
+	plistShortVersionPattern = regexp.MustCompile(`(<key>CFBundleShortVersionString</key>\s*<string>)([^<]*)(</string>)`)
+)
+
+func validateReleaseVersion(version string) error {
+	if !releaseVersionPattern.MatchString(version) {
+		return fmt.Errorf("invalid release version %q: expected vMAJOR.MINOR.PATCH[-prerelease]", version)
+	}
+	return nil
+}
+
 func readPins() (lock, error) {
+	return readPinsFrom(".")
+}
+
+func readPinsFrom(root string) (lock, error) {
 	var pins lock
-	raw, err := os.ReadFile("upstream.lock.json")
+	raw, err := os.ReadFile(filepath.Join(root, "upstream.lock.json"))
 	if err != nil {
 		return pins, err
 	}
@@ -296,7 +313,12 @@ func bundleSources(ctx context.Context, manvi, dc, gusset, bundles string) error
 	return nil
 }
 
-func bundleMacApp(root string) error {
+func bundleMacApp(root, version string) error {
+	if version != "" {
+		if err := validateReleaseVersion(version); err != nil {
+			return err
+		}
+	}
 	contents := filepath.Join(root, "build", "JarvisWorkbench.app", "Contents")
 	if err := os.MkdirAll(filepath.Join(contents, "MacOS"), 0755); err != nil {
 		return err
@@ -308,6 +330,13 @@ func bundleMacApp(root string) error {
 	if err != nil {
 		return err
 	}
+	if version != "" {
+		shortVersion := strings.TrimPrefix(version, "v")
+		if !plistShortVersionPattern.Match(plist) {
+			return errors.New("Info.plist missing CFBundleShortVersionString")
+		}
+		plist = plistShortVersionPattern.ReplaceAll(plist, []byte("${1}"+shortVersion+"${3}"))
+	}
 	return os.WriteFile(filepath.Join(contents, "Info.plist"), plist, 0644)
 }
 
@@ -317,20 +346,35 @@ type packageFile struct {
 	Bytes  int64  `json:"bytes"`
 }
 
-func packageBuild(root string) (err error) {
+func packageBuild(root, version string) (err error) {
 	name := "jarvis-" + runtime.GOOS + "-" + runtime.GOARCH + ".zip"
+	if version != "" {
+		if err := validateReleaseVersion(version); err != nil {
+			return err
+		}
+		name = "jarvis-" + version + "-" + runtime.GOOS + "-" + runtime.GOARCH + ".zip"
+	}
 	path := filepath.Join(root, "build", name)
 	if _, err := os.Lstat(path); err == nil {
 		return fmt.Errorf("package already exists: %s", path)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	shaPath := path + ".sha256"
+	if version != "" {
+		if _, err := os.Lstat(shaPath); err == nil {
+			return fmt.Errorf("checksum file already exists: %s", shaPath)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	tmp, err := os.CreateTemp(filepath.Join(root, "build"), ".package-*.zip")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tmp.Close(); _ = os.Remove(tmp.Name()) }()
-	z := zip.NewWriter(tmp)
+	zipHash := sha256.New()
+	z := zip.NewWriter(io.MultiWriter(tmp, zipHash))
 	files := []packageFile{}
 	add := func(path, name string) error {
 		info, err := os.Lstat(path)
@@ -378,12 +422,12 @@ func packageBuild(root string) (err error) {
 			return err
 		}
 	}
-	for _, name := range []string{"README.md", "REPORT.md", "go.mod", "upstream.lock.json"} {
+	for _, name := range []string{"README.md", "REPORT.md", "LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "go.mod", "go.sum", "upstream.lock.json"} {
 		if err := add(filepath.Join(root, name), name); err != nil {
 			return err
 		}
 	}
-	for _, dir := range []string{"cmd", "internal", "examples", "profiles", "scenarios", "docs", "tests", "desktop/crates", "desktop/packaging", "build/upstream"} {
+	for _, dir := range []string{"cmd", "internal", "examples", "profiles", "policies", "overlays", "scenarios", "docs", "tests", "desktop/crates", "desktop/packaging", "build/upstream"} {
 		if err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -403,7 +447,7 @@ func packageBuild(root string) (err error) {
 			return err
 		}
 	}
-	for _, name := range []string{"desktop/Cargo.toml", "desktop/Cargo.lock", "desktop/README.md", "desktop/WORKBENCH.md"} {
+	for _, name := range []string{"desktop/.cargo/config.toml", "desktop/Cargo.toml", "desktop/Cargo.lock", "desktop/README.md", "desktop/WORKBENCH.md"} {
 		if err := add(filepath.Join(root, name), name); err != nil {
 			return err
 		}
@@ -469,5 +513,157 @@ func packageBuild(root string) (err error) {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Link(tmp.Name(), path)
+	if err := os.Link(tmp.Name(), path); err != nil {
+		return err
+	}
+	if version != "" {
+		sumLine := fmt.Sprintf("%s  %s\n", hex.EncodeToString(zipHash.Sum(nil)), name)
+		if err := writeNewFileAtomically(shaPath, []byte(sumLine), 0644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeNewFileAtomically(dst string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".jarvis-out-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tmp.Close(); _ = os.Remove(tmp.Name()) }()
+	if err := tmp.Chmod(perm); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Link(tmp.Name(), dst)
+}
+
+type buildVerificationUpstream struct {
+	Manvi      string `json:"manvi"`
+	DevCouncil string `json:"devcouncil"`
+	Gusset     string `json:"gusset"`
+}
+
+type buildVerification struct {
+	SchemaVersion        int                       `json:"schema_version"`
+	ReleaseVersion       string                    `json:"release_version,omitempty"`
+	RecordedDate         string                    `json:"recorded_date"`
+	Platform             string                    `json:"platform"`
+	JarvisSourceRevision string                    `json:"jarvis_source_revision"`
+	Upstream             buildVerificationUpstream `json:"upstream"`
+	Files                []packageFile             `json:"files"`
+}
+
+func hashRegularFile(path string) (string, int64, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("input must be regular: %s", path)
+	}
+	in, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer in.Close()
+	opened, err := in.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return "", 0, errors.Join(err, errors.New("input changed during open"))
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(in, info.Size()+1))
+	if err != nil {
+		return "", 0, err
+	}
+	if n != info.Size() {
+		return "", 0, errors.New("input size changed during hash")
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func writeBuildVerification(ctx context.Context, root, bundles, version, outPath string) error {
+	if version != "" {
+		if err := validateReleaseVersion(version); err != nil {
+			return err
+		}
+	}
+	pins, err := readPinsFrom(root)
+	if err != nil {
+		return err
+	}
+	rev, err := git(ctx, root, "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	bundlesDir := bundles
+	if !filepath.IsAbs(bundlesDir) {
+		bundlesDir = filepath.Join(root, bundlesDir)
+	}
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	var inputs []string
+	for _, name := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+		inputs = append(inputs, filepath.Join(root, "build", name+suffix))
+	}
+	for _, p := range pins.checkouts("", "", "") {
+		inputs = append(inputs, filepath.Join(bundlesDir, p.name+".bundle"))
+	}
+	inputs = append(inputs, filepath.Join(root, "upstream.lock.json"))
+
+	files := make([]packageFile, 0, len(inputs))
+	for _, absPath := range inputs {
+		sum, size, err := hashRegularFile(absPath)
+		if err != nil {
+			return err
+		}
+		display := absPath
+		if rel, err := filepath.Rel(root, absPath); err == nil && !strings.HasPrefix(rel, "..") {
+			display = rel
+		}
+		files = append(files, packageFile{
+			Path:   filepath.ToSlash(display),
+			SHA256: sum,
+			Bytes:  size,
+		})
+	}
+
+	manifest := buildVerification{
+		SchemaVersion:        1,
+		ReleaseVersion:       version,
+		RecordedDate:         time.Now().UTC().Format("2006-01-02"),
+		Platform:             runtime.GOOS + "/" + runtime.GOARCH,
+		JarvisSourceRevision: rev,
+		Upstream: buildVerificationUpstream{
+			Manvi:      pins.Manvi.Revision,
+			DevCouncil: pins.DevCouncil.Revision,
+			Gusset:     pins.Gusset.Revision,
+		},
+		Files: files,
+	}
+	raw, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+
+	if outPath == "" {
+		outPath = filepath.Join(root, "build", fmt.Sprintf("build-verification-%s-%s.json", runtime.GOOS, runtime.GOARCH))
+	} else if !filepath.IsAbs(outPath) {
+		outPath = filepath.Join(root, outPath)
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(outPath, raw, 0644)
 }

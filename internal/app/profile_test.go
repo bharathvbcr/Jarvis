@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -74,4 +75,137 @@ func copyPolicyFixture(root string) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(root, "policies", "jarvis-bank.json"), raw, 0600)
+}
+
+func TestChangeEffectValueEntryEnforcesEditableFieldsAllowlist(t *testing.T) {
+	a, err := New(context.Background(), Config{Root: "../.."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	const wantErr = "binding permits value entry only in reviewed editable fields"
+
+	cases := []struct {
+		name       string
+		stepKind   string
+		strategies []map[string]string
+		wantFail   bool
+	}{
+		{
+			name:     "set_value_non_editable_change",
+			stepKind: "set_value",
+			strategies: []map[string]string{
+				{"role": "text_field", "name": "Balance"},
+			},
+			wantFail: true,
+		},
+		{
+			name:     "type_text_non_editable_change",
+			stepKind: "type_text",
+			strategies: []map[string]string{
+				{"role": "text_field", "name": "Balance"},
+			},
+			wantFail: true,
+		},
+		{
+			name:     "set_value_multi_rung_mixed_change",
+			stepKind: "set_value",
+			strategies: []map[string]string{
+				{"role": "text_field", "name": "Member ID"},
+				{"role": "text_field", "name": "Balance"},
+			},
+			wantFail: true,
+		},
+		{
+			name:     "set_value_editable_change",
+			stepKind: "set_value",
+			strategies: []map[string]string{
+				{"role": "text_field", "name": "Member ID"},
+			},
+			wantFail: false,
+		},
+	}
+
+	tmpDir := t.TempDir()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			capDoc := map[string]any{
+				"schema_version": 1,
+				"id":             "bank.test-" + tc.name,
+				"revision":       "1",
+				"application":    BankApplication,
+				"description":    "Test editable field enforcement on change-effect value entry.",
+				"parameters": []map[string]any{
+					{"name": "member_id", "type": "string", "sensitive": true},
+				},
+				"targets": map[string]any{
+					"entry": map[string]any{
+						"strategies": tc.strategies,
+						"rationale":  "Target field under test",
+						"stability":  "semantic",
+					},
+				},
+				"outputs": []any{},
+				"outcomes": []map[string]any{
+					{"id": "success", "kind": "success", "description": "Done", "outputs": []string{}},
+				},
+				"steps": []map[string]any{
+					{
+						"id":     "s1",
+						"kind":   tc.stepKind,
+						"target": "entry",
+						"effect": "change",
+						"input":  map[string]any{"source": "input", "key": "member_id"},
+						"next":   "ok",
+					},
+					{"id": "ok", "kind": "conclude", "outcome": "success"},
+				},
+				"limits": map[string]any{
+					"max_actions":          10,
+					"active_seconds":       60,
+					"observation_attempts": 1,
+					"intervention_seconds": 60,
+				},
+			}
+			raw, err := json.Marshal(capDoc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			capPath := filepath.Join(tmpDir, tc.name+".json")
+			if err = os.WriteFile(capPath, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, tenant := range []string{"north", "south"} {
+				_, _, err := a.CompileForTenant(capPath, tenant)
+				if tc.wantFail {
+					if err == nil {
+						t.Fatalf("tenant %s: expected error %q, got nil", tenant, wantErr)
+					}
+					if !strings.Contains(err.Error(), wantErr) {
+						t.Fatalf("tenant %s: error = %q, want substring %q", tenant, err.Error(), wantErr)
+					}
+				} else if err != nil {
+					t.Fatalf("tenant %s: unexpected error: %v", tenant, err)
+				}
+			}
+		})
+	}
+}
+
+func TestExampleCapabilitiesCompileForBothTenants(t *testing.T) {
+	a, err := New(context.Background(), Config{Root: "../.."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	for _, capPath := range []string{"examples/balance.json", "examples/create-subaccount.json"} {
+		for _, tenant := range []string{"north", "south"} {
+			if _, _, err := a.CompileForTenant(capPath, tenant); err != nil {
+				t.Fatalf("CompileForTenant(%q, %q) failed: %v", capPath, tenant, err)
+			}
+		}
+	}
 }

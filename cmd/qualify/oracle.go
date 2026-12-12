@@ -45,14 +45,6 @@ type savedState struct {
 	Members       []savedMember `json:"members"`
 }
 
-func oracleWithExpectation(path, tenant string, want oracleExpectation) error {
-	state, err := readOracle(path)
-	if err != nil {
-		return err
-	}
-	return compareOracle(state, tenant, want)
-}
-
 // Evaluate both claims against the same bounded saved-state read. A fault may
 // behave as expected while the requested business task still failed.
 func scenarioOracles(path, tenant, scenario string, approved bool) (faultErr, taskErr error) {

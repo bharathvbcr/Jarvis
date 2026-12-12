@@ -51,6 +51,27 @@ Replace the PID and state path with those of that exact synthetic bank. This mod
 
 Fault campaigns use `--scenario denial`, `overlay`, `delay`, `missing-control`, `duplicate-control`, `commit-noop`, `false-ack`, or `crash-after-commit`. They never approve a business mutation. `fault_reached` requires observed evidence; a requested fault flag is not evidence it ran. In particular, denial before Confirm does not exercise commit-noop or crash-after-commit. Those post-commit cases require a separate human-approved test and reconciliation of the independent state oracle.
 
+## Local Linux build prerequisites
+
+To build and run `go run ./cmd/dev test` on an Ubuntu/Debian Linux host with the same native development packages used by `.github/workflows/ci.yml` and `tests/native-platform/prepare.go`, install:
+
+```sh
+sudo apt-get -o Acquire::Retries=3 update
+sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+  build-essential \
+  pkg-config \
+  libssl-dev \
+  libx11-dev \
+  libxi-dev \
+  libxcursor-dev \
+  libxrandr-dev \
+  libxinerama-dev \
+  libxkbcommon-dev \
+  libegl1-mesa-dev
+```
+
+These packages provide the C toolchain, `pkg-config`, OpenSSL headers, and native X11, XKB, and EGL development libraries required by `desktop/Cargo.toml` (`eframe` with `accesskit`, `glow`, and `x11`) and cgo builds.
+
 ## Reproducible Linux ARM64 lab on Apple Silicon
 
 The Go preparation tool uses official UTM configuration and vendor command-line tools, with no first-party shell, Python, or Swift implementation:

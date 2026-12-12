@@ -23,6 +23,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 
 | Op | Class | Notes |
 | --- | --- | --- |
+| `jarvis.budget.get` | agent | params may be inline |
 | `jarvis.catalog.list` | agent | params may be inline |
 | `jarvis.catalog.history` | agent | params may be inline |
 | `jarvis.capability.read` | agent | params may be inline; path params confined to the product root |
@@ -31,6 +32,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.trace.load` | agent | params may be inline; path params confined to the product root |
 | `jarvis.trace.replay` | agent | path params confined to the product root |
 | `jarvis.inputs.list-keys` | agent | params may be inline |
+| `jarvis.inputs.profiles` | agent | params may be inline |
 | `jarvis.doctor` | agent | background job (`jarvis.job.get`); params may be inline |
 | `jarvis.run.start` | process-scoped | - |
 | `jarvis.run.list` | process-scoped | - |
@@ -41,11 +43,14 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.frame.get` | process-scoped | background job (`jarvis.job.get`) |
 | `jarvis.evidence.verify` | process-scoped | background job (`jarvis.job.get`) |
 | `jarvis.job.get` | process-scoped | - |
+| `jarvis.job.cancel` | process-scoped | - |
 | `jarvis.discovery.start` | process-scoped | - |
 | `jarvis.discovery.get` | process-scoped | - |
 | `jarvis.catalog.promote` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
 | `jarvis.inputs.put` | human-only | admitted to `jarvis call` in yolo mode |
+| `jarvis.inputs.delete` | human-only | admitted to `jarvis call` in yolo mode |
 | `jarvis.run.assist` | human-only | needs a live run or credential; yolo reaches it through `--events` |
+| `jarvis.run.assist.cancel` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.run.takeover` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.run.handback` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.run.act` | human-only | needs a live run or credential; yolo reaches it through `--events` |
@@ -73,7 +78,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 ## Consumers
 
 - **Manvi.** Jarvis imports Manvi's `serve` package and registers its `jarvis.*` ops as a `serve.Module` (`App.Configure` in `internal/app/module.go`), so they are served on the same host plane as Manvi's own ops.
-- **Vani.** What the code shows: `profiles/vani.json` and `policies/vani.json` define an inputs catalog of contact fields (given and family name, email, phone, city, country, LinkedIn, GitHub, website), served by `jarvis.inputs.put`, `jarvis.inputs.list-keys` and `jarvis.inputs.get`. A Vani profile has `kind: "inputs"`; the desktop loader refuses that kind, so Vani profiles never drive a desktop window (`internal/app/profile.go`).
+- **Vani.** What the code shows: `profiles/vani.json` and `policies/vani.json` define an inputs catalog of contact fields (given and family name, email, phone, city, country, LinkedIn, GitHub, website), served by `jarvis.inputs.profiles`, `jarvis.inputs.put`, `jarvis.inputs.list-keys`, `jarvis.inputs.delete` and `jarvis.inputs.get`. A Vani profile has `kind: "inputs"`; the desktop loader refuses that kind, so Vani profiles never drive a desktop window (`internal/app/profile.go`).
 - **Open gap.** There is no documented path yet for a Manvi agent to load Jarvis at runtime. Manvi only build-checks Jarvis, through its `scripts/check-consumers.sh`; nothing in this repository shows an agent loading Jarvis as a module.
 
 ## System Architecture
@@ -226,7 +231,7 @@ runtime qualification is deferred by the user. See the exact results in
 
 ## Build, pins and run
 
-Prerequisites: Rust and Cargo with the target platform toolchain, Go 1.27.4, platform accessibility and capture permissions, and the pinned Manvi/DevCouncil checkouts. Upstream revisions are pinned in `upstream.lock.json` (with `go.mod` for Manvi); this README copies no SHAs, so read the lock for the current pins and run `go run ./cmd/dev check-pins` to verify checkouts against it. `cmd/dev` uses Go/Rust only. Platform-specific prerequisites are in `docs/platforms.md`.
+Prerequisites: Rust and Cargo with the target platform toolchain, Go 1.27.5, platform accessibility and capture permissions, and the pinned Manvi/DevCouncil checkouts. Upstream revisions are pinned in `upstream.lock.json` (with `go.mod` for Manvi); this README copies no SHAs, so read the lock for the current pins and run `go run ./cmd/dev check-pins` to verify checkouts against it. `cmd/dev` uses Go/Rust only. Platform-specific prerequisites are in `docs/platforms.md`.
 
 A packaged source archive includes `build/upstream/Manvi.bundle`,
 `build/upstream/DevCouncil.bundle` and `build/upstream/gusset.bundle`. Restore the exact reviewed revisions without
@@ -239,6 +244,17 @@ go run ./cmd/dev build
 go run ./cmd/dev test
 ```
 
+To reproduce CI release packaging locally (versioned archive, detached `.sha256` checksum, macOS `Info.plist` version stamping, and fresh `build-verification-<os>-<arch>.json` manifest):
+
+```sh
+go run ./cmd/dev build --release --version v0.3.0
+go run ./cmd/dev bundle-sources
+go run ./cmd/dev release-evidence --version v0.3.0
+go run ./cmd/dev package --version v0.3.0
+```
+
+Tagged `v*` releases are built and published by `.github/workflows/release.yml`. Verify downloaded release archives before extraction with `shasum -a 256 -c SHA256SUMS` (or `sha256sum -c SHA256SUMS`) and `gh attestation verify jarvis-vX.Y.Z-<os>-<arch>.zip --repo bharathvbcr/Jarvis`.
+
 Bootstrap creates `.local/upstream/` and the ignored Go workspace. An existing
 upstream checkout is moved forward to its pin when it is clean, detached and
 contained in the pin; one that is dirty, on a branch, or not contained in the
@@ -248,7 +264,7 @@ Manvi's CI builds this repository's main against every Manvi change, so an
 export Jarvis calls is removed in two pin bumps: Manvi adds the replacement,
 Jarvis pins it and migrates, then Manvi removes the old one and Jarvis pins
 again. The steps are in Manvi's `docs/COMPUTER_USE_FOUNDATIONS.md`, "Removing or
-renaming an export Jarvis calls". Go 1.27.4 must already be installed
+renaming an export Jarvis calls". Go 1.27.5 must already be installed
 for a fully offline bootstrap; automatic Go toolchain acquisition needs network
 access. Rust/Go dependency downloads are separate from restoring source bundles.
 

@@ -34,6 +34,9 @@ func runCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, 
 // than one runs at once, and none of them asks a question. Each runs in its own
 // process group, so cancelling it stops everything it started.
 func execTestStep(ctx context.Context, s testStep, w io.Writer) error {
+	if s.run != nil {
+		return s.run(ctx, w)
+	}
 	cmd := newCommand(ctx, s.env, s.dir, s.name, s.args...)
 	cmd.Stdout, cmd.Stderr = w, w
 	ownProcessGroup(cmd)
@@ -47,6 +50,41 @@ func execTestStep(ctx context.Context, s testStep, w io.Writer) error {
 	}
 	stopProcessGroup(cmd)
 	return err
+}
+
+// checkGofmt runs `gofmt -l` on paths in dir and fails if any file needs
+// formatting, because gofmt -l exits 0 even when diffs exist.
+func checkGofmt(ctx context.Context, dir string, paths []string, w io.Writer) error {
+	args := append([]string{"-l"}, paths...)
+	cmd := newCommand(ctx, nil, dir, "gofmt", args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	ownProcessGroup(cmd)
+	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		_, _ = io.WriteString(w, "dev: the step exited 0 but left a process holding its output; stopped it\n")
+		err = nil
+	}
+	stopProcessGroup(cmd)
+	if stdout.Len() > 0 {
+		_, _ = w.Write(stdout.Bytes())
+	}
+	if stderr.Len() > 0 {
+		_, _ = w.Write(stderr.Bytes())
+	}
+	if err != nil {
+		return err
+	}
+	var unformatted []string
+	for _, line := range strings.Split(stdout.String(), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			unformatted = append(unformatted, trimmed)
+		}
+	}
+	if len(unformatted) > 0 {
+		return fmt.Errorf("gofmt: unformatted files: %s", strings.Join(unformatted, ", "))
+	}
+	return nil
 }
 
 // stepLane is the resource a step is expected to saturate: the intent is one

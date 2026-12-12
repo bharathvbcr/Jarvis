@@ -30,6 +30,35 @@ Important surfaces:
 5. `cmd/dev/` — cmd/dev: 5 files, go (3 entry, 2 tests)
 6. `desktop/crates/bank-demo/src/` — desktop/crates/bank-demo/src: 4 files, rust (1 entry)
 
+## Local verification
+
+Run the same `cmd/dev` commands that the GitHub Actions `gate` job runs before opening a PR:
+
+```bash
+go run ./cmd/dev bootstrap     # clone pinned upstreams, write go.work, and run check-pins
+go run ./cmd/dev lint          # gofmt, go vet, desktop cargo fmt --check, and desktop cargo clippy -D warnings
+go run ./cmd/dev test          # lint checks, Go & Cargo suites, dc-verify, strict spec validation, boundary check, and cgo Gusset race/check steps on unix
+go run ./cmd/dev build         # compile native Cargo binaries, link build/jarvis with cgo, run gusset-check, and bundle JarvisWorkbench.app on macOS
+go run ./cmd/dev check-specs   # standalone spec validation when devcouncil is already on PATH
+```
+
+On Ubuntu/Debian Linux hosts, install the native X11, OpenGL, XKB, and TLS development packages required by the desktop Rust workspace and cgo builds (matching `.github/workflows/ci.yml` and `tests/native-platform/prepare.go`) before running `go run ./cmd/dev test`:
+
+```sh
+sudo apt-get -o Acquire::Retries=3 update
+sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+  build-essential \
+  pkg-config \
+  libssl-dev \
+  libx11-dev \
+  libxi-dev \
+  libxcursor-dev \
+  libxrandr-dev \
+  libxinerama-dev \
+  libxkbcommon-dev \
+  libegl1-mesa-dev
+```
+
 ## Repository hygiene
 
 - Keep generated output in ignored, producer-owned directories. Use per-workspace Cargo targets and the native Go build cache; reuse valid caches instead of clearing them after every build.
@@ -38,6 +67,12 @@ Important surfaces:
 - Prefer Cargo automatic GC, Go automatic expiry, npm cache verify, uv cache prune and pnpm store prune for shared caches. Explain download and rebuild costs; never silently change global target/cache configuration.
 - Agents must not enable or widen cleanup schedules. Only execute a user's saved scope and limits, with fresh checks immediately before mutation; stop when files, policy or activity change.
 - Record what was measured, removed, skipped and failed, including incomplete scans and logical versus physical bytes. Cancellation does not restore entries already removed.
-- Activate the tracked DCO `commit-msg` hook once per worktree (`git config core.hooksPath .githooks`) and sign every commit with `git commit -s` (per `CONTRIBUTING.md` and `DCO.txt`). Before opening or updating a pull request, verify local DCO compliance across non-merge commits with `git log --no-merges --format='%H %s%n%(trailers:key=Signed-off-by,unfold)' main..HEAD` to match `.github/workflows/dco.yml`.
+- Enable the tracked hooks once per clone with `git config core.hooksPath .githooks`: `pre-commit` runs the local hygiene and secret checks, and `commit-msg` enforces the DCO `Signed-off-by` trailer. Sign every commit with `git commit -s` (per `CONTRIBUTING.md`). Before opening or updating a pull request, verify local DCO compliance across non-merge commits with `git log --no-merges --format='%H %s%n%(trailers:key=Signed-off-by,unfold)' main..HEAD` to match `.github/workflows/dco.yml`.
+- Local security and hygiene checks (matching `.github/workflows/security.yml`):
+  - Tracked ignored files (must return zero lines): `git ls-files -i --exclude-standard -c`
+  - Secret scan: `gitleaks git --log-opts="--full-history --diff-filter=tuxdb HEAD" --redact --verbose .` (staged diff: `gitleaks protect --staged --redact`)
+  - Go vulnerability scan (after `go run ./cmd/dev bootstrap`): `govulncheck ./...`
+  - Rust advisory scan: `cargo audit --file desktop/Cargo.lock`
+  - Workflow validation: `actionlint`
 
 If the map and source disagree, trust the source and re-run `devmap build --manifest`.

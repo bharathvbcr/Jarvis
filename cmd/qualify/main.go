@@ -476,9 +476,6 @@ type oracleMismatch struct{ message string }
 
 func (e oracleMismatch) Error() string { return e.message }
 
-func oracle(path, tenant string) error {
-	return oracleWithExpectation(path, tenant, oracleExpectation{})
-}
 func lowerBound(successes, total int) float64 {
 	if successes == 0 || total == 0 {
 		return 0

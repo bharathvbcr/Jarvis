@@ -5,7 +5,6 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -38,6 +37,11 @@ const (
 // drainGussetLogs is what serve calls on exit to keep the engine's worker
 // respawns and caught panics; a variable so a cgo-off test can stand in.
 var drainGussetLogs = gussetcheck.DrainLogs
+
+// shutdownGusset is what serve calls on exit to close the process-wide engine
+// handle; a variable so in-process serve tests do not permanently close the
+// engine before cgo engine tests run in the same test binary.
+var shutdownGusset = gussetcheck.Shutdown
 
 // durableLogOptions is Jarvis's configuration of the shared package. Only the
 // long-lived serve mode prunes.
@@ -146,21 +150,6 @@ func mirrorStderr(mirror io.Writer) (restore func()) {
 	}
 }
 
-const logsHelp = `jarvis logs: where jarvis serve writes its durable log
-
-Usage:
-  jarvis logs [--path] [--tail N] [--json]
-
-  --path     print only the log directory
-  --tail N   print the last N lines (newest archive + live file)
-  --json     one JSON object on stdout
-
-Directory: JARVIS_LOG_DIR (absolute), else ~/Library/Logs/Jarvis on macOS,
-%LOCALAPPDATA%\Jarvis\logs on Windows, else $XDG_STATE_HOME/jarvis/logs or
-~/.local/state/jarvis/logs. JARVIS_FILE_LOG=0 turns the log off;
-JARVIS_LOG_LEVEL=debug adds detail.
-`
-
 type logsRetention struct {
 	Days         int   `json:"days"`
 	MaxDirBytes  int64 `json:"max_dir_bytes"`
@@ -187,28 +176,26 @@ func defaultRetention() logsRetention {
 
 // logsCommand implements `jarvis logs`. It only reads: it never prunes.
 func logsCommand(args []string, stdout, stderr io.Writer) error {
-	for _, a := range args {
-		if a == "-h" || a == "--help" || a == "help" {
-			_, err := io.WriteString(stderr, logsHelp)
-			return err
-		}
+	spec := findCommandByName("logs")
+	opts, _, helpRequested, err := parseCommandFlags(spec, args, stderr)
+	if helpRequested || err != nil {
+		return err
 	}
-	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	pathOnly := fs.Bool("path", false, "")
-	asJSON := fs.Bool("json", false, "")
-	tail := fs.Int("tail", 0, "")
-	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || *tail < 0 {
-		_, _ = io.WriteString(stderr, logsHelp)
-		return &exitError{code: exitUsage, err: fmt.Errorf("logs: bad arguments %v", args)}
+	return runLogs(context.Background(), opts, nil, nil, stdout, stderr)
+}
+
+func runLogs(_ context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+	o := rawOpts.(*logsFlags)
+	if o.tail < 0 {
+		return &exitError{code: exitUsage, err: errors.New("logs: --tail must be non-negative")}
 	}
 	opts := durableLogOptions("serve")
 	dir, err := durablelog.ResolveDir(opts)
 	if err != nil {
 		return fmt.Errorf("logs: %w", err)
 	}
-	if *pathOnly {
-		if *asJSON {
+	if o.pathOnly {
+		if o.asJSON {
 			return emitLogsJSON(stdout, struct {
 				Dir string `json:"dir"`
 			}{dir})
@@ -226,8 +213,8 @@ func logsCommand(args []string, stdout, stderr io.Writer) error {
 			rep.Files = append(rep.Files, f)
 		}
 	}
-	if *tail > 0 {
-		lines, err := durablelog.Tail(dir, logStem, *tail)
+	if o.tail > 0 {
+		lines, err := durablelog.Tail(dir, logStem, o.tail)
 		if err != nil {
 			return fmt.Errorf("logs: %w", err)
 		}
@@ -236,7 +223,7 @@ func logsCommand(args []string, stdout, stderr io.Writer) error {
 		}
 		rep.Tail = &logsTail{Stem: logStem, Lines: lines}
 	}
-	if *asJSON {
+	if o.asJSON {
 		return emitLogsJSON(stdout, rep)
 	}
 	fmt.Fprintf(stdout, "dir: %s\n", dir)

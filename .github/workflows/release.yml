@@ -1,0 +1,208 @@
+# Tag-triggered release pipeline for Jarvis.
+#
+# Builds, tests, bundles pinned upstreams, packages versioned archives with
+# detached SHA-256 digests and fresh build-verification manifests, attests
+# SLSA build provenance, and publishes GitHub Releases on v* tag pushes.
+# workflow_dispatch runs the full build, packaging, and SHA256SUMS aggregation
+# as a dry run without creating a release or attestations.
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version string for dry-run packaging validation (e.g. v0.0.0-dryrun)'
+        required: false
+        default: 'v0.0.0-dryrun'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Matches .github/workflows/ci.yml: the Rust toolchain for Jarvis's desktop
+  # workspace and Manvi's native workspace. DevCouncil's rust/ uses its own
+  # rust-toolchain.toml installed in the DevCouncil toolchain step below.
+  RUST_TOOLCHAIN: "1.100.0"
+
+# Every action is pinned by full 40-character commit SHA with its tag beside it.
+jobs:
+  build:
+    name: build release (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    continue-on-error: ${{ matrix.advisory }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            advisory: false
+          # Advisory until green, matching .github/workflows/ci.yml.
+          - os: ubuntu-latest
+            advisory: true
+    steps:
+      - name: Validate release version
+        env:
+          RAW_RELEASE_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+        run: |
+          if [[ ! "$RAW_RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release version: $RAW_RELEASE_VERSION" >&2
+            exit 1
+          fi
+          echo "RELEASE_VERSION=$RAW_RELEASE_VERSION" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+
+      # Clones Manvi, DevCouncil and gusset at their pins into
+      # .local/upstream, writes go.work, and runs check-pins.
+      - name: Pinned upstreams
+        run: go run ./cmd/dev bootstrap
+
+      - name: DevCouncil toolchain
+        working-directory: .local/upstream/DevCouncil
+        run: |
+          rustup toolchain install --no-self-update
+          rustc --version --verbose
+
+      - name: Cache Rust build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop/target
+            .local/upstream/Manvi/native/target
+            .local/upstream/DevCouncil/rust/target
+            .local/upstream/DevCouncil/rust/gusset-engine/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('upstream.lock.json', 'desktop/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Verify upstream pins
+        run: go run ./cmd/dev check-pins
+
+      - name: Test plan
+        run: go run ./cmd/dev test
+
+      # Builds release binaries, links and verifies the Gusset engine via
+      # gusset-check, and stamps Info.plist on macOS with RELEASE_VERSION.
+      - name: Build release binaries
+        run: go run ./cmd/dev build --release --version "$RELEASE_VERSION"
+
+      - name: Bundle pinned upstream sources
+        run: go run ./cmd/dev bundle-sources
+
+      - name: Generate build verification manifest
+        run: |
+          GOOS="$(go env GOOS)"
+          GOARCH="$(go env GOARCH)"
+          echo "BUILD_GOOS=$GOOS" >> "$GITHUB_ENV"
+          echo "BUILD_GOARCH=$GOARCH" >> "$GITHUB_ENV"
+          go run ./cmd/dev release-evidence \
+            --version "$RELEASE_VERSION" \
+            --out "build/build-verification-${GOOS}-${GOARCH}.json"
+
+      - name: Package release archive
+        run: go run ./cmd/dev package --version "$RELEASE_VERSION"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-jarvis-${{ env.RELEASE_VERSION }}-${{ env.BUILD_GOOS }}-${{ env.BUILD_GOARCH }}
+          path: |
+            build/jarvis-${{ env.RELEASE_VERSION }}-${{ env.BUILD_GOOS }}-${{ env.BUILD_GOARCH }}.zip
+            build/jarvis-${{ env.RELEASE_VERSION }}-${{ env.BUILD_GOOS }}-${{ env.BUILD_GOARCH }}.zip.sha256
+            build/build-verification-${{ env.BUILD_GOOS }}-${{ env.BUILD_GOARCH }}.json
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Validate release version
+        env:
+          RAW_RELEASE_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+        run: |
+          if [[ ! "$RAW_RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release version: $RAW_RELEASE_VERSION" >&2
+            exit 1
+          fi
+          echo "RELEASE_VERSION=$RAW_RELEASE_VERSION" >> "$GITHUB_ENV"
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-jarvis-*
+          merge-multiple: true
+          path: dist
+
+      - name: Combine and verify SHA256SUMS
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          sha_files=(*.zip.sha256)
+          if (( ${#sha_files[@]} == 0 )); then
+            echo "No .zip.sha256 files found in dist/" >&2
+            exit 1
+          fi
+          LC_ALL=C sort -k2,2 "${sha_files[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          assets=(dist/*.zip dist/SHA256SUMS dist/build-verification-*.json)
+          if (( ${#assets[@]} == 0 )); then
+            echo "No release assets found" >&2
+            exit 1
+          fi
+          prerelease_flag=()
+          if [[ "$RELEASE_VERSION" == *-* ]]; then
+            prerelease_flag=(--prerelease)
+          fi
+          gh release create "$RELEASE_VERSION" \
+            "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Jarvis $RELEASE_VERSION" \
+            --generate-notes \
+            "${prerelease_flag[@]}"

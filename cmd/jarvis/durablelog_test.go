@@ -65,6 +65,13 @@ func setArgs(t *testing.T, args ...string) {
 	old := os.Args
 	os.Args = append([]string{"jarvis"}, args...)
 	t.Cleanup(func() { os.Args = old })
+	if len(args) > 0 && args[0] == "serve" {
+		// gussetcheck.Shutdown closes the process-wide engine permanently,
+		// which would break cgo engine tests running later in this binary.
+		oldShutdown := shutdownGusset
+		shutdownGusset = func(time.Duration) error { return nil }
+		t.Cleanup(func() { shutdownGusset = oldShutdown })
+	}
 }
 
 func readLog(t *testing.T, dir string) string {
@@ -157,11 +164,12 @@ func TestServeFailureIsLoggedWithItsExitCode(t *testing.T) {
 	withStdin(t, "")
 	swapStderr(t)
 	setArgs(t, "serve", "--bogus-flag")
-	if err := run(); err == nil {
-		t.Fatal("bad flag accepted")
+	err := run()
+	if exitCode(err) != exitUsage {
+		t.Fatalf("bad flag exit = %d (%v), want %d", exitCode(err), err, exitUsage)
 	}
 	got := readLog(t, dir)
-	if !strings.Contains(got, "ERROR [serve] serve failed err=") || !strings.Contains(got, "(outcome exit 1)") {
+	if !strings.Contains(got, "ERROR [serve] serve failed err=") || !strings.Contains(got, "(outcome exit 2)") {
 		t.Errorf("log:\n%s", got)
 	}
 }
