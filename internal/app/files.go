@@ -60,7 +60,7 @@ func writeAtomicSync(path string, data []byte, sync func(*os.File) error) error 
 	}
 	return os.Rename(name, path)
 }
-func writeJSON(path string, value interface{}) error {
+func writeJSON(path string, value any) error {
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err

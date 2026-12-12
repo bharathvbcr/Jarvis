@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/serve"
@@ -327,7 +327,7 @@ func (a *App) inputsList(ctx context.Context, application string) ([]string, err
 	for name := range doc.Values {
 		keys = append(keys, name)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	if err = a.appendInputsLog(inputsLogLine("list-keys", application, "", a.actor())); err != nil {
 		return nil, err
 	}

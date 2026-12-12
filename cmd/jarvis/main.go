@@ -35,8 +35,8 @@ func main() {
 		os.Exit(code)
 	}
 }
-func output(v interface{}) error { return writeJSON(os.Stdout, v) }
-func writeJSON(w io.Writer, v interface{}) error {
+func output(v any) error { return writeJSON(os.Stdout, v) }
+func writeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)

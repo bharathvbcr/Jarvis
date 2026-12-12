@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,7 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -624,11 +625,8 @@ func (a *App) ListRuns() RunList {
 		out.Runs = append(out.Runs, RunSummary{RunID: e.view.RunID, StartedAt: e.startedAt, State: RunStateSummary{SessionID: s.SessionID, Epoch: s.Epoch, Phase: s.Phase}, Finished: e.view.Finished, Error: e.view.Error, EvidenceDir: e.view.EvidenceDir})
 		e.mu.Unlock()
 	}
-	sort.Slice(out.Runs, func(i, j int) bool {
-		if out.Runs[i].StartedAt.Equal(out.Runs[j].StartedAt) {
-			return out.Runs[i].RunID < out.Runs[j].RunID
-		}
-		return out.Runs[i].StartedAt.After(out.Runs[j].StartedAt)
+	slices.SortFunc(out.Runs, func(a, b RunSummary) int {
+		return cmp.Or(b.StartedAt.Compare(a.StartedAt), cmp.Compare(a.RunID, b.RunID))
 	})
 	return out
 }

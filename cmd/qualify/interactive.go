@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,7 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -76,7 +77,7 @@ func makeApprovalPrompt(view app.RunView, id string, expected expectedForm) (app
 	if targets != 1 || len(form.Captured) > 64 {
 		return approvalPrompt{}, errors.New("approval target or form is ambiguous")
 	}
-	sort.Slice(form.Captured, func(i, j int) bool { return form.Captured[i].ID < form.Captured[j].ID })
+	slices.SortFunc(form.Captured, func(a, b formField) int { return cmp.Compare(a.ID, b.ID) })
 	raw, err := json.Marshal(form)
 	if err != nil {
 		return approvalPrompt{}, err
