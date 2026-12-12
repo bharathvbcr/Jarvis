@@ -491,23 +491,223 @@ pub struct DiagnosticCheck {
     pub remediation: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+/// Wraps a decoded domain view model alongside the original wire payload so
+/// additive fields are ignored cleanly and unexpected shapes still degrade to
+/// a partial-summary card plus the collapsed raw JSON disclosure.
+#[derive(Clone)]
+pub struct Payload<T> {
+    pub parsed: Option<T>,
+    pub raw: Value,
+    pub parse_error: Option<String>,
+}
+
+impl<T: serde::de::DeserializeOwned> Payload<T> {
+    pub fn from_value(value: Value) -> Self {
+        if !value.is_object() {
+            return Self {
+                parsed: None,
+                raw: value,
+                parse_error: Some("expected a JSON object".into()),
+            };
+        }
+        match serde_json::from_value::<T>(value.clone()) {
+            Ok(parsed) => Self {
+                parsed: Some(parsed),
+                raw: value,
+                parse_error: None,
+            },
+            Err(error) => Self {
+                parsed: None,
+                raw: value,
+                parse_error: Some(error.to_string()),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub struct Diagnostic {
+pub struct PromotionRecord {
+    pub id: String,
+    pub revision: String,
+    pub sha256: String,
+    pub promoted_at: String,
+    pub promoted_by: String,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PromotionHistory {
+    #[serde(deserialize_with = "null_vec")]
+    pub history: Vec<PromotionRecord>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PermissionState {
+    Ready,
+    ActionRequired,
+    Unavailable,
+}
+
+#[derive(Clone)]
+pub struct PermissionCheck {
+    pub state: PermissionState,
+    pub raw_state: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct BrokerProbe {
     pub platform: String,
     pub architecture: String,
+    pub session: String,
+    pub qualification: String,
+    pub accessibility: Option<Value>,
+    pub screen_capture: Option<Value>,
+    pub screen_recording: Option<Value>,
+}
+
+impl BrokerProbe {
+    pub fn screen_recording_check(&self, platform: &str) -> PermissionCheck {
+        let value = self
+            .screen_recording
+            .as_ref()
+            .or(self.screen_capture.as_ref());
+        parse_permission(value, platform == "darwin", true)
+    }
+
+    pub fn accessibility_check(&self) -> PermissionCheck {
+        parse_permission(self.accessibility.as_ref(), false, false)
+    }
+}
+
+fn parse_permission(
+    value: Option<&Value>,
+    is_macos_screen_recording: bool,
+    is_screen: bool,
+) -> PermissionCheck {
+    let Some(value) = value else {
+        return PermissionCheck {
+            state: PermissionState::Unavailable,
+            raw_state: String::new(),
+            detail: if is_screen {
+                "Broker probe did not report screen capture status.".into()
+            } else {
+                "Broker probe did not report accessibility status.".into()
+            },
+        };
+    };
+
+    let (raw_state, backend, scope, detail_override) = match value {
+        Value::Bool(granted) => (
+            if *granted { "granted" } else { "denied" }.into(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ),
+        Value::String(s) => (s.clone(), String::new(), String::new(), String::new()),
+        Value::Object(map) => {
+            let state = map
+                .get("state")
+                .or_else(|| map.get("status"))
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Bool(b) => Some(if *b { "granted" } else { "denied" }.into()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let backend = map
+                .get("backend")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let scope = map
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let detail = map
+                .get("reason")
+                .or_else(|| map.get("detail"))
+                .or_else(|| map.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            (state, backend, scope, detail)
+        }
+        _ => (String::new(), String::new(), String::new(), String::new()),
+    };
+
+    let normalized = raw_state.to_ascii_lowercase();
+    let state = match normalized.as_str() {
+        "granted" | "enabled" | "available" | "ok" | "ready" => PermissionState::Ready,
+        "denied" | "not_granted" | "disabled" | "blocked" | "restricted" | "missing" => {
+            PermissionState::ActionRequired
+        }
+        _ => PermissionState::Unavailable,
+    };
+
+    let detail = if !detail_override.is_empty() {
+        detail_override
+    } else {
+        match state {
+            PermissionState::Ready => {
+                if !backend.is_empty() && !scope.is_empty() {
+                    format!("Available via {} ({}).", backend, scope.replace('_', " "))
+                } else if !backend.is_empty() {
+                    format!("Enabled via {backend}.")
+                } else if is_screen {
+                    "Screen Recording permission is granted.".into()
+                } else {
+                    "Accessibility permission is granted.".into()
+                }
+            }
+            PermissionState::ActionRequired => {
+                if is_macos_screen_recording {
+                    "Grant permission to JarvisWorkbench.app in macOS Privacy settings.".into()
+                } else if is_screen {
+                    "Screen capture is unavailable or denied for the current desktop session."
+                        .into()
+                } else {
+                    "Required for native window inspection and approved actions.".into()
+                }
+            }
+            PermissionState::Unavailable => {
+                if is_screen {
+                    "Screen capture status could not be determined from the broker probe.".into()
+                } else {
+                    "Accessibility status could not be determined from the broker probe.".into()
+                }
+            }
+        }
+    };
+
+    PermissionCheck {
+        state,
+        raw_state,
+        detail,
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct DoctorReport {
+    pub platform: String,
+    pub architecture: String,
+    pub broker: Option<BrokerProbe>,
     pub error: String,
     pub gemini_configured: bool,
-    #[serde(default, deserialize_with = "null_map")]
+    #[serde(deserialize_with = "null_map")]
     pub binaries: BTreeMap<String, bool>,
     pub qualification: String,
     pub gusset: String,
     pub ready: bool,
-    #[serde(default, deserialize_with = "null_vec")]
+    #[serde(deserialize_with = "null_vec")]
     pub checks: Vec<DiagnosticCheck>,
 }
 
-impl Diagnostic {
+impl DoctorReport {
     pub fn failed_core_checks(&self) -> Vec<&DiagnosticCheck> {
         self.checks
             .iter()
@@ -524,6 +724,76 @@ impl Diagnostic {
             .iter()
             .find(|check| check.id == "gemini_credential")
     }
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CapabilitySummary {
+    pub schema_version: u32,
+    pub id: String,
+    pub revision: String,
+    pub description: String,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct DiscoveryStatus {
+    pub run_id: String,
+    pub state: State,
+    pub finished: bool,
+    pub error: String,
+    pub evidence_dir: String,
+    pub capability: Option<CapabilitySummary>,
+    #[serde(deserialize_with = "null_vec")]
+    pub records: Vec<Record>,
+    pub total_records: usize,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct EvidenceIssue {
+    pub code: String,
+    pub verdict: String,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct EvidenceCriterion {
+    pub id: String,
+    pub required: bool,
+    pub verdict: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct EvidenceReport {
+    pub ok: bool,
+    pub evidence_schema_version: u32,
+    pub verdict: String,
+    pub contract_sha256: String,
+    pub bundle_sha256: String,
+    pub run_id: String,
+    #[serde(deserialize_with = "null_vec")]
+    pub criteria: Vec<EvidenceCriterion>,
+    #[serde(deserialize_with = "null_vec")]
+    pub issues: Vec<EvidenceIssue>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TraceJournal {
+    pub initial: State,
+    pub state: State,
+    #[serde(deserialize_with = "null_vec")]
+    pub events: Vec<Value>,
+    pub error: String,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TraceReplay {
+    pub state: State,
 }
 
 /// A bounded line comparison for review; it deliberately does not claim a

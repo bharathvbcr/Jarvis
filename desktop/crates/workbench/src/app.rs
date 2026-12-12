@@ -1,12 +1,17 @@
 use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor, rect_ui};
 use crate::model::{
-    Action, Capability, Control, Diagnostic, Entry, Input, InputsProfile, Node, Observation,
-    Record, RunList, RunSnapshot, revision_diff,
+    Action, Capability, Control, DiscoveryStatus, DoctorReport, Entry, EvidenceReport, Input,
+    InputsProfile, Node, Observation, Payload, PermissionState, PromotionHistory, Reconciliation,
+    Record, RunList, RunSnapshot, State, TraceJournal, TraceReplay, VisualMatch, revision_diff,
 };
 use crate::picker::{
     TreeItem, build_tree, filter_tree, has_overlay_geometry, hit_test_pixel, node_pixel_box,
     parent_ancestor_name, pixel_box_to_screen_rect, screen_pos_to_pixel, suggest_target_key,
     tree_contains_node_id,
+};
+use crate::present::{
+    actor_label, job_status_label, op_label, phase_label, platform_label, qualification_label,
+    record_kind_label, record_stage_label, short_sha, typed_value_summary, verdict_label,
 };
 use crate::transport::{Backend, Frame, MAX_PENDING, Message, Request, Response};
 use eframe::egui;
@@ -140,7 +145,7 @@ pub struct Workbench {
     notice: String,
     error: String,
     entries: Vec<Entry>,
-    history: Value,
+    history: Option<Payload<PromotionHistory>>,
     selected_id: String,
     source: String,
     editor: Option<Document>,
@@ -188,13 +193,13 @@ pub struct Workbench {
     anchor_crop: PixelRect,
     anchor_search: PixelRect,
     anchor_click: PixelPoint,
-    doctor: Value,
-    diagnostic: Option<Diagnostic>,
+    doctor: Option<Payload<DoctorReport>>,
     doctor_refresh_needed: bool,
-    evidence: Value,
+    evidence: Option<Payload<EvidenceReport>>,
     export_path: String,
     trace_path: String,
-    trace: Value,
+    trace_journal: Option<Payload<TraceJournal>>,
+    trace_replay: Option<Payload<TraceReplay>>,
     generated: String,
     package_name: String,
     key: String,
@@ -202,7 +207,7 @@ pub struct Workbench {
     discovery_member: String,
     discovery_subaccount: String,
     discovery_id: String,
-    discovery: Value,
+    discovery: Option<Payload<DiscoveryStatus>>,
     discovery_finished: bool,
     inputs_profiles: Vec<InputsProfile>,
     selected_inputs_app: String,
@@ -226,7 +231,7 @@ impl Workbench {
             notice: "Connecting to the local backend…".into(),
             error: String::new(),
             entries: Vec::new(),
-            history: Value::Null,
+            history: None,
             selected_id: String::new(),
             source: String::new(),
             editor: None,
@@ -284,13 +289,13 @@ impl Workbench {
                 height: 256,
             },
             anchor_click: PixelPoint { x: 16, y: 16 },
-            doctor: Value::Null,
-            diagnostic: None,
+            doctor: None,
             doctor_refresh_needed: false,
-            evidence: Value::Null,
+            evidence: None,
             export_path: String::new(),
             trace_path: String::new(),
-            trace: Value::Null,
+            trace_journal: None,
+            trace_replay: None,
             generated: String::new(),
             package_name: "capability".into(),
             key: String::new(),
@@ -298,7 +303,7 @@ impl Workbench {
             discovery_member: "M-1001".into(),
             discovery_subaccount: String::new(),
             discovery_id: String::new(),
-            discovery: Value::Null,
+            discovery: None,
             discovery_finished: true,
             inputs_profiles: Vec::new(),
             selected_inputs_app: String::new(),
@@ -348,12 +353,11 @@ impl Workbench {
         self.displayed_observation = None;
         self.texture = None;
         self.image_error.clear();
-        self.doctor = Value::Null;
-        self.diagnostic = None;
+        self.doctor = None;
         self.doctor_refresh_needed = false;
-        self.evidence = Value::Null;
+        self.evidence = None;
         self.discovery_id.clear();
-        self.discovery = Value::Null;
+        self.discovery = None;
         self.discovery_finished = true;
     }
 
@@ -400,7 +404,7 @@ impl Workbench {
 
     fn request(&mut self, op: &str, params: Value, subject: &str) -> bool {
         if op != "hello" && (!self.ready || !self.ops.contains(op)) {
-            self.error = format!("The connected backend does not advertise {op}.");
+            self.error = format!("The connected backend does not support {}.", op_label(op));
             return false;
         }
         let duplicate = if op == "jarvis.job.cancel" {
@@ -861,13 +865,13 @@ impl Workbench {
                 }
                 "succeeded" if reply.error.is_none() => {
                     let result = reply.result.ok_or("Completed job omitted its result.")?;
-                    self.notice = format!("{} completed.", job.original.op);
+                    self.notice = format!("{} completed.", op_label(&job.original.op));
                     Ok(Some((job.original, result)))
                 }
                 "failed" | "cancelled" if reply.result.is_none() => Err(format!(
                     "{} {}: {}",
-                    job.original.op,
-                    reply.status,
+                    op_label(&job.original.op),
+                    job_status_label(&reply.status),
                     reply
                         .error
                         .unwrap_or_else(|| "No successful result was produced.".into())
@@ -905,14 +909,15 @@ impl Workbench {
                 );
             }
             match pending.op.as_str() {
-                "jarvis.doctor" => {
-                    self.doctor = Value::Null;
-                    self.diagnostic = None;
-                }
-                "jarvis.evidence.verify" => self.evidence = Value::Null,
+                "jarvis.doctor" => self.doctor = None,
+                "jarvis.evidence.verify" => self.evidence = None,
                 _ => {}
             }
-            self.notice = format!("{} job pending.", pending.op);
+            self.notice = format!(
+                "{} · {}",
+                op_label(&pending.op),
+                job_status_label("pending")
+            );
             self.jobs.insert(
                 id.into(),
                 Job {
@@ -1041,7 +1046,7 @@ impl Workbench {
                 self.capability = Some(compiled.capability);
                 self.notice = format!("Compiled revision · {}", self.digest);
             }
-            "jarvis.catalog.history" => self.history = value,
+            "jarvis.catalog.history" => self.history = Some(Payload::from_value(value)),
             "jarvis.run.list" => {
                 let list: RunList = decode(value)?;
                 let unique: BTreeSet<_> = list.runs.iter().map(|r| r.run_id.as_str()).collect();
@@ -1231,7 +1236,7 @@ impl Workbench {
                     self.control_pending = None;
                 }
                 if let Some(report) = &snapshot.report {
-                    self.evidence = report.clone();
+                    self.evidence = Some(Payload::from_value(report.clone()));
                 }
                 self.run_assisted = snapshot.assisted;
                 if self.control_pending.is_none()
@@ -1290,9 +1295,7 @@ impl Workbench {
                 self.displayed_observation = Some(captured.observation);
             }
             "jarvis.doctor" => {
-                let diagnostic: Diagnostic = decode(value.clone())?;
-                self.diagnostic = Some(diagnostic);
-                self.doctor = value;
+                self.doctor = Some(Payload::from_value(value));
                 if self.doctor_refresh_needed {
                     self.doctor_refresh_needed = false;
                     if self.ops.contains("jarvis.doctor") && !self.busy("jarvis.doctor") {
@@ -1306,7 +1309,7 @@ impl Workbench {
                         "Run selection changed; stale evidence result was discarded.".into(),
                     );
                 }
-                self.evidence = value;
+                self.evidence = Some(Payload::from_value(value));
             }
             "jarvis.evidence.export" => {
                 self.notice = format!(
@@ -1318,8 +1321,13 @@ impl Workbench {
                         .ok_or("Export response omitted path")?
                 );
             }
-            "jarvis.trace.load" => self.trace = value,
-            "jarvis.trace.replay" => self.trace = value,
+            "jarvis.trace.load" => {
+                self.trace_journal = Some(Payload::from_value(value));
+                self.trace_replay = None;
+            }
+            "jarvis.trace.replay" => {
+                self.trace_replay = Some(Payload::from_value(value));
+            }
             "jarvis.codegen" => {
                 self.generated = value
                     .get("source")
@@ -1416,14 +1424,14 @@ impl Workbench {
                     .and_then(Value::as_str)
                     .ok_or("Discovery omitted run_id")?
                     .into();
-                self.discovery = Value::Null;
+                self.discovery = None;
                 self.discovery_finished = false;
                 self.next_poll = Instant::now();
             }
             "jarvis.discovery.get" => {
                 let was_finished = self.discovery_finished;
                 self.discovery_finished = value.get("finished") == Some(&Value::Bool(true));
-                self.discovery = value;
+                self.discovery = Some(Payload::from_value(value));
                 if self.discovery_finished && !was_finished {
                     self.request("jarvis.catalog.list", json!({}), "");
                 }
@@ -1477,8 +1485,9 @@ impl Workbench {
                 ui.label(&self.notice);
             }
             if let Some(diagnostic) = self
-                .diagnostic
+                .doctor
                 .as_ref()
+                .and_then(|payload| payload.parsed.as_ref())
                 .filter(|diag| diag.has_core_failures())
             {
                 let failed_labels: Vec<String> = diagnostic
@@ -1529,7 +1538,11 @@ impl Workbench {
             for (job_id, job) in &self.jobs {
                 ui.push_id(job_id, |ui| {
                     ui.horizontal(|ui| {
-                        ui.small(format!("{} · {}", job.original.op, job.status));
+                        ui.small(format!(
+                            "{} · {}",
+                            op_label(&job.original.op),
+                            job_status_label(&job.status)
+                        ));
                         if can_cancel && ui.small_button("Cancel").clicked() {
                             cancel_job_id = Some(job_id.clone());
                         }
@@ -1628,7 +1641,7 @@ impl Workbench {
         }
         ui.separator();
         ui.heading("Promotion history");
-        json_view(ui, &self.history);
+        promotion_history_ui(ui, self.history.as_ref());
     }
 
     fn editor_ui(&mut self, ui: &mut egui::Ui) {
@@ -1975,9 +1988,7 @@ impl Workbench {
             if let Some(reconciliation) = &run.reconciliation {
                 ui.heading("Observation after uncertain delivery");
                 ui.label("The action outcome remains unknown and acceptance remains incomplete. A later UI observation does not prove durable application state. This run cannot resume or repeat the action.");
-                if let Ok(value) = serde_json::to_value(reconciliation) {
-                    json_view(ui, &value);
-                }
+                reconciliation_ui(ui, reconciliation);
                 if reconciliation.status == "observed"
                     && ui.button("Show reconciliation capture").clicked()
                 {
@@ -2139,10 +2150,7 @@ impl Workbench {
             }
             if let Some(outputs) = &run.state.outputs {
                 egui::CollapsingHeader::new("Typed outputs").show(ui, |ui| {
-                    for (name, value) in outputs {
-                        ui.label(name);
-                        json_view(ui, value);
-                    }
+                    typed_outputs_ui(ui, outputs);
                 });
             }
             if let Some(matching) = &run.matching {
@@ -2151,16 +2159,16 @@ impl Workbench {
                         ui.label("Visual locator: exhaustive exact native matching is required. Semantic candidate scores cannot authorize this target.");
                         let mut selector = matching.selector.clone();
                         if let Some(visual) = selector.get_mut("visual").and_then(Value::as_object_mut) { visual.remove("png_base64"); }
-                        json_view(ui, &selector);
+                        selector_summary_ui(ui, &selector, "visual-selector-json");
                         if let Some(visual) = &run.state.observation.visual {
                             ui.label("One native match is bound to this observation.");
-                            if let Ok(value) = serde_json::to_value(visual) { json_view(ui, &value); }
+                            visual_match_summary_ui(ui, visual);
                         } else { ui.label("No bound native visual match is available; inspect the recorded refusal."); }
                         return;
                     }
                     ui.label(format!("{} · {} exact matches · {} of {} candidates shown{}", matching.confidence, matching.exact_matches, matching.candidates.len(), matching.total_candidates, if matching.truncated { " · truncated" } else { "" }));
                     ui.label("Score is the fraction of requested semantic fields matched. It is not a probability or an approval.");
-                    json_view(ui, &matching.selector);
+                    selector_summary_ui(ui, &matching.selector, "semantic-selector-json");
                     egui::ScrollArea::horizontal().id_salt("candidate-scroll").show(ui, |ui| {
                         egui::Grid::new("candidate-table").striped(true).show(ui, |ui| {
                             for heading in ["Control", "Role / name", "Matched", "Score", "Missing", "Enabled / editable"] { ui.strong(heading); } ui.end_row();
@@ -2338,13 +2346,23 @@ impl Workbench {
                 |ui, range| {
                     for index in range {
                         let record = &self.records[index];
+                        let stage = record_stage_label(&record.stage);
+                        let kind_and_stage = if stage.is_empty() {
+                            record_kind_label(&record.kind)
+                        } else {
+                            format!("{} · {stage}", record_kind_label(&record.kind))
+                        };
+                        let action_part = if record.action_id.is_empty() {
+                            "—"
+                        } else {
+                            record.action_id.as_str()
+                        };
                         let label = format!(
-                            "{} · {} {} · {} · {} · epoch {}",
+                            "{} · {} · {} · {} · epoch {}",
                             self.records_offset + index + 1,
-                            record.kind,
-                            record.stage,
-                            record.action_id,
-                            record.actor,
+                            kind_and_stage,
+                            action_part,
+                            actor_label(&record.actor),
                             record.epoch
                         );
                         if ui
@@ -2369,9 +2387,7 @@ impl Workbench {
             && let Some(record) = self.records.get(index)
         {
             ui.heading("Selected record / refusal inspector");
-            if let Ok(value) = serde_json::to_value(record) {
-                json_view(ui, &value);
-            }
+            selected_record_summary_ui(ui, record);
             if let Some(after) = &record.observation {
                 if let Some(before) = self.records[..index]
                     .iter()
@@ -2420,7 +2436,7 @@ impl Workbench {
                     let label = format!(
                         "{} · {} · {} · epoch {} · {}",
                         self.records_offset + index + 1,
-                        record.kind,
+                        record_kind_label(&record.kind),
                         record.action_id,
                         record.epoch,
                         record.reason
@@ -2521,7 +2537,7 @@ impl Workbench {
         self.texture = None;
         self.displayed_observation = None;
         self.desired_frame = None;
-        self.evidence = Value::Null;
+        self.evidence = None;
         self.control_pending = None;
         self.selected_node.clear();
         self.picked_node_id = None;
@@ -2584,7 +2600,7 @@ impl Workbench {
                                 let label = format!(
                                     "{} · {}{} · {} · epoch {}",
                                     run.run_id,
-                                    run.state.phase,
+                                    phase_label(&run.state.phase),
                                     if run.finished { " (finished)" } else { "" },
                                     run.state.session_id,
                                     run.state.epoch
@@ -2960,17 +2976,19 @@ impl Workbench {
         });
     }
 
+    fn diagnostic(&self) -> Option<&DoctorReport> {
+        self.doctor
+            .as_ref()
+            .and_then(|payload| payload.parsed.as_ref())
+    }
+
     fn discovery_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Discover a reusable workflow");
         ui.label("Discovery uses the configured Gemini provider and the approved native session. Review and compile its proposed capability before promotion.");
-        let gemini_configured = self
-            .diagnostic
-            .as_ref()
-            .is_some_and(|diag| diag.gemini_configured);
+        let gemini_configured = self.diagnostic().is_some_and(|diag| diag.gemini_configured);
         let gemini_detail = self
-            .diagnostic
-            .as_ref()
-            .and_then(Diagnostic::gemini_check)
+            .diagnostic()
+            .and_then(DoctorReport::gemini_check)
             .map(|check| check.detail.clone());
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -2979,7 +2997,7 @@ impl Workbench {
                         egui::Color32::from_rgb(30, 140, 60),
                         "Gemini credential: configured",
                     );
-                } else if self.diagnostic.is_some() {
+                } else if self.diagnostic().is_some() {
                     let msg = gemini_detail
                         .unwrap_or_else(|| "Gemini credential is not configured.".into());
                     ui.colored_label(
@@ -3059,9 +3077,16 @@ impl Workbench {
         {
             let epoch = self
                 .discovery
-                .get("state")
-                .and_then(|s| s.get("epoch"))
-                .and_then(Value::as_u64)
+                .as_ref()
+                .and_then(|payload| {
+                    payload.parsed.as_ref().map(|d| d.state.epoch).or_else(|| {
+                        payload
+                            .raw
+                            .get("state")
+                            .and_then(|s| s.get("epoch"))
+                            .and_then(Value::as_u64)
+                    })
+                })
                 .unwrap_or(0);
             self.request(
                 "jarvis.run.control",
@@ -3069,13 +3094,22 @@ impl Workbench {
                 "",
             );
         }
-        json_view(ui, &self.discovery);
+        discovery_status_ui(ui, self.discovery.as_ref());
         if !self.discovery_id.is_empty() && ui.button("Inspect live discovery session").clicked() {
             self.select_run(self.discovery_id.clone());
         }
-        let published = self.discovery.get("capability").and_then(|c| {
-            let id = c.get("id")?.as_str()?;
-            let revision = c.get("revision")?.as_str()?;
+        let published = self.discovery.as_ref().and_then(|payload| {
+            let (id, revision) = if let Some(cap) = payload
+                .parsed
+                .as_ref()
+                .and_then(|d| d.capability.as_ref())
+                .filter(|c| !c.id.is_empty() && !c.revision.is_empty())
+            {
+                (cap.id.as_str(), cap.revision.as_str())
+            } else {
+                let c = payload.raw.get("capability")?;
+                (c.get("id")?.as_str()?, c.get("revision")?.as_str()?)
+            };
             self.entries
                 .iter()
                 .find(|entry| entry.id == id && entry.revision == revision)
@@ -3118,7 +3152,7 @@ impl Workbench {
 
     fn diagnostics_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Diagnostics");
-        let button_label = if self.diagnostic.is_some() {
+        let button_label = if self.doctor.is_some() {
             "Re-check"
         } else {
             "Run doctor"
@@ -3129,7 +3163,12 @@ impl Workbench {
         {
             self.request("jarvis.doctor", json!({}), "");
         }
-        if let Some(diagnostic) = self.diagnostic.clone() {
+        doctor_checklist_ui(ui, self.doctor.as_ref());
+        if let Some(diagnostic) = self
+            .doctor
+            .as_ref()
+            .and_then(|payload| payload.parsed.clone())
+        {
             ui.horizontal_wrapped(|ui| {
                 if diagnostic.has_core_failures() {
                     ui.colored_label(
@@ -3144,8 +3183,9 @@ impl Workbench {
                 }
                 if !diagnostic.platform.is_empty() {
                     ui.small(format!(
-                        "{} / {} · qualification: {}",
-                        diagnostic.platform, diagnostic.architecture, diagnostic.qualification
+                        "{} · qualification: {}",
+                        platform_label(&diagnostic.platform, &diagnostic.architecture),
+                        qualification_label(&diagnostic.qualification)
                     ));
                 }
             });
@@ -3182,34 +3222,29 @@ impl Workbench {
             }
         } else if self.busy("jarvis.doctor") {
             ui.label("Running host readiness checks…");
-        } else {
-            ui.label("No diagnostic report yet. Click Run doctor to check host readiness.");
         }
-        egui::CollapsingHeader::new("Raw diagnostic JSON")
-            .default_open(false)
-            .show(ui, |ui| {
-                json_view(ui, &self.doctor);
-            });
         ui.separator();
-        ui.heading("Gemini credential");
-        ui.label("The backend keeps this credential in memory. Sending it clears this field; request payloads and backend stderr are never logged by this workbench.");
-        editable_text(
-            ui,
-            "Gemini API key",
-            "gemini-key",
-            &mut self.key,
-            16384,
-            true,
-        );
-        if ui
-            .add_enabled(
-                !self.key.is_empty() && !self.busy("jarvis.key.set"),
-                egui::Button::new("Set session credential"),
-            )
-            .clicked()
-        {
-            self.send_key();
-        }
+        ui.group(|ui| {
+            ui.heading("Gemini credential");
+            ui.label("The backend keeps this credential in memory. Sending it clears this field; request payloads and backend stderr are never logged by this workbench.");
+            editable_text(
+                ui,
+                "Gemini API key",
+                "gemini-key",
+                &mut self.key,
+                16384,
+                true,
+            );
+            if ui
+                .add_enabled(
+                    !self.key.is_empty() && !self.busy("jarvis.key.set"),
+                    egui::Button::new("Set session credential"),
+                )
+                .clicked()
+            {
+                self.send_key();
+            }
+        });
         ui.separator();
         ui.heading("Backend stderr (in-memory)");
         ui.label("Recent backend stderr lines are kept in a bounded in-memory ring buffer (up to 200 lines / 16 KiB) and are never written to disk.");
@@ -3368,7 +3403,7 @@ impl Workbench {
             let id = self.run_id.clone();
             self.request("jarvis.evidence.verify", json!({"run_id":id}), &id);
         }
-        json_view(ui, &self.evidence);
+        evidence_report_ui(ui, self.evidence.as_ref());
         editable_text(
             ui,
             "Export ZIP path",
@@ -3423,7 +3458,7 @@ impl Workbench {
                 Err(error) => self.error = error,
             }
         }
-        json_view(ui, &self.trace);
+        trace_summary_ui(ui, self.trace_journal.as_ref(), self.trace_replay.as_ref());
     }
 }
 
@@ -3476,6 +3511,7 @@ fn render_tree_item(
 }
 
 fn run_status(run: &RunSnapshot) -> String {
+    let phase = phase_label(&run.state.phase);
     if run.finished {
         format!(
             "{} · {}",
@@ -3484,10 +3520,757 @@ fn run_status(run: &RunSnapshot) -> String {
             } else {
                 "Finished with error"
             },
-            run.state.phase
+            phase
         )
     } else {
-        run.state.phase.clone()
+        phase
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BadgeTone {
+    Ready,
+    Error,
+    Warning,
+    Neutral,
+}
+
+fn status_badge(ui: &mut egui::Ui, text: &str, tone: BadgeTone) {
+    let (fill, fg) = match tone {
+        BadgeTone::Ready => (
+            egui::Color32::from_rgb(220, 248, 224),
+            egui::Color32::from_rgb(14, 116, 44),
+        ),
+        BadgeTone::Error => (
+            egui::Color32::from_rgb(255, 218, 214),
+            egui::Color32::from_rgb(147, 0, 10),
+        ),
+        BadgeTone::Warning => (
+            egui::Color32::from_rgb(255, 241, 204),
+            egui::Color32::from_rgb(128, 77, 0),
+        ),
+        BadgeTone::Neutral => (
+            egui::Color32::from_rgb(225, 233, 247),
+            egui::Color32::from_rgb(67, 70, 85),
+        ),
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).color(fg).strong().small());
+        });
+}
+
+fn technical_details_json(ui: &mut egui::Ui, id_salt: &str, value: &Value) {
+    egui::CollapsingHeader::new("Technical details (JSON) · 128 KiB preview limit")
+        .id_salt(id_salt)
+        .default_open(false)
+        .show(ui, |ui| {
+            json_view(ui, value);
+        });
+}
+
+fn partial_payload_fallback(ui: &mut egui::Ui, subject: &str, parse_error: Option<&str>) {
+    ui.group(|ui| {
+        ui.horizontal(|ui| {
+            ui.strong(subject);
+            status_badge(ui, "Partial summary", BadgeTone::Warning);
+        });
+        ui.label("The backend returned an unexpected payload shape. Expand Technical details (JSON) below to inspect the raw response.");
+        if let Some(err) = parse_error {
+            ui.small(format!("Decode detail: {err}"));
+        }
+    });
+}
+
+fn checklist_row(ui: &mut egui::Ui, title: &str, detail: &str, badge: &str, tone: BadgeTone) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.strong(title);
+            ui.small(detail);
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            status_badge(ui, badge, tone);
+        });
+    });
+    ui.separator();
+}
+
+fn doctor_checklist_ui(ui: &mut egui::Ui, payload: Option<&Payload<DoctorReport>>) {
+    let Some(payload) = payload else {
+        ui.group(|ui| {
+            ui.strong("Permissions & Environment");
+            ui.label("Click Run doctor to verify OS permissions, local binaries, policy engine, and Gemini credential readiness.");
+        });
+        return;
+    };
+    if let Some(report) = &payload.parsed {
+        ui.group(|ui| {
+            ui.strong("Permissions & Environment");
+            ui.separator();
+            if !report.error.is_empty() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(180, 40, 35),
+                    format!("Broker probe error: {}", report.error),
+                );
+                ui.separator();
+            }
+
+            let screen_title = if report.platform == "darwin" || report.platform.is_empty() {
+                "Screen Recording"
+            } else {
+                "Screen Capture"
+            };
+            let (screen_badge, screen_tone, screen_detail) = match &report.broker {
+                Some(probe) => {
+                    let check = probe.screen_recording_check(&report.platform);
+                    match check.state {
+                        PermissionState::Ready => ("Ready", BadgeTone::Ready, check.detail),
+                        PermissionState::ActionRequired => {
+                            ("Action Required", BadgeTone::Error, check.detail)
+                        }
+                        PermissionState::Unavailable => {
+                            ("Unavailable", BadgeTone::Neutral, check.detail)
+                        }
+                    }
+                }
+                None => (
+                    "Unavailable",
+                    BadgeTone::Warning,
+                    "Broker probe did not complete. Verify the broker binary and re-run doctor."
+                        .into(),
+                ),
+            };
+            checklist_row(ui, screen_title, &screen_detail, screen_badge, screen_tone);
+
+            let (ax_badge, ax_tone, ax_detail) = match &report.broker {
+                Some(probe) => {
+                    let check = probe.accessibility_check();
+                    match check.state {
+                        PermissionState::Ready => ("Ready", BadgeTone::Ready, check.detail),
+                        PermissionState::ActionRequired => {
+                            ("Action Required", BadgeTone::Error, check.detail)
+                        }
+                        PermissionState::Unavailable => {
+                            ("Unavailable", BadgeTone::Neutral, check.detail)
+                        }
+                    }
+                }
+                None => (
+                    "Unavailable",
+                    BadgeTone::Warning,
+                    "Broker probe did not complete. Accessibility status is unknown.".into(),
+                ),
+            };
+            checklist_row(ui, "Accessibility", &ax_detail, ax_badge, ax_tone);
+
+            let required_bins = [
+                ("broker", "Broker"),
+                ("bank", "Bank"),
+                ("verifier", "Verifier"),
+            ];
+            let mut present = Vec::new();
+            let mut missing = Vec::new();
+            for (key, label) in required_bins {
+                if report.binaries.get(key).copied().unwrap_or(false) {
+                    present.push(label);
+                } else {
+                    missing.push(label);
+                }
+            }
+            let (bin_badge, bin_tone, bin_detail) = if missing.is_empty() {
+                (
+                    "Ready",
+                    BadgeTone::Ready,
+                    "Broker, Bank, and Verifier detected.".into(),
+                )
+            } else {
+                (
+                    "Blocked",
+                    BadgeTone::Error,
+                    format!(
+                        "Missing: {}. Present: {}.",
+                        missing.join(", "),
+                        if present.is_empty() {
+                            "none".into()
+                        } else {
+                            present.join(", ")
+                        }
+                    ),
+                )
+            };
+            checklist_row(ui, "Local Binaries", &bin_detail, bin_badge, bin_tone);
+
+            let (policy_badge, policy_tone, policy_detail) = match report.gusset.as_str() {
+                "ok" => (
+                    "Ready",
+                    BadgeTone::Ready,
+                    "Embedded Rust policy engine (gusset) passed self-test.".into(),
+                ),
+                "not_linked" => (
+                    "Not Linked",
+                    BadgeTone::Neutral,
+                    "Standard build without embedded Rust policy engine.".into(),
+                ),
+                "" => (
+                    "Unknown",
+                    BadgeTone::Neutral,
+                    "Policy engine status was not reported.".into(),
+                ),
+                other => (
+                    "Blocked",
+                    BadgeTone::Error,
+                    format!("Policy engine self-test failed ({other})."),
+                ),
+            };
+            checklist_row(
+                ui,
+                "Policy Engine",
+                &policy_detail,
+                policy_badge,
+                policy_tone,
+            );
+
+            let (gemini_badge, gemini_tone, gemini_detail) = if report.gemini_configured {
+                (
+                    "Ready",
+                    BadgeTone::Ready,
+                    "Session credential is configured in backend memory.",
+                )
+            } else {
+                (
+                    "Not Configured",
+                    BadgeTone::Neutral,
+                    "Set a session key below to enable discovery.",
+                )
+            };
+            checklist_row(
+                ui,
+                "Gemini Credential",
+                gemini_detail,
+                gemini_badge,
+                gemini_tone,
+            );
+
+            let qual_badge = qualification_label(&report.qualification);
+            let qual_tone = match report.qualification.as_str() {
+                "passed" | "qualified" => BadgeTone::Ready,
+                "failed" | "blocked" => BadgeTone::Error,
+                _ => BadgeTone::Neutral,
+            };
+            let platform_text = platform_label(&report.platform, &report.architecture);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.strong("Qualification");
+                    ui.small(platform_text);
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    status_badge(ui, &qual_badge, qual_tone);
+                });
+            });
+        });
+    } else {
+        partial_payload_fallback(ui, "Diagnostics report", payload.parse_error.as_deref());
+    }
+    technical_details_json(ui, "doctor-json", &payload.raw);
+}
+
+fn promotion_history_ui(ui: &mut egui::Ui, payload: Option<&Payload<PromotionHistory>>) {
+    let Some(payload) = payload else {
+        ui.label("Select a capability from the catalog to inspect its promotion history.");
+        return;
+    };
+    if let Some(history) = &payload.parsed {
+        if history.history.is_empty() {
+            ui.label("No promotions recorded for this capability yet.");
+        } else {
+            egui::ScrollArea::horizontal()
+                .id_salt("promotion-history-scroll")
+                .show(ui, |ui| {
+                    egui::Grid::new("promotion-history-table")
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for heading in ["Revision", "Promoted at", "Actor", "SHA-256"] {
+                                ui.strong(heading);
+                            }
+                            ui.end_row();
+                            for item in &history.history {
+                                ui.label(&item.revision);
+                                ui.label(if item.promoted_at.is_empty() {
+                                    "—"
+                                } else {
+                                    item.promoted_at.as_str()
+                                });
+                                let actor = if item.promoted_by.is_empty() {
+                                    "Operator".into()
+                                } else {
+                                    actor_label(&item.promoted_by)
+                                };
+                                ui.label(actor);
+                                ui.monospace(short_sha(&item.sha256))
+                                    .on_hover_text(&item.sha256);
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
+    } else {
+        partial_payload_fallback(ui, "Promotion history", payload.parse_error.as_deref());
+    }
+    technical_details_json(ui, "promotion-history-json", &payload.raw);
+}
+
+fn discovery_status_ui(ui: &mut egui::Ui, payload: Option<&Payload<DiscoveryStatus>>) {
+    let Some(payload) = payload else {
+        ui.label("No discovery session started yet.");
+        return;
+    };
+    if let Some(status) = &payload.parsed {
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Discovery status");
+                let phase = phase_label(&status.state.phase);
+                let tone = if !status.error.is_empty() || status.state.phase == "failed" {
+                    BadgeTone::Error
+                } else if status.finished && status.state.phase == "completed" {
+                    BadgeTone::Ready
+                } else if status.finished {
+                    BadgeTone::Warning
+                } else {
+                    BadgeTone::Neutral
+                };
+                status_badge(ui, &phase, tone);
+                if status.finished {
+                    status_badge(
+                        ui,
+                        if status.error.is_empty() {
+                            "Finished"
+                        } else {
+                            "Finished with error"
+                        },
+                        if status.error.is_empty() {
+                            BadgeTone::Ready
+                        } else {
+                            BadgeTone::Error
+                        },
+                    );
+                } else {
+                    status_badge(ui, "In progress", BadgeTone::Neutral);
+                }
+            });
+            if !status.run_id.is_empty() {
+                ui.small(format!(
+                    "Run {} · epoch {} · step {}",
+                    status.run_id, status.state.epoch, status.state.step_index
+                ));
+            }
+            if !status.error.is_empty() {
+                ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &status.error);
+            }
+            if !status.state.reason.is_empty() {
+                ui.label(&status.state.reason);
+            }
+            if let Some(cap) = &status.capability
+                && !cap.id.is_empty()
+            {
+                ui.separator();
+                ui.strong(format!(
+                    "Published capability: {} / {}",
+                    cap.id, cap.revision
+                ));
+                if !cap.description.is_empty() {
+                    ui.label(&cap.description);
+                }
+            }
+        });
+    } else {
+        partial_payload_fallback(ui, "Discovery status", payload.parse_error.as_deref());
+    }
+    technical_details_json(ui, "discovery-status-json", &payload.raw);
+}
+
+fn evidence_report_ui(ui: &mut egui::Ui, payload: Option<&Payload<EvidenceReport>>) {
+    let Some(payload) = payload else {
+        ui.label("Finish a run and verify recorded evidence to inspect its acceptance report.");
+        return;
+    };
+    if let Some(report) = &payload.parsed {
+        ui.group(|ui| {
+            let verdict_text = verdict_label(&report.verdict);
+            let tone = match report.verdict.as_str() {
+                "passed" => BadgeTone::Ready,
+                "failed" => BadgeTone::Error,
+                "incomplete" => BadgeTone::Warning,
+                _ => BadgeTone::Neutral,
+            };
+            ui.horizontal(|ui| {
+                ui.strong("Acceptance verdict");
+                status_badge(ui, &verdict_text, tone);
+            });
+            if !report.run_id.is_empty() {
+                ui.small(format!(
+                    "Run {} · Contract {} · Bundle {}",
+                    report.run_id,
+                    short_sha(&report.contract_sha256),
+                    short_sha(&report.bundle_sha256)
+                ));
+            }
+            if !report.issues.is_empty() {
+                ui.separator();
+                ui.strong("Issues");
+                for issue in &report.issues {
+                    ui.horizontal(|ui| {
+                        status_badge(ui, &verdict_label(&issue.verdict), BadgeTone::Error);
+                        ui.label(&issue.code);
+                    });
+                }
+            }
+            if !report.criteria.is_empty() {
+                ui.separator();
+                ui.strong("Criteria");
+                egui::ScrollArea::horizontal()
+                    .id_salt("evidence-criteria-scroll")
+                    .show(ui, |ui| {
+                        egui::Grid::new("evidence-criteria-table")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for heading in ["Criterion", "Required", "Verdict", "Reason"] {
+                                    ui.strong(heading);
+                                }
+                                ui.end_row();
+                                for criterion in &report.criteria {
+                                    ui.label(&criterion.id);
+                                    ui.label(if criterion.required { "Yes" } else { "No" });
+                                    let c_tone = match criterion.verdict.as_str() {
+                                        "passed" => BadgeTone::Ready,
+                                        "failed" => BadgeTone::Error,
+                                        "incomplete" => BadgeTone::Warning,
+                                        _ => BadgeTone::Neutral,
+                                    };
+                                    status_badge(ui, &verdict_label(&criterion.verdict), c_tone);
+                                    ui.label(if criterion.reason.is_empty() {
+                                        "—"
+                                    } else {
+                                        criterion.reason.as_str()
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+        });
+    } else {
+        partial_payload_fallback(ui, "Acceptance evidence", payload.parse_error.as_deref());
+    }
+    technical_details_json(ui, "evidence-report-json", &payload.raw);
+}
+
+fn state_summary_rows(ui: &mut egui::Ui, label: &str, state: &State) {
+    ui.strong(label);
+    ui.small(format!(
+        "Phase: {} · Epoch: {} · Event: {} · Step: {}",
+        phase_label(&state.phase),
+        state.epoch,
+        state.sequence,
+        state.step_index
+    ));
+    if !state.reason.is_empty() {
+        ui.label(format!("Reason: {}", state.reason));
+    }
+    if let Some(outputs) = &state.outputs
+        && !outputs.is_empty()
+    {
+        for (k, v) in outputs {
+            ui.label(format!("{k}: {}", typed_value_summary(v)));
+        }
+    }
+}
+
+fn trace_summary_ui(
+    ui: &mut egui::Ui,
+    journal: Option<&Payload<TraceJournal>>,
+    replay: Option<&Payload<TraceReplay>>,
+) {
+    if journal.is_none() && replay.is_none() {
+        ui.label("Load an offline trace or replay it against a compiled capability to compare reconstructed state.");
+        return;
+    }
+    if let Some(payload) = journal {
+        if let Some(data) = &payload.parsed {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Recorded offline trace");
+                    status_badge(
+                        ui,
+                        &phase_label(&data.state.phase),
+                        if data.error.is_empty() && data.state.phase == "completed" {
+                            BadgeTone::Ready
+                        } else if !data.error.is_empty() {
+                            BadgeTone::Error
+                        } else {
+                            BadgeTone::Neutral
+                        },
+                    );
+                });
+                ui.small(format!("{} recorded event(s)", data.events.len()));
+                if !data.error.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(180, 40, 35), &data.error);
+                }
+                state_summary_rows(ui, "Initial state", &data.initial);
+                ui.separator();
+                state_summary_rows(ui, "Recorded final state", &data.state);
+            });
+        } else {
+            partial_payload_fallback(ui, "Offline trace", payload.parse_error.as_deref());
+        }
+        technical_details_json(ui, "trace-journal-json", &payload.raw);
+    }
+    if let Some(payload) = replay {
+        if let Some(data) = &payload.parsed {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Offline replay result");
+                    status_badge(
+                        ui,
+                        &phase_label(&data.state.phase),
+                        if data.state.phase == "completed" {
+                            BadgeTone::Ready
+                        } else {
+                            BadgeTone::Neutral
+                        },
+                    );
+                });
+                state_summary_rows(ui, "Reconstructed final state", &data.state);
+                if let Some(recorded) = journal.and_then(|j| j.parsed.as_ref()) {
+                    ui.separator();
+                    ui.strong("Replay state comparison");
+                    egui::Grid::new("replay-comparison-table")
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for heading in ["Field", "Recorded", "Replayed", "Match"] {
+                                ui.strong(heading);
+                            }
+                            ui.end_row();
+                            let rows = [
+                                (
+                                    "Phase",
+                                    phase_label(&recorded.state.phase),
+                                    phase_label(&data.state.phase),
+                                    recorded.state.phase == data.state.phase,
+                                ),
+                                (
+                                    "Epoch",
+                                    recorded.state.epoch.to_string(),
+                                    data.state.epoch.to_string(),
+                                    recorded.state.epoch == data.state.epoch,
+                                ),
+                                (
+                                    "Event sequence",
+                                    recorded.state.sequence.to_string(),
+                                    data.state.sequence.to_string(),
+                                    recorded.state.sequence == data.state.sequence,
+                                ),
+                                (
+                                    "Step index",
+                                    recorded.state.step_index.to_string(),
+                                    data.state.step_index.to_string(),
+                                    recorded.state.step_index == data.state.step_index,
+                                ),
+                            ];
+                            for (field, rec, rep, matched) in rows {
+                                ui.label(field);
+                                ui.label(rec);
+                                ui.label(rep);
+                                status_badge(
+                                    ui,
+                                    if matched { "Match" } else { "Differs" },
+                                    if matched {
+                                        BadgeTone::Ready
+                                    } else {
+                                        BadgeTone::Error
+                                    },
+                                );
+                                ui.end_row();
+                            }
+                        });
+                }
+            });
+        } else {
+            partial_payload_fallback(ui, "Offline replay", payload.parse_error.as_deref());
+        }
+        technical_details_json(ui, "trace-replay-json", &payload.raw);
+    }
+}
+
+fn reconciliation_ui(ui: &mut egui::Ui, reconciliation: &Reconciliation) {
+    ui.group(|ui| {
+        ui.horizontal(|ui| {
+            ui.strong("Reconciliation summary");
+            status_badge(
+                ui,
+                &verdict_label(&reconciliation.status),
+                if reconciliation.status == "observed" {
+                    BadgeTone::Warning
+                } else {
+                    BadgeTone::Error
+                },
+            );
+            status_badge(
+                ui,
+                &format!("Acceptance: {}", verdict_label(&reconciliation.acceptance)),
+                BadgeTone::Error,
+            );
+        });
+        ui.small(format!(
+            "Action {} · Epoch {} · Observation {}",
+            reconciliation.action_id,
+            reconciliation.epoch,
+            if reconciliation.observation_id.is_empty() {
+                "—"
+            } else {
+                reconciliation.observation_id.as_str()
+            }
+        ));
+        if !reconciliation.reason.is_empty() {
+            ui.label(&reconciliation.reason);
+        }
+        if !reconciliation.observed_facts.is_empty() {
+            ui.separator();
+            egui::Grid::new("reconciliation-facts")
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong("Observed fact");
+                    ui.strong("Value");
+                    ui.end_row();
+                    for (key, value) in &reconciliation.observed_facts {
+                        ui.label(key);
+                        ui.label(typed_value_summary(value));
+                        ui.end_row();
+                    }
+                });
+        }
+    });
+    if let Ok(value) = serde_json::to_value(reconciliation) {
+        technical_details_json(ui, "reconciliation-json", &value);
+    }
+}
+
+fn typed_outputs_ui(ui: &mut egui::Ui, outputs: &BTreeMap<String, Value>) {
+    if outputs.is_empty() {
+        ui.label("No outputs recorded.");
+        return;
+    }
+    egui::Grid::new("typed-outputs-table")
+        .striped(true)
+        .show(ui, |ui| {
+            ui.strong("Output");
+            ui.strong("Value");
+            ui.end_row();
+            for (name, value) in outputs {
+                ui.label(name);
+                ui.label(typed_value_summary(value));
+                ui.end_row();
+            }
+        });
+    if let Ok(value) = serde_json::to_value(outputs) {
+        technical_details_json(ui, "typed-outputs-json", &value);
+    }
+}
+
+fn selector_summary_ui(ui: &mut egui::Ui, selector: &Value, id_salt: &str) {
+    if let Some(obj) = selector.as_object() {
+        let mut details = Vec::new();
+        for (key, label) in [
+            ("role", "Role"),
+            ("name", "Name"),
+            ("identifier", "Identifier"),
+            ("ancestor", "Ancestor"),
+            ("stability", "Stability"),
+        ] {
+            if let Some(val) = obj.get(key).and_then(Value::as_str)
+                && !val.is_empty()
+            {
+                details.push(format!("{label}: {val}"));
+            }
+        }
+        if let Some(visual) = obj.get("visual").and_then(Value::as_object) {
+            if let Some(sha) = visual.get("sha256").and_then(Value::as_str) {
+                details.push(format!("Template: {}", short_sha(sha)));
+            }
+            if let (Some(w), Some(h)) = (
+                visual.get("width").and_then(Value::as_u64),
+                visual.get("height").and_then(Value::as_u64),
+            ) {
+                details.push(format!("Size: {w}×{h} px"));
+            }
+        }
+        if !details.is_empty() {
+            ui.label(details.join(" · "));
+        }
+    }
+    technical_details_json(ui, id_salt, selector);
+}
+
+fn visual_match_summary_ui(ui: &mut egui::Ui, visual: &VisualMatch) {
+    ui.group(|ui| {
+        ui.strong(format!("Target {}", visual.target_id));
+        ui.small(format!(
+            "Matched crop x={} y={} {}×{} px · Template {} · Frame {}",
+            visual.matched.x,
+            visual.matched.y,
+            visual.matched.width,
+            visual.matched.height,
+            short_sha(&visual.anchor_sha256),
+            short_sha(&visual.frame_sha256)
+        ));
+    });
+    if let Ok(value) = serde_json::to_value(visual) {
+        technical_details_json(ui, "visual-match-json", &value);
+    }
+}
+
+fn selected_record_summary_ui(ui: &mut egui::Ui, record: &Record) {
+    ui.group(|ui| {
+        ui.horizontal(|ui| {
+            ui.strong(record_kind_label(&record.kind));
+            let stage = record_stage_label(&record.stage);
+            if !stage.is_empty() {
+                status_badge(ui, &stage, BadgeTone::Neutral);
+            }
+            status_badge(ui, &actor_label(&record.actor), BadgeTone::Neutral);
+        });
+        ui.small(format!(
+            "Epoch {} · Action {}",
+            record.epoch,
+            if record.action_id.is_empty() {
+                "—"
+            } else {
+                record.action_id.as_str()
+            }
+        ));
+        if !record.reason.is_empty() {
+            ui.colored_label(
+                egui::Color32::from_rgb(180, 40, 35),
+                format!("Refusal / reason: {}", record.reason),
+            );
+        }
+        if let Some(obs) = &record.observation {
+            ui.small(format!(
+                "Observation {} · Window: {} · {}",
+                obs.observation_id,
+                obs.window.title,
+                if obs.complete {
+                    "Complete"
+                } else {
+                    "Incomplete"
+                }
+            ));
+        }
+    });
+    if let Ok(value) = serde_json::to_value(record) {
+        technical_details_json(ui, "selected-record-json", &value);
     }
 }
 
@@ -3530,7 +4313,7 @@ impl eframe::App for Workbench {
 mod tests {
     use super::{Pending, TIMELINE_PAGE_SIZE, Tab, TimelineFilter, Workbench};
     use crate::editor::Document;
-    use crate::model::{Capability, Input, Observation, Parameter, RunSnapshot};
+    use crate::model::{Capability, Input, Observation, Parameter, Payload, RunSnapshot};
     use crate::picker::{hit_test_pixel, parent_ancestor_name};
     use crate::transport::{ApiError, Backend, Message, Response};
     use eframe::egui::{self, accesskit::Role};
@@ -4079,7 +4862,7 @@ mod tests {
         let harness = harness(app);
         assert!(
             harness
-                .query_by_label("Finished with error · admitted")
+                .query_by_label("Finished with error · Admitted")
                 .is_some()
         );
     }
@@ -4090,7 +4873,7 @@ mod tests {
         app.tab = Tab::Run;
         app.run_id = "run-1".into();
         app.run = Some(snapshot());
-        app.doctor = json!({"qualification":"old_result"});
+        app.doctor = Some(Payload::from_value(json!({"qualification":"old_result"})));
         assert!(
             app.resolve_job(
                 pending("jarvis.doctor", ""),
@@ -4099,8 +4882,9 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        assert!(app.doctor.is_null());
+        assert!(app.doctor.is_none());
         assert!(app.busy("jarvis.doctor"));
+        assert_eq!(app.notice, "Diagnostics check · pending");
         let mut harness = harness(app);
         assert!(
             input.try_recv().is_err(),
@@ -4113,13 +4897,29 @@ mod tests {
         let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
         assert_eq!(request["op"], "jarvis.run.control");
         assert_eq!(request["params"]["control"]["observation_id"], "obs-14");
-        assert!(harness.state().doctor.is_null());
+        assert!(harness.state().doctor.is_none());
         let result = harness.state_mut().resolve_job(pending("jarvis.job.get", "job-1"), json!({"job_id":"job-1","operation":"jarvis.doctor","status":"succeeded","result":{"qualification":"not_tested"}})).unwrap().unwrap();
         harness
             .state_mut()
             .apply_result(&result.0, result.1)
             .unwrap();
-        assert_eq!(harness.state().doctor["qualification"], "not_tested");
+        assert_eq!(
+            harness.state().doctor.as_ref().unwrap().raw["qualification"],
+            "not_tested"
+        );
+        assert_eq!(
+            harness
+                .state()
+                .doctor
+                .as_ref()
+                .unwrap()
+                .parsed
+                .as_ref()
+                .unwrap()
+                .qualification,
+            "not_tested"
+        );
+        assert_eq!(harness.state().notice, "Diagnostics check completed.");
         assert!(!harness.state().busy("jarvis.doctor"));
     }
 
@@ -4142,8 +4942,8 @@ mod tests {
                 app.resolve_job(pending("jarvis.job.get", "job-1"), payload)
                     .is_err()
             );
-            assert!(app.doctor.is_null());
-            assert!(app.evidence.is_null());
+            assert!(app.doctor.is_none());
+            assert!(app.evidence.is_none());
         }
     }
 
@@ -4159,7 +4959,7 @@ mod tests {
         app.run_id = "run-2".into();
         let result = app.resolve_job(pending("jarvis.job.get", "job-1"), json!({"job_id":"job-1","operation":"jarvis.evidence.verify","status":"succeeded","result":{"verdict":"passed"}})).unwrap().unwrap();
         assert!(app.apply_result(&result.0, result.1).is_err());
-        assert!(app.evidence.is_null());
+        assert!(app.evidence.is_none());
     }
 
     #[test]
@@ -4390,7 +5190,7 @@ mod tests {
                 app.apply_result(&pending("jarvis.run.control", "run-1"), json!({}))
                     .unwrap();
             }
-            assert_eq!(app.notice, "Coordinator state: Finished · cancelled");
+            assert_eq!(app.notice, "Coordinator state: Finished · Cancelled");
         }
     }
 
@@ -4763,10 +5563,10 @@ mod tests {
         app.texture = Some(("obs-14".into(), tex));
         app.image_error = "old image error".into();
         app.control_pending = Some((3, 14, "obs-14".into()));
-        app.evidence = json!({"verdict": "passed"});
-        app.doctor = json!({"ok": true});
+        app.evidence = Some(Payload::from_value(json!({"verdict": "passed"})));
+        app.doctor = Some(Payload::from_value(json!({"ok": true})));
         app.discovery_id = "disc-1".into();
-        app.discovery = json!({"status": "running"});
+        app.discovery = Some(Payload::from_value(json!({"state": "running"})));
         app.discovery_finished = false;
 
         let mut harness = harness(app);
@@ -4788,10 +5588,10 @@ mod tests {
         assert!(state.texture.is_none());
         assert!(state.image_error.is_empty());
         assert!(state.control_pending.is_none());
-        assert!(state.evidence.is_null());
-        assert!(state.doctor.is_null());
+        assert!(state.evidence.is_none());
+        assert!(state.doctor.is_none());
         assert!(state.discovery_id.is_empty());
-        assert!(state.discovery.is_null());
+        assert!(state.discovery.is_none());
         assert!(state.discovery_finished);
     }
 
@@ -4880,7 +5680,11 @@ mod tests {
                 .query_by_label("Remediation: Open System Settings > Privacy & Security > Accessibility and enable JarvisWorkbench.app.")
                 .is_some()
         );
-        assert!(harness.query_by_label("Raw diagnostic JSON").is_some());
+        assert!(
+            harness
+                .query_by_label("Technical details (JSON) · 128 KiB preview limit")
+                .is_some()
+        );
     }
 
     #[test]
@@ -5030,7 +5834,7 @@ mod tests {
             .click();
         harness.run_steps(2);
         harness
-            .get_by_label("2 · control_refused · act-2 · epoch 3 · approval stale")
+            .get_by_label("2 · Control refused · act-2 · epoch 3 · approval stale")
             .click();
         harness.run_steps(2);
 
@@ -5214,7 +6018,7 @@ mod tests {
         harness.run_steps(2);
 
         harness
-            .get_by_label("1 · action after · act-1 · worker · epoch 3")
+            .get_by_label("1 · Action · After · act-1 · Worker · epoch 3")
             .click();
         harness.run_steps(2);
         let first: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
@@ -5223,11 +6027,11 @@ mod tests {
 
         // Rapidly click obs-2 then obs-3 while obs-1 is still pending.
         harness
-            .get_by_label("2 · action after · act-2 · worker · epoch 3")
+            .get_by_label("2 · Action · After · act-2 · Worker · epoch 3")
             .click();
         harness.run_steps(2);
         harness
-            .get_by_label("3 · action after · act-3 · worker · epoch 3")
+            .get_by_label("3 · Action · After · act-3 · Worker · epoch 3")
             .click();
         harness.run_steps(2);
 
@@ -5301,7 +6105,7 @@ mod tests {
         harness.run_steps(2);
 
         harness
-            .get_by_label("1 · action after · act-1 · worker · epoch 3")
+            .get_by_label("1 · Action · After · act-1 · Worker · epoch 3")
             .click();
         harness.run_steps(2);
         let first: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
@@ -5324,7 +6128,7 @@ mod tests {
 
         // Selecting obs-2 keeps obs-1 visible while loading obs-2.
         harness
-            .get_by_label("2 · action after · act-2 · worker · epoch 3")
+            .get_by_label("2 · Action · After · act-2 · Worker · epoch 3")
             .click();
         harness.run_steps(2);
         let _second: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
@@ -5344,7 +6148,7 @@ mod tests {
 
         // Selecting a record with no observation clears the frame and loading indicator.
         harness
-            .get_by_label("3 · action after · act-3 · worker · epoch 3")
+            .get_by_label("3 · Action · After · act-3 · Worker · epoch 3")
             .click();
         harness.run_steps(2);
         assert!(harness.state().displayed_observation.is_none());
@@ -5509,5 +6313,257 @@ mod tests {
             input.try_recv().is_err(),
             "receiving latest capture must not auto-approve"
         );
+    }
+
+    #[test]
+    fn diagnostics_checklist_renders_permissions_and_collapsed_json() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Diagnostics;
+        app.apply_result(
+            &pending("jarvis.doctor", ""),
+            json!({
+                "platform": "darwin",
+                "architecture": "arm64",
+                "binaries": {"broker": true, "bank": true, "verifier": true},
+                "gusset": "not_linked",
+                "gemini_configured": false,
+                "qualification": "not_tested",
+                "broker": {
+                    "screen_recording": {"state": "denied"},
+                    "accessibility": {"state": "denied"}
+                },
+                "future_additive_field": {"nested": true}
+            }),
+        )
+        .unwrap();
+        let harness = harness(app);
+        assert!(
+            harness
+                .query_by_label("Permissions & Environment")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Screen Recording").is_some());
+        assert!(harness.query_by_label("Accessibility").is_some());
+        assert!(harness.query_by_label("Local Binaries").is_some());
+        assert!(harness.query_by_label("Policy Engine").is_some());
+        assert!(harness.query_by_label("Gemini Credential").is_some());
+        assert!(harness.query_by_label("Qualification").is_some());
+        assert!(harness.query_by_label("macOS arm64").is_some());
+        assert!(harness.query_by_label("Not Linked").is_some());
+        assert!(harness.query_by_label("Not Configured").is_some());
+        assert!(harness.query_by_label("Not Tested").is_some());
+        assert!(
+            harness
+                .query_by_label("Technical details (JSON) · 128 KiB preview limit")
+                .is_some()
+        );
+        // Raw JSON must stay collapsed by default.
+        assert!(
+            harness
+                .query_by_label_contains("future_additive_field")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unsupported_op_and_active_jobs_never_show_raw_rpc_names() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Diagnostics;
+        assert!(!app.request("jarvis.evidence.verify", json!({}), ""));
+        assert!(!app.error.contains("jarvis."));
+        assert!(app.error.contains("Evidence verification"));
+        app.error.clear();
+        app.resolve_job(
+            pending("jarvis.doctor", ""),
+            json!({"job_id":"job-1","status":"pending"}),
+        )
+        .unwrap();
+        let harness = harness(app);
+        assert!(
+            harness
+                .query_all_by_label("Diagnostics check · pending")
+                .next()
+                .is_some()
+        );
+        assert!(harness.query_by_label_contains("jarvis.doctor").is_none());
+    }
+
+    #[test]
+    fn catalog_discovery_evidence_and_trace_render_structured_views() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Catalog;
+        app.apply_result(
+            &pending("jarvis.catalog.history", "balance"),
+            json!({
+                "history": [{
+                    "id": "balance",
+                    "revision": "rev-3",
+                    "sha256": "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+                    "promoted_at": "2026-09-09T12:00:00Z",
+                    "promoted_by": "",
+                    "extra_field": 1
+                }]
+            }),
+        )
+        .unwrap();
+        let mut harness = harness(app);
+        assert!(harness.query_by_label("rev-3").is_some());
+        assert!(harness.query_by_label("Operator").is_some());
+        assert!(harness.query_by_label("abcdef123456").is_some());
+
+        harness.state_mut().tab = Tab::Discovery;
+        harness
+            .state_mut()
+            .apply_result(
+                &pending("jarvis.discovery.get", "disc-1"),
+                json!({
+                    "run_id": "disc-1",
+                    "finished": true,
+                    "state": {"phase": "completed", "epoch": 2, "step_index": 3},
+                    "capability": {"id": "balance", "revision": "rev-4", "description": "Check member balance"}
+                }),
+            )
+            .unwrap();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Discovery status").is_some());
+        assert!(harness.query_by_label("Completed").is_some());
+        assert!(
+            harness
+                .query_by_label("Published capability: balance / rev-4")
+                .is_some()
+        );
+
+        harness.state_mut().tab = Tab::Evidence;
+        harness.state_mut().run_id = "run-1".into();
+        harness
+            .state_mut()
+            .apply_result(
+                &pending("jarvis.evidence.verify", "run-1"),
+                json!({
+                    "ok": true,
+                    "evidence_schema_version": 1,
+                    "verdict": "passed",
+                    "run_id": "run-1",
+                    "contract_sha256": "1111111111112222",
+                    "bundle_sha256": "3333333333334444",
+                    "criteria": [{"id": "balance_matches", "required": true, "verdict": "passed", "reason": "exact match"}],
+                    "issues": null
+                }),
+            )
+            .unwrap();
+        harness
+            .state_mut()
+            .apply_result(
+                &pending("jarvis.trace.load", ""),
+                json!({
+                    "initial": {"phase": "admitted", "epoch": 1, "sequence": 0, "step_index": 0},
+                    "state": {"phase": "completed", "epoch": 1, "sequence": 4, "step_index": 2},
+                    "events": [{"kind": "observed"}]
+                }),
+            )
+            .unwrap();
+        harness
+            .state_mut()
+            .apply_result(
+                &pending("jarvis.trace.replay", ""),
+                json!({
+                    "state": {"phase": "completed", "epoch": 1, "sequence": 4, "step_index": 2}
+                }),
+            )
+            .unwrap();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Acceptance verdict").is_some());
+        assert!(harness.query_by_label("balance_matches").is_some());
+        assert!(harness.query_by_label("Replay state comparison").is_some());
+        assert!(harness.query_all_by_label("Match").count() >= 4);
+    }
+
+    #[test]
+    fn unexpected_backend_payload_falls_back_to_partial_summary_and_keeps_raw_json() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Diagnostics;
+        app.apply_result(&pending("jarvis.doctor", ""), json!(["unexpected-array"]))
+            .unwrap();
+        assert!(app.doctor.as_ref().unwrap().parsed.is_none());
+        let harness = harness(app);
+        assert!(harness.query_by_label("Partial summary").is_some());
+        assert!(
+            harness
+                .query_by_label("Technical details (JSON) · 128 KiB preview limit")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn run_tab_never_shows_raw_snake_case_phases_or_timeline_tokens() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.apply_result(
+            &pending("jarvis.run.list", ""),
+            json!({
+                "runs": [{
+                    "run_id": "run-1",
+                    "started_at": "2026-09-09T00:00:00Z",
+                    "state": {"session_id": "desktop-1", "epoch": 3, "phase": "awaiting_approval"},
+                    "finished": false,
+                    "evidence_dir": "evidence/run-1"
+                }],
+                "total_runs": 1,
+                "truncated": false,
+                "desktop_owner": "run-1"
+            }),
+        )
+        .unwrap();
+        app.apply_result(
+            &pending("jarvis.run.get", "run-1"),
+            json!({
+                "run_id": "run-1",
+                "state": {
+                    "run_id": "run-1",
+                    "session_id": "desktop-1",
+                    "epoch": 3,
+                    "sequence": 15,
+                    "phase": "outcome_unknown",
+                    "capability_sha256": "abc",
+                    "step_index": 0
+                },
+                "finished": true,
+                "total_records": 1,
+                "records": [{
+                    "kind": "control_refused",
+                    "stage": "outcome_reconciliation",
+                    "action_id": "run-1:confirm",
+                    "actor": "model_recovery",
+                    "epoch": 3,
+                    "reason": "Action already fenced"
+                }]
+            }),
+        )
+        .unwrap();
+        app.selected_record = Some(0);
+        let harness = harness(app);
+        assert!(
+            harness
+                .query_by_label_contains("awaiting_approval")
+                .is_none()
+        );
+        assert!(harness.query_by_label_contains("outcome_unknown").is_none());
+        assert!(harness.query_by_label_contains("control_refused").is_none());
+        assert!(harness.query_by_label_contains("model_recovery").is_none());
+        assert!(
+            harness
+                .query_all_by_label_contains("Awaiting approval")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("Outcome unknown")
+                .next()
+                .is_some()
+        );
+        assert!(harness.query_by_label("Control refused").is_some());
+        assert!(harness.query_by_label("Assisted recovery").is_some());
     }
 }
