@@ -24,57 +24,12 @@ pub struct Parameter {
 }
 
 #[derive(Clone, Deserialize)]
-pub struct OutputDecl {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub currency: String,
-    #[serde(default)]
-    pub description: String,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct OutcomeDef {
-    pub id: String,
-    pub kind: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub outputs: Vec<String>,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct Recovery {
-    pub id: String,
-    pub when: RecoveryWhen,
-    pub action: RecoveryAction,
-    pub max: u32,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct RecoveryWhen {
-    pub target: String,
-    #[serde(default)]
-    pub predicate: Value,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct RecoveryAction {
-    pub kind: String,
-    pub target: String,
-}
-
-#[derive(Clone, Deserialize)]
 pub struct Step {
-    pub id: String,
     pub kind: String,
     #[serde(default)]
     pub target: String,
     #[serde(default)]
     pub effect: String,
-    #[serde(default)]
-    pub outcome: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -82,15 +37,8 @@ pub struct Capability {
     pub schema_version: u32,
     pub id: String,
     pub revision: String,
-    pub description: String,
     #[serde(default, deserialize_with = "null_vec")]
     pub parameters: Vec<Parameter>,
-    #[serde(default, deserialize_with = "null_vec")]
-    pub outputs: Vec<OutputDecl>,
-    #[serde(default, deserialize_with = "null_vec")]
-    pub outcomes: Vec<OutcomeDef>,
-    #[serde(default, deserialize_with = "null_vec")]
-    pub recoveries: Vec<Recovery>,
     #[serde(default, deserialize_with = "null_vec")]
     pub steps: Vec<Step>,
     #[serde(default, deserialize_with = "null_map")]
@@ -101,19 +49,7 @@ pub struct Capability {
 pub struct ApprovalSelector {
     pub visual: Option<VisualAnchor>,
     #[serde(default)]
-    pub role: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub identifier: String,
-    #[serde(default)]
-    pub ancestor: String,
-    #[serde(default)]
     pub strategies: Vec<ApprovalSelector>,
-    #[serde(default)]
-    pub rationale: String,
-    #[serde(default)]
-    pub stability: String,
 }
 
 impl ApprovalSelector {
@@ -144,7 +80,6 @@ pub struct WorkflowObservation {
     pub matches: u32,
     pub complete: bool,
     pub actionable: bool,
-    pub reason: String,
     pub visual: Option<VisualMatch>,
 }
 
