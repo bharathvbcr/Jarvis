@@ -153,11 +153,8 @@ func (a *App) Configure(r *serve.Router) error {
 				Canceled bool `json:"canceled"`
 			}{err == nil}, err
 		}),
-		"jarvis.run.get": handler(func(_ context.Context, p struct {
-			RunID         string `json:"run_id"`
-			CursorRecords int    `json:"cursor_records,omitempty"`
-		}) (RunView, error) {
-			return a.GetSince(p.RunID, p.CursorRecords)
+		"jarvis.run.get": handler(func(_ context.Context, p RunQuery) (RunView, error) {
+			return a.QueryRun(p)
 		}),
 		"jarvis.run.control": handler(func(ctx context.Context, p struct {
 			RunID   string           `json:"run_id"`

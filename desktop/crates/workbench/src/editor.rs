@@ -247,6 +247,79 @@ impl Document {
         );
         Ok(())
     }
+
+    pub fn insert_semantic_target(
+        &mut self,
+        key: &str,
+        role: &str,
+        name: &str,
+        identifier: &str,
+        ancestor: &str,
+    ) -> Result<(), String> {
+        if key.is_empty()
+            || key.len() > 96
+            || self.targets.contains_key(key)
+            || self.targets.len() >= 128
+        {
+            return Err(
+                "Choose a new target key of at most 96 characters; the target limit is 128.".into(),
+            );
+        }
+        let role = role.trim();
+        let name = name.trim();
+        let identifier = identifier.trim();
+        let ancestor = ancestor.trim();
+        if role.is_empty() && name.is_empty() && identifier.is_empty() {
+            return Err(
+                "Picked node has no role, name, or identifier for a semantic target.".into(),
+            );
+        }
+        let stability = if !identifier.is_empty() {
+            "identifier"
+        } else {
+            "semantic"
+        };
+        self.targets.insert(
+            key.into(),
+            Target {
+                strategies: vec![Strategy {
+                    role: role.into(),
+                    name: name.into(),
+                    identifier: identifier.into(),
+                    ancestor: ancestor.into(),
+                    ..Default::default()
+                }],
+                rationale: "Picked from captured frame".into(),
+                stability: stability.into(),
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+
+    pub fn rename_target(&mut self, old: &str, new: &str) -> Result<(), String> {
+        if new.is_empty() || new.len() > 96 || self.targets.contains_key(new) {
+            return Err("Target keys must be unique, nonempty, and at most 96 characters.".into());
+        }
+        let Some(target) = self.targets.remove(old) else {
+            return Err("Target to rename does not exist.".into());
+        };
+        self.targets.insert(new.into(), target);
+        for step in &mut self.steps {
+            if step.target == old {
+                step.target = new.into();
+            }
+        }
+        for recovery in &mut self.recoveries {
+            if recovery.when.target == old {
+                recovery.when.target = new.into();
+            }
+            if recovery.action.target == old {
+                recovery.action.target = new.into();
+            }
+        }
+        Ok(())
+    }
     /// Only call for source that the canonical compiler has accepted. This
     /// parser is a lossless form adapter, not another compiler.
     pub fn from_compiled_source(source: &str) -> Result<Self, String> {
@@ -360,7 +433,7 @@ impl Document {
                         let mut name = ui.data(|data| data.get_temp::<String>(draft_id)).unwrap_or_else(|| key.clone());
                         field(ui, "Target key", &mut name, 96);
                         ui.data_mut(|data| data.insert_temp(draft_id, name.clone()));
-                        if name != key && ui.button("Apply target rename and update step references").clicked() { rename = Some((key.clone(), name)); }
+                        if name != key && ui.button("Apply target rename and update step/recovery references").clicked() { rename = Some((key.clone(), name)); }
                         if let Some(visual) = &mut target.visual {
                             ui.label("Visual anchor · exact pixels · human approval required");
                             ui.small(format!("Template {} · {}×{} pixels; frame {}×{}; scale {}", visual.sha256, visual.width, visual.height, visual.frame_width, visual.frame_height, visual.scale));
@@ -423,13 +496,10 @@ impl Document {
                 });
             }
             if let Some(key) = remove { self.targets.remove(&key); }
-            if let Some((old, new)) = rename {
-                if new.is_empty() || self.targets.contains_key(&new) {
-                    ui.colored_label(egui::Color32::RED, "Target keys must be unique and nonempty.");
-                } else if let Some(target) = self.targets.remove(&old) {
-                    self.targets.insert(new.clone(), target);
-                    for step in &mut self.steps { if step.target == old { step.target = new.clone(); } }
-                }
+            if let Some((old, new)) = rename
+                && let Err(error) = self.rename_target(&old, &new)
+            {
+                ui.colored_label(egui::Color32::RED, error);
             }
             if ui.add_enabled(self.targets.len() < 128, egui::Button::new("Add semantic target")).clicked() {
                 self.targets.insert(
@@ -925,5 +995,63 @@ mod tests {
                 .unwrap()
                 .contains("unknown field")
         );
+    }
+
+    #[test]
+    fn insert_semantic_target_populates_strategy_and_enforces_limits() {
+        let mut doc =
+            Document::from_compiled_source(include_str!("../../../../examples/balance.json"))
+                .unwrap();
+        doc.insert_semantic_target(
+            "submit_btn",
+            "button",
+            "Submit",
+            "btn-submit",
+            "Lookup Form",
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&doc.source().unwrap()).unwrap();
+        let target = &value["targets"]["submit_btn"];
+        assert_eq!(target["stability"], "identifier");
+        assert_eq!(target["strategies"][0]["role"], "button");
+        assert_eq!(target["strategies"][0]["name"], "Submit");
+        assert_eq!(target["strategies"][0]["identifier"], "btn-submit");
+        assert_eq!(target["strategies"][0]["ancestor"], "Lookup Form");
+
+        // Duplicate key is rejected.
+        assert!(
+            doc.insert_semantic_target("submit_btn", "button", "Submit", "", "")
+                .is_err()
+        );
+        // Empty semantic attributes are rejected.
+        assert!(
+            doc.insert_semantic_target("empty_attr", "", "", "", "")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rename_target_propagates_across_steps_and_recoveries() {
+        let mut doc =
+            Document::from_compiled_source(include_str!("../../../../examples/balance.json"))
+                .unwrap();
+        // In balance.json: "search" is referenced in steps[1].target and recoveries[0].when.target;
+        // "dismiss" is referenced in recoveries[0].action.target.
+        doc.rename_target("search", "lookup_btn").unwrap();
+        doc.rename_target("dismiss", "close_overlay").unwrap();
+
+        let value: serde_json::Value = serde_json::from_str(&doc.source().unwrap()).unwrap();
+        assert!(value["targets"].get("search").is_none());
+        assert!(value["targets"].get("lookup_btn").is_some());
+        assert!(value["targets"].get("dismiss").is_none());
+        assert!(value["targets"].get("close_overlay").is_some());
+        assert_eq!(value["steps"][1]["target"], "lookup_btn");
+        assert_eq!(value["recoveries"][0]["when"]["target"], "lookup_btn");
+        assert_eq!(value["recoveries"][0]["action"]["target"], "close_overlay");
+
+        // Duplicate or empty rename is rejected without losing existing target.
+        assert!(doc.rename_target("lookup_btn", "balance").is_err());
+        assert!(doc.rename_target("lookup_btn", "").is_err());
+        assert!(doc.targets.contains_key("lookup_btn"));
     }
 }

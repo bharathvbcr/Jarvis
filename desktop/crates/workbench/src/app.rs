@@ -1,13 +1,18 @@
 use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor, rect_ui};
 use crate::model::{
-    Action, Capability, Control, Diagnostic, Entry, Input, InputsProfile, Observation, Record,
-    RunList, RunSnapshot, revision_diff,
+    Action, Capability, Control, Diagnostic, Entry, Input, InputsProfile, Node, Observation,
+    Record, RunList, RunSnapshot, revision_diff,
+};
+use crate::picker::{
+    TreeItem, build_tree, filter_tree, has_overlay_geometry, hit_test_pixel, node_pixel_box,
+    parent_ancestor_name, pixel_box_to_screen_rect, screen_pos_to_pixel, suggest_target_key,
+    tree_contains_node_id,
 };
 use crate::transport::{Backend, Frame, MAX_PENDING, Message, Request, Response};
 use eframe::egui;
 use jarvis_desktop_ui::editable_text;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
@@ -48,6 +53,42 @@ fn classify_op(op: &str) -> OpClass {
     }
 }
 
+const TIMELINE_PAGE_SIZE: usize = 200;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct TimelineFilter {
+    query: String,
+    kind: String,
+    stage: String,
+    actor: String,
+    epoch: String,
+    refusals_only: bool,
+    offset: usize,
+}
+
+impl TimelineFilter {
+    fn is_filtered(&self) -> bool {
+        !self.query.trim().is_empty()
+            || !self.kind.trim().is_empty()
+            || !self.stage.trim().is_empty()
+            || !self.actor.trim().is_empty()
+            || !self.epoch.trim().is_empty()
+            || self.refusals_only
+    }
+
+    fn parsed_epoch(&self) -> Result<Option<u64>, String> {
+        let trimmed = self.epoch.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            trimmed
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| "Epoch filter must be a non-negative integer.".into())
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Catalog,
@@ -65,6 +106,8 @@ struct Pending {
     sent: Instant,
     source: Option<String>,
     cursor: usize,
+    paged: bool,
+    offset: usize,
     run_binding: Option<String>,
 }
 
@@ -123,10 +166,18 @@ pub struct Workbench {
     snapshot_valid: bool,
     records: Vec<Record>,
     total_records: usize,
+    matched_records: usize,
+    records_offset: usize,
+    timeline_paged: bool,
+    timeline_filter: TimelineFilter,
     selected_record: Option<usize>,
     next_poll: Instant,
     control_pending: Option<(u64, u64, String)>,
     selected_node: String,
+    picked_node_id: Option<String>,
+    hovered_node_id: Option<String>,
+    pick_target_key: String,
+    tree_search: String,
     human_kind: String,
     human_text: String,
     displayed_observation: Option<Observation>,
@@ -200,10 +251,18 @@ impl Workbench {
             snapshot_valid: false,
             records: Vec::new(),
             total_records: 0,
+            matched_records: 0,
+            records_offset: 0,
+            timeline_paged: false,
+            timeline_filter: TimelineFilter::default(),
             selected_record: None,
             next_poll: Instant::now(),
             control_pending: None,
             selected_node: String::new(),
+            picked_node_id: None,
+            hovered_node_id: None,
+            pick_target_key: String::new(),
+            tree_search: String::new(),
             human_kind: "press".into(),
             human_text: String::new(),
             displayed_observation: None,
@@ -360,6 +419,20 @@ impl Workbench {
             .get("run_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let paged = op == "jarvis.run.get"
+            && (params.get("offset").is_some()
+                || params.get("limit").is_some()
+                || params.get("query").is_some()
+                || params.get("kind").is_some()
+                || params.get("stage").is_some()
+                || params.get("actor").is_some()
+                || params.get("epoch").is_some()
+                || params.get("refusals_only").is_some());
+        let offset = params
+            .get("offset")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
         match self.backend.send(Request {
             id: id.clone(),
             op: op.into(),
@@ -374,6 +447,8 @@ impl Workbench {
                         sent: Instant::now(),
                         source,
                         cursor: self.records.len(),
+                        paged,
+                        offset,
                         run_binding,
                     },
                 );
@@ -492,18 +567,12 @@ impl Workbench {
         if self.ready && Instant::now() >= self.next_poll {
             self.next_poll = Instant::now() + Duration::from_millis(600);
             if !self.run_id.is_empty()
-                && self
-                    .run
-                    .as_ref()
-                    .is_none_or(|r| !r.finished || self.records.len() < self.total_records)
+                && self.run.as_ref().is_none_or(|r| {
+                    !r.finished || (!self.timeline_paged && self.records.len() < self.total_records)
+                })
                 && !self.busy("jarvis.run.get")
             {
-                let id = self.run_id.clone();
-                self.request(
-                    "jarvis.run.get",
-                    json!({"run_id":id,"cursor_records":self.records.len()}),
-                    &id,
-                );
+                self.request_run_get();
             }
             if !self.discovery_id.is_empty()
                 && !self.discovery_finished
@@ -945,31 +1014,82 @@ impl Workbench {
                 {
                     return Err("Run snapshot regressed; stale controls remain disabled.".into());
                 }
-                if pending.cursor != self.records.len() {
-                    return Err("Timeline cursor no longer matches local history.".into());
-                }
-                self.total_records = total.unwrap_or(pending.cursor + snapshot.records.len());
-                if self.total_records < pending.cursor + snapshot.records.len() {
-                    return Err("Timeline total is smaller than the returned record range.".into());
-                }
-                if self.total_records > MAX_RECORDS
-                    || self.records.len() + snapshot.records.len() > MAX_RECORDS
-                {
-                    return Err(
-                        "Timeline exceeds 4096 records; results were not silently truncated."
-                            .into(),
-                    );
-                }
-                for record in &mut snapshot.records {
-                    if record.kind == "control_refused" {
-                        self.control_pending = None;
-                        self.notice = format!("Control refused: {}", record.reason);
+                let is_paged = pending.paged
+                    || snapshot.matched_records.is_some()
+                    || snapshot.offset.is_some();
+                if is_paged {
+                    if snapshot.records.len() > MAX_RECORDS {
+                        return Err(
+                            "Timeline page exceeds 4096 records; results were not silently truncated."
+                                .into(),
+                        );
                     }
-                    if let Some(o) = &mut record.observation {
-                        o.screenshot.base64.clear();
+                    let total_count = total.unwrap_or(snapshot.records.len());
+                    let matched_count = snapshot.matched_records.unwrap_or(total_count);
+                    let offset = snapshot.offset.unwrap_or(pending.offset);
+                    if matched_count > total_count {
+                        return Err("Timeline matched count exceeds total run records.".into());
+                    }
+                    if !snapshot.records.is_empty()
+                        && offset + snapshot.records.len() > matched_count
+                    {
+                        return Err(
+                            "Timeline matched total is smaller than the returned record page."
+                                .into(),
+                        );
+                    }
+                    for record in &mut snapshot.records {
+                        if record.kind == "control_refused" {
+                            self.control_pending = None;
+                            self.notice = format!("Control refused: {}", record.reason);
+                        }
+                        if let Some(o) = &mut record.observation {
+                            o.screenshot.base64.clear();
+                        }
+                    }
+                    self.total_records = total_count;
+                    self.matched_records = matched_count;
+                    self.records_offset = offset;
+                    self.timeline_paged = true;
+                    self.records = std::mem::take(&mut snapshot.records);
+                    if self
+                        .selected_record
+                        .is_some_and(|idx| idx >= self.records.len())
+                    {
+                        self.selected_record = None;
+                    }
+                } else {
+                    if pending.cursor != self.records.len() {
+                        return Err("Timeline cursor no longer matches local history.".into());
+                    }
+                    self.total_records = total.unwrap_or(pending.cursor + snapshot.records.len());
+                    if self.total_records < pending.cursor + snapshot.records.len() {
+                        return Err(
+                            "Timeline total is smaller than the returned record range.".into()
+                        );
+                    }
+                    if self.records.len() + snapshot.records.len() > MAX_RECORDS {
+                        return Err(
+                            "Timeline exceeds 4096 records; results were not silently truncated."
+                                .into(),
+                        );
+                    }
+                    for record in &mut snapshot.records {
+                        if record.kind == "control_refused" {
+                            self.control_pending = None;
+                            self.notice = format!("Control refused: {}", record.reason);
+                        }
+                        if let Some(o) = &mut record.observation {
+                            o.screenshot.base64.clear();
+                        }
+                    }
+                    self.records.append(&mut snapshot.records);
+                    self.matched_records = self.total_records;
+                    self.records_offset = 0;
+                    if self.total_records > MAX_RECORDS {
+                        self.timeline_paged = true;
                     }
                 }
-                self.records.append(&mut snapshot.records);
                 if snapshot.finished {
                     self.control_pending = None;
                 }
@@ -1955,22 +2075,139 @@ impl Workbench {
         }
         ui.separator();
         ui.heading("Before · action · after timeline");
-        ui.label(format!(
-            "{} of {} records loaded",
-            self.records.len(),
+        let matched = if self.timeline_paged || self.timeline_filter.is_filtered() {
+            self.matched_records
+        } else {
             self.total_records
-        ));
+        };
+        if self.timeline_paged || self.timeline_filter.is_filtered() {
+            let start = if self.records.is_empty() {
+                0
+            } else {
+                self.records_offset + 1
+            };
+            let end = self.records_offset + self.records.len();
+            ui.label(format!(
+                "Showing {start}–{end} of {matched} matching records ({} total)",
+                self.total_records
+            ));
+        } else {
+            ui.label(format!(
+                "{} of {} records loaded",
+                self.records.len(),
+                self.total_records
+            ));
+        }
+        let mut query_timeline = false;
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                editable_text(
+                    ui,
+                    "Search",
+                    "timeline-query",
+                    &mut self.timeline_filter.query,
+                    128,
+                    false,
+                );
+                editable_text(
+                    ui,
+                    "Kind",
+                    "timeline-kind",
+                    &mut self.timeline_filter.kind,
+                    64,
+                    false,
+                );
+                editable_text(
+                    ui,
+                    "Stage",
+                    "timeline-stage",
+                    &mut self.timeline_filter.stage,
+                    64,
+                    false,
+                );
+                editable_text(
+                    ui,
+                    "Actor",
+                    "timeline-actor",
+                    &mut self.timeline_filter.actor,
+                    64,
+                    false,
+                );
+                editable_text(
+                    ui,
+                    "Epoch",
+                    "timeline-epoch",
+                    &mut self.timeline_filter.epoch,
+                    20,
+                    false,
+                );
+                if ui
+                    .checkbox(&mut self.timeline_filter.refusals_only, "Refusals only")
+                    .changed()
+                {
+                    self.timeline_filter.offset = 0;
+                    query_timeline = true;
+                }
+            });
+            let epoch_err = self.timeline_filter.parsed_epoch().err();
+            if let Some(err) = &epoch_err {
+                ui.colored_label(egui::Color32::RED, err);
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(epoch_err.is_none(), egui::Button::new("Apply filters"))
+                    .clicked()
+                {
+                    self.timeline_filter.offset = 0;
+                    self.selected_record = None;
+                    query_timeline = true;
+                }
+                if ui.button("Clear filters").clicked() {
+                    self.timeline_filter = TimelineFilter::default();
+                    self.selected_record = None;
+                    self.timeline_paged = self.total_records > MAX_RECORDS;
+                    query_timeline = true;
+                }
+                if ui
+                    .add_enabled(
+                        self.timeline_filter.offset > 0 && epoch_err.is_none(),
+                        egui::Button::new("Previous page"),
+                    )
+                    .clicked()
+                {
+                    self.timeline_filter.offset = self
+                        .timeline_filter
+                        .offset
+                        .saturating_sub(TIMELINE_PAGE_SIZE);
+                    self.selected_record = None;
+                    query_timeline = true;
+                }
+                let has_next = self.records_offset + self.records.len() < matched;
+                if ui
+                    .add_enabled(
+                        has_next && epoch_err.is_none(),
+                        egui::Button::new("Next page"),
+                    )
+                    .clicked()
+                {
+                    self.timeline_filter.offset = self.records_offset + TIMELINE_PAGE_SIZE;
+                    self.selected_record = None;
+                    query_timeline = true;
+                }
+            });
+        });
+        if query_timeline {
+            self.next_poll = Instant::now() + Duration::from_millis(600);
+            self.request_run_get();
+        }
         if ui.button("Show latest captured frame").clicked() {
             self.selected_record = None;
             self.displayed_observation = None;
             self.texture = None;
+            self.picked_node_id = None;
+            self.hovered_node_id = None;
             self.next_poll = Instant::now();
-            let id = self.run_id.clone();
-            self.request(
-                "jarvis.run.get",
-                json!({"run_id":id,"cursor_records":self.records.len()}),
-                &id,
-            );
+            self.request_run_get();
         }
         egui::ScrollArea::vertical()
             .id_salt("timeline")
@@ -1984,7 +2221,7 @@ impl Workbench {
                         let record = &self.records[index];
                         let label = format!(
                             "{} · {} {} · {} · {} · epoch {}",
-                            index + 1,
+                            self.records_offset + index + 1,
                             record.kind,
                             record.stage,
                             record.action_id,
@@ -1998,6 +2235,8 @@ impl Workbench {
                             self.selected_record = Some(index);
                             self.displayed_observation = None;
                             self.texture = None;
+                            self.picked_node_id = None;
+                            self.hovered_node_id = None;
                             if let Some(o) = &record.observation {
                                 frame_id = Some(o.observation_id.clone());
                             }
@@ -2055,16 +2294,100 @@ impl Workbench {
         }
         self.frame_ui(ui);
         self.anchor_ui(ui);
+        let mut refusal_frame_id = None;
         egui::CollapsingHeader::new("Refusals and unresolved outcomes").show(ui, |ui| {
-            for record in &self.records {
+            let mut any = false;
+            for (index, record) in self.records.iter().enumerate() {
                 if !record.reason.is_empty() || record.kind.contains("refus") {
-                    ui.label(format!(
-                        "{} · {} · {}",
-                        record.kind, record.action_id, record.reason
-                    ));
+                    any = true;
+                    let label = format!(
+                        "{} · {} · {} · epoch {} · {}",
+                        self.records_offset + index + 1,
+                        record.kind,
+                        record.action_id,
+                        record.epoch,
+                        record.reason
+                    );
+                    if ui
+                        .selectable_label(self.selected_record == Some(index), label)
+                        .clicked()
+                    {
+                        self.selected_record = Some(index);
+                        self.displayed_observation = None;
+                        self.texture = None;
+                        self.picked_node_id = None;
+                        self.hovered_node_id = None;
+                        if let Some(o) = &record.observation {
+                            refusal_frame_id = Some(o.observation_id.clone());
+                        }
+                    }
                 }
             }
+            if !any {
+                ui.label("No refusals or unresolved outcomes in the loaded timeline page.");
+            }
         });
+        if let Some(id) = refusal_frame_id {
+            self.request(
+                "jarvis.frame.get",
+                json!({"run_id":self.run_id,"observation_id":id}),
+                &id,
+            );
+        }
+    }
+
+    fn run_get_params(&self) -> Result<Value, String> {
+        let mut params = Map::new();
+        params.insert("run_id".into(), Value::String(self.run_id.clone()));
+        let use_paged = self.timeline_paged
+            || self.timeline_filter.is_filtered()
+            || self.timeline_filter.offset > 0
+            || self.total_records > MAX_RECORDS;
+        if use_paged {
+            params.insert("offset".into(), json!(self.timeline_filter.offset));
+            params.insert("limit".into(), json!(TIMELINE_PAGE_SIZE));
+            let query = self.timeline_filter.query.trim();
+            if !query.is_empty() {
+                params.insert("query".into(), Value::String(query.into()));
+            }
+            let kind = self.timeline_filter.kind.trim();
+            if !kind.is_empty() {
+                params.insert("kind".into(), Value::String(kind.into()));
+            }
+            let stage = self.timeline_filter.stage.trim();
+            if !stage.is_empty() {
+                params.insert("stage".into(), Value::String(stage.into()));
+            }
+            let actor = self.timeline_filter.actor.trim();
+            if !actor.is_empty() {
+                params.insert("actor".into(), Value::String(actor.into()));
+            }
+            if let Some(epoch) = self.timeline_filter.parsed_epoch()? {
+                params.insert("epoch".into(), json!(epoch));
+            }
+            if self.timeline_filter.refusals_only {
+                params.insert("refusals_only".into(), Value::Bool(true));
+            }
+        } else {
+            params.insert("cursor_records".into(), json!(self.records.len()));
+        }
+        Ok(Value::Object(params))
+    }
+
+    fn request_run_get(&mut self) -> bool {
+        if self.run_id.is_empty() {
+            return false;
+        }
+        match self.run_get_params() {
+            Ok(params) => {
+                let id = self.run_id.clone();
+                self.request("jarvis.run.get", params, &id)
+            }
+            Err(err) => {
+                self.error = err;
+                false
+            }
+        }
     }
 
     fn select_run(&mut self, id: String) {
@@ -2073,12 +2396,20 @@ impl Workbench {
         self.snapshot_valid = false;
         self.records.clear();
         self.total_records = 0;
+        self.matched_records = 0;
+        self.records_offset = 0;
+        self.timeline_paged = false;
+        self.timeline_filter = TimelineFilter::default();
         self.selected_record = None;
         self.texture = None;
         self.displayed_observation = None;
         self.evidence = Value::Null;
         self.control_pending = None;
         self.selected_node.clear();
+        self.picked_node_id = None;
+        self.hovered_node_id = None;
+        self.pick_target_key.clear();
+        self.tree_search.clear();
         self.human_text.clear();
         self.run_assisted = false;
         self.next_poll = Instant::now();
@@ -2200,49 +2531,277 @@ impl Workbench {
     }
 
     fn frame_ui(&mut self, ui: &mut egui::Ui) {
-        let observation = self.displayed_observation.as_ref().or_else(|| {
-            if self.selected_record.is_none() {
-                self.run.as_ref().and_then(|r| r.observation.as_ref())
-            } else {
-                None
-            }
-        });
-        if let Some(observation) = observation {
-            ui.heading("Sanitized native capture");
-            ui.label(format!(
-                "{} · epoch {} · {}",
-                observation.observation_id,
-                observation.epoch,
-                if observation.complete {
-                    "complete"
+        let observation = self
+            .displayed_observation
+            .as_ref()
+            .or_else(|| {
+                if self.selected_record.is_none() {
+                    self.run.as_ref().and_then(|r| r.observation.as_ref())
                 } else {
-                    "incomplete"
+                    None
                 }
-            ));
-            if let Some((id, texture)) = &self.texture
-                && id == &observation.observation_id
-            {
-                ui.add(egui::Image::new(texture).fit_to_exact_size(
-                    texture.size_vec2() * (ui.available_width() / texture.size_vec2().x).min(1.0),
-                ));
+            })
+            .cloned();
+        let Some(observation) = observation else {
+            return;
+        };
+        ui.heading("Sanitized native capture");
+        let scale_note = observation
+            .window
+            .scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| format!(" · scale {s:.2}x"))
+            .unwrap_or_default();
+        ui.label(format!(
+            "{} · epoch {} · {}{}",
+            observation.observation_id,
+            observation.epoch,
+            if observation.complete {
+                "complete"
             } else {
-                ui.label("No decoded screenshot is available for this observation.");
-            }
-            if !self.image_error.is_empty() {
-                ui.label(&self.image_error);
-            }
-            egui::CollapsingHeader::new("Accessibility tree").show(ui, |ui| {
-                for node in &observation.nodes {
-                    ui.label(format!(
-                        "{} · {} · {} · {}",
-                        node.id,
+                "incomplete"
+            },
+            scale_note
+        ));
+
+        let overlay_ready = has_overlay_geometry(&observation);
+        let mut clicked_node_idx: Option<usize> = None;
+        let mut hovered_node_idx: Option<usize> = None;
+
+        if let Some((id, texture)) = &self.texture
+            && id == &observation.observation_id
+        {
+            let size =
+                texture.size_vec2() * (ui.available_width() / texture.size_vec2().x).min(1.0);
+            let response = ui.add(
+                egui::Image::new(texture)
+                    .fit_to_exact_size(size)
+                    .sense(egui::Sense::click()),
+            );
+            let image_rect = response.rect;
+
+            if overlay_ready {
+                if let Some(hover_pos) = response.hover_pos()
+                    && let Some((px, py)) =
+                        screen_pos_to_pixel(hover_pos, &observation.screenshot, image_rect)
+                {
+                    hovered_node_idx = hit_test_pixel(
+                        &observation.nodes,
+                        &observation.window,
+                        &observation.screenshot,
+                        px,
+                        py,
+                    );
+                }
+                if response.clicked()
+                    && let Some(click_pos) = response.interact_pointer_pos()
+                    && let Some((px, py)) =
+                        screen_pos_to_pixel(click_pos, &observation.screenshot, image_rect)
+                {
+                    clicked_node_idx = hit_test_pixel(
+                        &observation.nodes,
+                        &observation.window,
+                        &observation.screenshot,
+                        px,
+                        py,
+                    );
+                }
+
+                let painter = ui.painter_at(image_rect);
+                if let Some(selected_id) = self.picked_node_id.as_deref()
+                    && let Some(node) = observation.nodes.iter().find(|n| n.id == selected_id)
+                    && let Some(pbox) =
+                        node_pixel_box(node, &observation.window, &observation.screenshot)
+                    && let Some(rect) =
+                        pixel_box_to_screen_rect(pbox, &observation.screenshot, image_rect)
+                {
+                    painter.rect_filled(
+                        rect,
+                        2.0,
+                        egui::Color32::from_rgba_unmultiplied(30, 144, 255, 45),
+                    );
+                    painter.rect_stroke(
+                        rect,
+                        2.0,
+                        egui::Stroke::new(2.0, egui::Color32::from_rgb(30, 144, 255)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if let Some(idx) = hovered_node_idx {
+                    let node = &observation.nodes[idx];
+                    if self.picked_node_id.as_deref() != Some(node.id.as_str())
+                        && let Some(pbox) =
+                            node_pixel_box(node, &observation.window, &observation.screenshot)
+                        && let Some(rect) =
+                            pixel_box_to_screen_rect(pbox, &observation.screenshot, image_rect)
+                    {
+                        painter.rect_filled(
+                            rect,
+                            2.0,
+                            egui::Color32::from_rgba_unmultiplied(255, 193, 7, 40),
+                        );
+                        painter.rect_stroke(
+                            rect,
+                            2.0,
+                            egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 193, 7)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let tip = format!(
+                        "{} · {} {}",
                         node.role,
                         node.name,
-                        node.value.as_deref().unwrap_or("")
-                    ));
+                        node.identifier
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|id| format!("(#{id})"))
+                            .unwrap_or_default()
+                    );
+                    response.on_hover_text(tip);
+                }
+            }
+        } else {
+            ui.label("No decoded screenshot is available for this observation.");
+        }
+
+        self.hovered_node_id = hovered_node_idx.map(|idx| observation.nodes[idx].id.clone());
+        if let Some(idx) = clicked_node_idx {
+            let node = &observation.nodes[idx];
+            self.select_picked_node(node);
+        }
+
+        if !overlay_ready {
+            ui.small("Coordinate overlay unavailable for this capture; use the hierarchical accessibility tree below to pick a target.");
+        }
+        if !self.image_error.is_empty() {
+            ui.label(&self.image_error);
+        }
+
+        // Selected node inspector and semantic target picker.
+        let picked_index = self
+            .picked_node_id
+            .as_deref()
+            .and_then(|id| observation.nodes.iter().position(|n| n.id == id));
+        if let Some(idx) = picked_index {
+            let node = &observation.nodes[idx];
+            let ancestor = parent_ancestor_name(&observation.nodes, idx);
+            ui.group(|ui| {
+                ui.label(format!(
+                    "Picked element: {} · role={} · name={}{}{}",
+                    node.id,
+                    node.role,
+                    node.name,
+                    node.identifier
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|id| format!(" · identifier={id}"))
+                        .unwrap_or_default(),
+                    if ancestor.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · ancestor={ancestor}")
+                    }
+                ));
+                editable_text(
+                    ui,
+                    "Semantic target key",
+                    "pick-target-key",
+                    &mut self.pick_target_key,
+                    96,
+                    false,
+                );
+                if self.editor.is_none() {
+                    ui.small("Load or compile a capability in the Editor tab to pick targets.");
+                }
+                if ui
+                    .add_enabled(self.editor.is_some(), egui::Button::new("Pick as target"))
+                    .clicked()
+                {
+                    let key = self.pick_target_key.trim().to_string();
+                    let role = node.role.clone();
+                    let name = node.name.clone();
+                    let identifier = node.identifier.clone().unwrap_or_default();
+                    if let Err(err) =
+                        self.pick_semantic_target(&key, &role, &name, &identifier, &ancestor)
+                    {
+                        self.error = err;
+                    }
                 }
             });
         }
+
+        egui::CollapsingHeader::new("Accessibility tree")
+            .default_open(true)
+            .show(ui, |ui| {
+                editable_text(
+                    ui,
+                    "Filter nodes",
+                    "tree-search",
+                    &mut self.tree_search,
+                    128,
+                    false,
+                );
+                let full_tree = build_tree(&observation.nodes);
+                let visible_tree = filter_tree(&full_tree, &observation.nodes, &self.tree_search);
+                if visible_tree.is_empty() {
+                    ui.label("No accessibility nodes match the current filter.");
+                } else {
+                    let mut tree_clicked: Option<usize> = None;
+                    let search_active = !self.tree_search.trim().is_empty();
+                    let picked_id = self.picked_node_id.clone();
+                    egui::ScrollArea::vertical()
+                        .id_salt("a11y-tree")
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for item in &visible_tree {
+                                render_tree_item(
+                                    ui,
+                                    item,
+                                    &observation.nodes,
+                                    picked_id.as_deref(),
+                                    search_active,
+                                    &mut tree_clicked,
+                                );
+                            }
+                        });
+                    if let Some(idx) = tree_clicked {
+                        let node = &observation.nodes[idx];
+                        self.select_picked_node(node);
+                    }
+                }
+            });
+    }
+
+    fn select_picked_node(&mut self, node: &Node) {
+        self.picked_node_id = Some(node.id.clone());
+        self.selected_node = node.id.clone();
+        self.pick_target_key = suggest_target_key(node);
+    }
+
+    fn pick_semantic_target(
+        &mut self,
+        key: &str,
+        role: &str,
+        name: &str,
+        identifier: &str,
+        ancestor: &str,
+    ) -> Result<(), String> {
+        let document = self
+            .editor
+            .as_ref()
+            .ok_or("Compile or load a capability before picking a semantic target.")?;
+        let mut next = document.clone();
+        next.insert_semantic_target(key, role, name, identifier, ancestor)?;
+        let source = next.source()?;
+        self.editor = Some(next);
+        self.source = source;
+        self.compiler_error.clear();
+        self.error.clear();
+        self.notice = format!(
+            "Semantic target '{key}' added from captured frame. Compile the edited revision before registration or execution."
+        );
+        self.tab = Tab::Editor;
+        Ok(())
     }
 
     fn anchor_ui(&mut self, ui: &mut egui::Ui) {
@@ -2740,6 +3299,54 @@ impl Workbench {
     }
 }
 
+fn render_tree_item(
+    ui: &mut egui::Ui,
+    item: &TreeItem,
+    nodes: &[Node],
+    picked_id: Option<&str>,
+    force_open: bool,
+    clicked: &mut Option<usize>,
+) {
+    let Some(node) = nodes.get(item.node_index) else {
+        return;
+    };
+    let is_selected = picked_id == Some(node.id.as_str());
+    let mut label = format!("{} · {}", node.role, node.name);
+    if let Some(id) = node.identifier.as_deref().filter(|s| !s.is_empty()) {
+        label.push_str(&format!(" (#{id})"));
+    }
+    if let Some(val) = node.value.as_deref().filter(|s| !s.is_empty()) {
+        label.push_str(&format!(" = {val}"));
+    }
+    if item.children.is_empty() {
+        if ui.selectable_label(is_selected, label).clicked() {
+            *clicked = Some(item.node_index);
+        }
+    } else {
+        let contains_picked = picked_id.is_some_and(|id| tree_contains_node_id(item, nodes, id));
+        let header_id = ui.make_persistent_id(("a11y-node", &node.id, item.node_index));
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            header_id,
+            true,
+        );
+        if force_open || contains_picked {
+            state.set_open(true);
+        }
+        state
+            .show_header(ui, |ui| {
+                if ui.selectable_label(is_selected, label).clicked() {
+                    *clicked = Some(item.node_index);
+                }
+            })
+            .body(|ui| {
+                for child in &item.children {
+                    render_tree_item(ui, child, nodes, picked_id, force_open, clicked);
+                }
+            });
+    }
+}
+
 fn run_status(run: &RunSnapshot) -> String {
     if run.finished {
         format!(
@@ -2793,8 +3400,10 @@ impl eframe::App for Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pending, Tab, Workbench};
-    use crate::model::{Capability, Input, Parameter, RunSnapshot};
+    use super::{Pending, TIMELINE_PAGE_SIZE, Tab, TimelineFilter, Workbench};
+    use crate::editor::Document;
+    use crate::model::{Capability, Input, Observation, Parameter, RunSnapshot};
+    use crate::picker::{hit_test_pixel, parent_ancestor_name};
     use crate::transport::{ApiError, Backend, Message, Response};
     use eframe::egui::{self, accesskit::Role};
     use egui_kittest::{
@@ -2867,6 +3476,8 @@ mod tests {
             sent: Instant::now(),
             source: None,
             cursor: 0,
+            paged: false,
+            offset: 0,
             run_binding: None,
         }
     }
@@ -4194,6 +4805,217 @@ mod tests {
                 .get_by_role_and_label(Role::Button, "Start discovery")
                 .accesskit_node()
                 .is_disabled()
+        );
+    }
+
+    #[test]
+    fn filtered_timeline_supports_runs_exceeding_4096_records_without_truncation_error() {
+        let (mut app, input, _output) = app();
+        app.run_id = "run-long".into();
+        app.timeline_filter = TimelineFilter {
+            query: "stale".into(),
+            kind: "control_refused".into(),
+            stage: "before".into(),
+            actor: "operator".into(),
+            epoch: "2".into(),
+            refusals_only: true,
+            offset: 200,
+        };
+        assert!(app.request_run_get());
+        let req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req["op"], "jarvis.run.get");
+        assert_eq!(req["params"]["run_id"], "run-long");
+        assert_eq!(req["params"]["query"], "stale");
+        assert_eq!(req["params"]["kind"], "control_refused");
+        assert_eq!(req["params"]["stage"], "before");
+        assert_eq!(req["params"]["actor"], "operator");
+        assert_eq!(req["params"]["epoch"], 2);
+        assert_eq!(req["params"]["refusals_only"], true);
+        assert_eq!(req["params"]["offset"], 200);
+        assert_eq!(req["params"]["limit"], TIMELINE_PAGE_SIZE);
+
+        let mut paged_pending = pending("jarvis.run.get", "run-long");
+        paged_pending.paged = true;
+        paged_pending.offset = 200;
+        let reply = json!({
+            "run_id": "run-long",
+            "state": {"run_id":"run-long","session_id":"desktop-1","epoch":2,"sequence":5000,"phase":"completed"},
+            "finished": true,
+            "total_records": 5000,
+            "matched_records": 202,
+            "offset": 200,
+            "records": [
+                {"kind":"control_refused","stage":"before","action_id":"act-200","actor":"operator","epoch":2,"reason":"stale approval"},
+                {"kind":"control_refused","stage":"before","action_id":"act-201","actor":"operator","epoch":2,"reason":"stale approval"}
+            ]
+        });
+        app.apply_result(&paged_pending, reply).unwrap();
+        assert_eq!(app.total_records, 5000);
+        assert_eq!(app.matched_records, 202);
+        assert_eq!(app.records_offset, 200);
+        assert_eq!(app.records.len(), 2);
+        assert!(app.timeline_paged);
+        assert!(app.snapshot_valid);
+    }
+
+    #[test]
+    fn clicking_refusal_row_selects_record_and_requests_frame() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.frame.get".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.run = Some(snapshot());
+        app.total_records = 2;
+        app.matched_records = 2;
+        app.records = serde_json::from_value(json!([
+            {
+                "kind": "observation",
+                "stage": "before",
+                "action_id": "act-1",
+                "actor": "coordinator",
+                "epoch": 3,
+                "reason": ""
+            },
+            {
+                "kind": "control_refused",
+                "stage": "before",
+                "action_id": "act-2",
+                "actor": "operator",
+                "epoch": 3,
+                "reason": "approval stale",
+                "observation": {
+                    "observation_id": "obs-refused-2",
+                    "epoch": 3,
+                    "complete": true,
+                    "window": {"pid":1,"window_id":2,"title":"Bank","foreground":true},
+                    "nodes": [],
+                    "screenshot": {"mime_type":"image/png","base64":"","width":32,"height":32}
+                }
+            }
+        ]))
+        .unwrap();
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        harness
+            .get_by_label("Refusals and unresolved outcomes")
+            .click();
+        harness.run_steps(2);
+        harness
+            .get_by_label("2 · control_refused · act-2 · epoch 3 · approval stale")
+            .click();
+        harness.run_steps(2);
+
+        assert_eq!(harness.state().selected_record, Some(1));
+        let req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req["op"], "jarvis.frame.get");
+        assert_eq!(
+            req["params"],
+            json!({"run_id":"run-1","observation_id":"obs-refused-2"})
+        );
+    }
+
+    #[test]
+    fn picking_node_inserts_semantic_target_syncs_source_and_requires_recompilation() {
+        let (mut app, _input, _output) = app();
+        let source = include_str!("../../../../examples/balance.json");
+        app.source = source.into();
+        app.compiled_source = source.into();
+        app.digest = "sha256:compiled".into();
+        app.capability = Some(serde_json::from_str(source).unwrap());
+        app.editor = Some(Document::from_compiled_source(source).unwrap());
+        assert!(app.current_compilation());
+
+        let obs: Observation = serde_json::from_value(json!({
+            "observation_id": "obs-pick",
+            "epoch": 3,
+            "complete": true,
+            "window": {
+                "pid": 1,
+                "window_id": 2,
+                "title": "Bank",
+                "foreground": true,
+                "bounds": {"x": 100.0, "y": 50.0, "width": 400.0, "height": 300.0},
+                "scale": 2.0
+            },
+            "nodes": [
+                {
+                    "id": "n-form",
+                    "role": "group",
+                    "name": "Lookup Form",
+                    "value": null,
+                    "enabled": true,
+                    "editable": false,
+                    "actions": [],
+                    "native_path": [0],
+                    "bounds": {"x": 100.0, "y": 50.0, "width": 400.0, "height": 300.0}
+                },
+                {
+                    "id": "n-btn",
+                    "role": "button",
+                    "name": "Export CSV",
+                    "value": null,
+                    "enabled": true,
+                    "editable": false,
+                    "actions": ["press"],
+                    "native_path": [0, 1],
+                    "identifier": "btn-export",
+                    "bounds": {"x": 140.0, "y": 90.0, "width": 100.0, "height": 32.0}
+                }
+            ],
+            "screenshot": {"mime_type":"image/png","base64":"","width":800,"height":600}
+        }))
+        .unwrap();
+
+        // Hit-test at 2x HiDPI pixel (120, 100) -> logical (160, 100), inside n-btn.
+        let hit = hit_test_pixel(&obs.nodes, &obs.window, &obs.screenshot, 120.0, 100.0).unwrap();
+        assert_eq!(hit, 1);
+        let ancestor = parent_ancestor_name(&obs.nodes, hit);
+        assert_eq!(ancestor, "Lookup Form");
+
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        let mut run = snapshot();
+        run.observation = Some(obs);
+        app.run = Some(run);
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        // Click the node in the hierarchical accessibility tree, then click "Pick as target".
+        harness
+            .get_by_label("button · Export CSV (#btn-export)")
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().picked_node_id.as_deref(), Some("n-btn"));
+        assert_eq!(harness.state().pick_target_key, "export_csv");
+
+        harness
+            .get_by_role_and_label(Role::Button, "Pick as target")
+            .click();
+        harness.run_steps(2);
+
+        let state = harness.state();
+        assert!(state.tab == Tab::Editor);
+        assert!(
+            !state.current_compilation(),
+            "picking a semantic target must require canonical compilation before execution"
+        );
+        let updated: Value = serde_json::from_str(&state.source).unwrap();
+        assert_eq!(
+            updated["targets"]["export_csv"]["strategies"][0]["role"],
+            "button"
+        );
+        assert_eq!(
+            updated["targets"]["export_csv"]["strategies"][0]["name"],
+            "Export CSV"
+        );
+        assert_eq!(
+            updated["targets"]["export_csv"]["strategies"][0]["identifier"],
+            "btn-export"
+        );
+        assert_eq!(
+            updated["targets"]["export_csv"]["strategies"][0]["ancestor"],
+            "Lookup Form"
         );
     }
 }

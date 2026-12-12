@@ -1,5 +1,6 @@
 pub mod app;
 mod changes;
 mod editor;
-mod model;
+pub mod model;
+pub mod picker;
 pub mod transport;
