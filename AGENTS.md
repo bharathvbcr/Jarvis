@@ -42,6 +42,23 @@ go run ./cmd/dev build         # compile native Cargo binaries, link build/jarvi
 go run ./cmd/dev check-specs   # standalone spec validation when devcouncil is already on PATH
 ```
 
+On Ubuntu/Debian Linux hosts, install the native X11, OpenGL, XKB, and TLS development packages required by the desktop Rust workspace and cgo builds (matching `.github/workflows/ci.yml` and `tests/native-platform/prepare.go`) before running `go run ./cmd/dev test`:
+
+```sh
+sudo apt-get -o Acquire::Retries=3 update
+sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+  build-essential \
+  pkg-config \
+  libssl-dev \
+  libx11-dev \
+  libxi-dev \
+  libxcursor-dev \
+  libxrandr-dev \
+  libxinerama-dev \
+  libxkbcommon-dev \
+  libegl1-mesa-dev
+```
+
 ## Repository hygiene
 
 - Keep generated output in ignored, producer-owned directories. Use per-workspace Cargo targets and the native Go build cache; reuse valid caches instead of clearing them after every build.
