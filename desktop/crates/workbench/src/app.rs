@@ -1,4 +1,4 @@
-use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor, rect_ui};
+use crate::editor::{PixelPoint, PixelRect, VisualAnchor, rect_ui};
 use crate::model::{
     Action, Capability, Control, DiscoveryStatus, DoctorReport, Entry, EvidenceReport, Input,
     InputsProfile, Node, Observation, Payload, PermissionState, PromotionHistory, Reconciliation,
@@ -13,6 +13,7 @@ use crate::present::{
     actor_label, job_status_label, op_label, phase_label, platform_label, qualification_label,
     record_kind_label, record_stage_label, short_sha, typed_value_summary, verdict_label,
 };
+use crate::session::EditorSession;
 use crate::transport::{
     Backend, Frame, MAX_PENDING, Message, Request, Response, StderrBuffer, redact_stderr_line,
 };
@@ -161,6 +162,35 @@ struct DurableLogsTail {
     lines: Vec<String>,
 }
 
+#[derive(Clone)]
+enum PendingTransition {
+    OpenCatalogEntry(Entry),
+    LoadExample { subaccount: bool },
+    LoadCapabilityPath(String),
+    ReviewDiscoveredEntry(Entry),
+    CloseWindow,
+}
+
+impl PendingTransition {
+    fn description(&self) -> String {
+        match self {
+            Self::OpenCatalogEntry(entry) => {
+                format!("open capability {} / {}", entry.id, entry.revision)
+            }
+            Self::LoadExample { subaccount: false } => "load the balance example".into(),
+            Self::LoadExample { subaccount: true } => "load the subaccount example".into(),
+            Self::LoadCapabilityPath(path) => format!("load capability from {path}"),
+            Self::ReviewDiscoveredEntry(entry) => {
+                format!(
+                    "review discovered revision {} / {}",
+                    entry.id, entry.revision
+                )
+            }
+            Self::CloseWindow => "close the workbench window".into(),
+        }
+    }
+}
+
 struct Pending {
     op: String,
     subject: String,
@@ -216,10 +246,9 @@ pub struct Workbench {
     entries: Vec<Entry>,
     history: Option<Payload<PromotionHistory>>,
     selected_id: String,
-    source: String,
-    editor: Option<Document>,
-    editor_error: String,
-    baseline: String,
+    session: EditorSession,
+    pending_transition: Option<PendingTransition>,
+    allow_close: bool,
     compiled_source: String,
     compiler_error: String,
     capability: Option<Capability>,
@@ -317,10 +346,9 @@ impl Workbench {
             entries: Vec::new(),
             history: None,
             selected_id: String::new(),
-            source: String::new(),
-            editor: None,
-            editor_error: String::new(),
-            baseline: String::new(),
+            session: EditorSession::new(),
+            pending_transition: None,
+            allow_close: false,
             compiled_source: String::new(),
             compiler_error: String::new(),
             capability: None,
@@ -733,7 +761,7 @@ impl Workbench {
         self.next += 1;
         let id = format!("workbench-{}", self.next);
         let source = matches!(op, "jarvis.capability.compile" | "jarvis.anchor.create")
-            .then(|| self.source.clone());
+            .then(|| self.session.source.clone());
         let run_binding = params
             .get("run_id")
             .and_then(Value::as_str)
@@ -1365,12 +1393,13 @@ impl Workbench {
                     return Err("Unsupported capability schema.".into());
                 }
                 if let Some(submitted) = &pending.source {
-                    if submitted != &self.source {
+                    if submitted != &self.session.source {
                         return Err(
                             "Editor changed while compiling. Compile the current revision again."
                                 .into(),
                         );
                     }
+                    self.session.sync_compiled_document();
                 } else {
                     if pending.subject != self.capability_path {
                         return Err(
@@ -1382,28 +1411,15 @@ impl Workbench {
                     if source.len() > 1024 * 1024 {
                         return Err("Capability exceeds 1 MiB.".into());
                     }
-                    self.source = source.clone();
-                    self.baseline = source;
+                    self.session.load_baseline(source);
                     self.capability_path = pending.subject.clone();
                 }
-                self.compiled_source = self.source.clone();
-                match Document::from_compiled_source(&self.source) {
-                    Ok(document) => {
-                        self.editor = Some(document);
-                        self.editor_error.clear();
-                    }
-                    Err(error) => {
-                        self.editor = None;
-                        self.editor_error =
-                            format!("Structured editor cannot preserve this document: {error}");
-                    }
-                }
+                self.compiled_source = self.session.source.clone();
                 self.compiler_error.clear();
                 self.digest = compiled.digest;
                 if let Some(path) = compiled.path {
                     self.capability_path = path;
-                } else if pending.op == "jarvis.capability.compile" && self.source != self.baseline
-                {
+                } else if pending.op == "jarvis.capability.compile" && self.session.is_dirty() {
                     self.capability_path.clear();
                 }
                 self.compiled_path = self.capability_path.clone();
@@ -1454,19 +1470,12 @@ impl Workbench {
                 if pending.run_binding.as_deref() != Some(self.run_id.as_str()) {
                     return Err("Run selection changed while creating the anchor; the template was discarded.".into());
                 }
-                if pending.source.as_deref() != Some(self.source.as_str()) {
+                if pending.source.as_deref() != Some(self.session.source.as_str()) {
                     return Err("The editor changed while creating the anchor; the returned template was discarded.".into());
                 }
                 let created: Created = decode(value)?;
-                let document = self
-                    .editor
-                    .as_ref()
-                    .ok_or("Compile a capability before inserting an anchor")?;
-                let mut next = document.clone();
-                next.insert_visual(&pending.subject, created.visual)?;
-                let source = next.source()?;
-                self.editor = Some(next);
-                self.source = source;
+                self.session
+                    .insert_visual_anchor(&pending.subject, created.visual)?;
                 self.compiler_error.clear();
                 self.notice = "Anchor added from the coordinator's sanitized capture. Choose a click step with effect change and compile the edited revision.".into();
                 self.tab = Tab::Editor;
@@ -1833,6 +1842,15 @@ impl Workbench {
 
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.poll(ui.ctx());
+        self.session.flush_raw_edit_if_idle(Instant::now());
+        if ui.ctx().input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.session.is_dirty()
+        {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_transition = Some(PendingTransition::CloseWindow);
+        }
         egui::Panel::top("heading").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Jarvis");
@@ -1971,9 +1989,14 @@ impl Workbench {
             .default_size(170.0)
             .show(ui, |ui| {
                 ui.add_space(16.0);
+                let editor_label = if self.session.is_dirty() {
+                    "Editor & invocation •"
+                } else {
+                    "Editor & invocation"
+                };
                 for (tab, label) in [
                     (Tab::Catalog, "Catalog"),
-                    (Tab::Editor, "Editor & invocation"),
+                    (Tab::Editor, editor_label),
                     (Tab::Inputs, "Inputs"),
                     (Tab::Run, "Run & takeover"),
                     (Tab::Discovery, "Discovery"),
@@ -2019,6 +2042,7 @@ impl Workbench {
                     }
                 });
         });
+        self.transition_modal_ui(ui.ctx());
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
 
@@ -2241,6 +2265,157 @@ impl Workbench {
             });
     }
 
+    fn request_transition(&mut self, transition: PendingTransition, ctx: &egui::Context) {
+        if self.session.is_dirty() {
+            self.pending_transition = Some(transition);
+        } else {
+            self.execute_transition(transition, ctx);
+        }
+    }
+
+    fn execute_transition(&mut self, transition: PendingTransition, ctx: &egui::Context) {
+        match transition {
+            PendingTransition::OpenCatalogEntry(entry) => {
+                self.selected_id = entry.id.clone();
+                self.capability_path = entry.path.clone();
+                self.request(
+                    "jarvis.capability.read",
+                    json!({"path":entry.path}),
+                    &entry.path,
+                );
+                self.request("jarvis.catalog.history", json!({"id":entry.id}), &entry.id);
+                self.tab = Tab::Editor;
+            }
+            PendingTransition::LoadExample { subaccount } => {
+                self.execute_load_example(subaccount);
+            }
+            PendingTransition::LoadCapabilityPath(path) => {
+                self.capability_path = path.clone();
+                self.request("jarvis.capability.read", json!({"path":path}), &path);
+            }
+            PendingTransition::ReviewDiscoveredEntry(entry) => {
+                self.capability_path = entry.path.clone();
+                self.request(
+                    "jarvis.capability.read",
+                    json!({"path":entry.path}),
+                    &entry.path,
+                );
+                self.tab = Tab::Editor;
+            }
+            PendingTransition::CloseWindow => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn transition_modal_ui(&mut self, ctx: &egui::Context) {
+        let Some(description) = self
+            .pending_transition
+            .as_ref()
+            .map(PendingTransition::description)
+        else {
+            return;
+        };
+        let mut cancel = false;
+        let mut discard = false;
+        egui::Window::new("Unsaved changes")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "You have unsaved capability edits. Discard them to {description}?"
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("Discard changes").clicked() {
+                        discard = true;
+                    }
+                });
+            });
+        if cancel {
+            self.pending_transition = None;
+            self.allow_close = false;
+        } else if discard && let Some(transition) = self.pending_transition.take() {
+            self.execute_transition(transition, ctx);
+        }
+    }
+
+    fn perform_undo(&mut self) {
+        if self.session.undo() {
+            self.after_history_navigation();
+        }
+    }
+
+    fn perform_redo(&mut self) {
+        if self.session.redo() {
+            self.after_history_navigation();
+        }
+    }
+
+    fn perform_revert(&mut self) {
+        if self.session.revert_to_baseline() {
+            self.after_history_navigation();
+        }
+    }
+
+    fn after_history_navigation(&mut self) {
+        self.compiler_error.clear();
+        if self.session.is_dirty() {
+            self.notice = "Capability source changed. Compile before invoking or promoting.".into();
+        } else if self.current_compilation() {
+            self.notice = format!("Compiled revision · {}", self.digest);
+        } else {
+            self.notice = "Restored baseline capability source.".into();
+        }
+    }
+
+    fn handle_editor_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.pending_transition.is_some() {
+            return;
+        }
+        let redo_shortcuts = [
+            egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Z,
+            ),
+            egui::KeyboardShortcut::new(
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                egui::Key::Z,
+            ),
+            egui::KeyboardShortcut::new(
+                egui::Modifiers::MAC_CMD | egui::Modifiers::SHIFT,
+                egui::Key::Z,
+            ),
+            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Y),
+        ];
+        let undo_shortcuts = [
+            egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z),
+            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::Z),
+            egui::KeyboardShortcut::new(egui::Modifiers::MAC_CMD, egui::Key::Z),
+        ];
+        let redo = ctx.input_mut(|input| {
+            redo_shortcuts
+                .iter()
+                .any(|shortcut| input.consume_shortcut(shortcut))
+        });
+        if redo {
+            self.perform_redo();
+            return;
+        }
+        let undo = ctx.input_mut(|input| {
+            undo_shortcuts
+                .iter()
+                .any(|shortcut| input.consume_shortcut(shortcut))
+        });
+        if undo {
+            self.perform_undo();
+        }
+    }
+
     fn catalog_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Capability catalog");
         if ui.button("Refresh catalog").clicked() {
@@ -2251,10 +2426,10 @@ impl Workbench {
         }
         ui.horizontal(|ui| {
             if ui.button("Load balance example").clicked() {
-                self.load_example(false);
+                self.load_example(false, ui.ctx());
             }
             if ui.button("Load subaccount example").clicked() {
-                self.load_example(true);
+                self.load_example(true, ui.ctx());
             }
         });
         let mut selected = None;
@@ -2276,15 +2451,7 @@ impl Workbench {
             });
         }
         if let Some(entry) = selected {
-            self.selected_id = entry.id.clone();
-            self.capability_path = entry.path.clone();
-            self.request(
-                "jarvis.capability.read",
-                json!({"path":entry.path}),
-                &entry.path,
-            );
-            self.request("jarvis.catalog.history", json!({"id":entry.id}), &entry.id);
-            self.tab = Tab::Editor;
+            self.request_transition(PendingTransition::OpenCatalogEntry(entry), ui.ctx());
         }
         ui.separator();
         ui.heading("Promotion history");
@@ -2292,7 +2459,36 @@ impl Workbench {
     }
 
     fn editor_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Capability editor");
+        self.handle_editor_shortcuts(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.heading("Capability editor");
+            if self.session.is_dirty() {
+                ui.colored_label(egui::Color32::from_rgb(200, 120, 20), "Unsaved changes");
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(self.session.can_undo(), egui::Button::new("Undo"))
+                .clicked()
+            {
+                self.perform_undo();
+            }
+            if ui
+                .add_enabled(self.session.can_redo(), egui::Button::new("Redo"))
+                .clicked()
+            {
+                self.perform_redo();
+            }
+            if ui
+                .add_enabled(
+                    self.session.is_dirty(),
+                    egui::Button::new("Revert to baseline"),
+                )
+                .clicked()
+            {
+                self.perform_revert();
+            }
+        });
         editable_text(
             ui,
             "Capability path",
@@ -2303,33 +2499,65 @@ impl Workbench {
         );
         if ui.button("Load capability").clicked() {
             let path = self.capability_path.clone();
-            self.request("jarvis.capability.read", json!({"path":path}), &path);
+            self.request_transition(PendingTransition::LoadCapabilityPath(path), ui.ctx());
         }
-        if let Some(document) = &mut self.editor {
-            if document.ui(ui) {
+        if self.session.forms_stale {
+            ui.colored_label(
+                egui::Color32::from_rgb(200, 120, 20),
+                "Structured forms are out of sync with raw JSON. Fix the JSON syntax error or undo to resume form editing.",
+            );
+            if let Some(document) = &mut self.session.editor {
+                egui::CollapsingHeader::new("Structured capability editor (last valid state)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(false, |ui| {
+                            let _ = document.ui(ui);
+                        });
+                    });
+            }
+        } else if self.session.editor.is_some() {
+            let mut form_result: Option<Result<String, String>> = None;
+            if let Some(document) = &mut self.session.editor
+                && document.ui(ui)
+            {
+                form_result = Some(document.source());
+            }
+            if let Some(result) = form_result {
                 self.notice =
                     "Capability source changed. Compile before invoking or promoting.".into();
-                match document.source() {
-                    Ok(source) => {
-                        self.source = source;
+                match result {
+                    Ok(next_source) => {
+                        let prev_source = self.session.source.clone();
+                        let prev_error = self.session.editor_error.clone();
+                        let prev_stale = self.session.forms_stale;
+                        self.session.record_form_edit(
+                            prev_source,
+                            prev_error,
+                            prev_stale,
+                            next_source,
+                        );
                         self.compiler_error.clear();
-                        self.editor_error.clear();
                     }
                     Err(error) => {
-                        self.editor_error = error;
+                        self.session.editor_error = error;
                     }
                 }
             }
         } else {
-            ui.label("Load or compile a capability to open its structured forms. Raw edits require canonical compilation before forms can preserve them.");
+            ui.label("Load or compile a capability to open its structured forms. Valid raw JSON edits sync forms automatically, while backend compilation remains required before invocation or promotion.");
         }
-        if !self.editor_error.is_empty() {
-            ui.colored_label(egui::Color32::RED, &self.editor_error);
+        if !self.session.editor_error.is_empty() {
+            ui.colored_label(egui::Color32::RED, &self.session.editor_error);
         }
         let label = ui.label("Capability JSON");
+        let now = Instant::now();
+        self.session.flush_raw_edit_if_idle(now);
+        let prev_source =
+            (!self.session.has_pending_raw_edit()).then(|| self.session.source.clone());
         let changed = ui
             .add(
-                egui::TextEdit::multiline(&mut self.source)
+                egui::TextEdit::multiline(&mut self.session.source)
+                    .id_salt("capability-json")
                     .code_editor()
                     .desired_rows(16)
                     .desired_width(f32::INFINITY)
@@ -2339,21 +2567,21 @@ impl Workbench {
             .changed();
         if changed {
             self.compiler_error.clear();
-            self.editor = None;
+            self.session.apply_raw_json_edit_at(prev_source, now);
             self.notice = "Capability source changed. Compile before invoking or promoting.".into();
         }
         ui.horizontal(|ui| {
             if ui.button("Compile").clicked() {
                 self.request(
                     "jarvis.capability.compile",
-                    json!({"source":self.source,"register":false}),
+                    json!({"source":self.session.source,"register":false}),
                     "",
                 );
             }
             if ui.button("Compile & register revision").clicked() {
                 self.request(
                     "jarvis.capability.compile",
-                    json!({"source":self.source,"register":true}),
+                    json!({"source":self.session.source,"register":true}),
                     "",
                 );
             }
@@ -2379,7 +2607,7 @@ impl Workbench {
         }
         egui::CollapsingHeader::new("Revision comparison").show(ui, |ui| {
             ui.label("Equal-position line comparison against the last loaded immutable revision.");
-            for line in revision_diff(&self.baseline, &self.source) {
+            for line in revision_diff(&self.session.baseline, &self.session.source) {
                 ui.monospace(line);
             }
         });
@@ -2448,7 +2676,11 @@ impl Workbench {
         }
     }
 
-    fn load_example(&mut self, subaccount: bool) {
+    fn load_example(&mut self, subaccount: bool, ctx: &egui::Context) {
+        self.request_transition(PendingTransition::LoadExample { subaccount }, ctx);
+    }
+
+    fn execute_load_example(&mut self, subaccount: bool) {
         let path = if subaccount {
             "examples/create-subaccount.json"
         } else {
@@ -2489,9 +2721,10 @@ impl Workbench {
 
     fn current_compilation(&self) -> bool {
         self.capability.is_some()
-            && self.editor_error.is_empty()
+            && self.session.editor_error.is_empty()
+            && !self.session.forms_stale
             && !self.digest.is_empty()
-            && self.source == self.compiled_source
+            && self.session.source == self.compiled_source
             && self.capability_path == self.compiled_path
     }
 
@@ -3502,11 +3735,14 @@ impl Workbench {
                     96,
                     false,
                 );
-                if self.editor.is_none() {
+                if self.session.editor.is_none() {
                     ui.small("Load or compile a capability in the Editor tab to pick targets.");
                 }
                 if ui
-                    .add_enabled(self.editor.is_some(), egui::Button::new("Pick as target"))
+                    .add_enabled(
+                        self.session.editor.is_some(),
+                        egui::Button::new("Pick as target"),
+                    )
                     .clicked()
                 {
                     let key = self.pick_target_key.trim().to_string();
@@ -3578,15 +3814,8 @@ impl Workbench {
         identifier: &str,
         ancestor: &str,
     ) -> Result<(), String> {
-        let document = self
-            .editor
-            .as_ref()
-            .ok_or("Compile or load a capability before picking a semantic target.")?;
-        let mut next = document.clone();
-        next.insert_semantic_target(key, role, name, identifier, ancestor)?;
-        let source = next.source()?;
-        self.editor = Some(next);
-        self.source = source;
+        self.session
+            .insert_semantic_target(key, role, name, identifier, ancestor)?;
         self.compiler_error.clear();
         self.error.clear();
         self.notice = format!(
@@ -3616,8 +3845,18 @@ impl Workbench {
                 let label = ui.label("Click Y inside template");
                 ui.add(egui::DragValue::new(&mut self.anchor_click.y).range(0..=127)).labelled_by(label.id);
             });
-            if self.editor.is_none() { ui.label("Load or compile a capability to receive this target."); }
-            if ui.add_enabled(self.editor.is_some() && !self.busy("jarvis.anchor.create"), egui::Button::new("Create and insert visual anchor")).clicked() {
+            if self.session.editor.is_none() || self.session.forms_stale {
+                ui.label("Load or compile a valid capability to receive this target.");
+            }
+            if ui
+                .add_enabled(
+                    self.session.editor.is_some()
+                        && !self.session.forms_stale
+                        && !self.busy("jarvis.anchor.create"),
+                    egui::Button::new("Create and insert visual anchor"),
+                )
+                .clicked()
+            {
                 let key = self.anchor_key.clone();
                 self.request("jarvis.anchor.create", json!({"run_id":run_id,"observation_id":observation_id,"epoch":epoch,"crop":self.anchor_crop,"search":self.anchor_search,"click":self.anchor_click}), &key);
             }
@@ -3766,13 +4005,7 @@ impl Workbench {
         if let Some(entry) = published
             && ui.button("Review discovered revision in editor").clicked()
         {
-            self.capability_path = entry.path.clone();
-            self.request(
-                "jarvis.capability.read",
-                json!({"path":entry.path}),
-                &entry.path,
-            );
-            self.tab = Tab::Editor;
+            self.request_transition(PendingTransition::ReviewDiscoveredEntry(entry), ui.ctx());
         }
     }
 
@@ -5275,14 +5508,14 @@ mod tests {
         let (mut app, input, _output) = app();
         let source = include_str!("../../../../examples/balance.json");
         app.tab = Tab::Editor;
-        app.source = source.into();
+        app.session.source = source.into();
         app.compiled_source = source.into();
         app.capability_path = "balance.json".into();
         app.compiled_path = app.capability_path.clone();
         app.digest = "old-compiled-digest".into();
         app.notice = "Compiled revision · old-compiled-digest".into();
         app.capability = Some(serde_json::from_str(source).unwrap());
-        app.editor = Some(crate::editor::Document::from_compiled_source(source).unwrap());
+        app.session.editor = Some(crate::editor::Document::from_compiled_source(source).unwrap());
         assert!(app.current_compilation());
         let mut harness = harness(app);
         harness.run_steps(3);
@@ -5303,7 +5536,7 @@ mod tests {
             },
         ));
         harness.run_steps(3);
-        let edited: Value = serde_json::from_str(&harness.state().source).unwrap();
+        let edited: Value = serde_json::from_str(&harness.state().session.source).unwrap();
         assert_eq!(edited["revision"], "2");
         assert_eq!(edited["steps"][0]["input"]["key"], "member_id");
         assert!(!harness.state().current_compilation());
@@ -5315,7 +5548,7 @@ mod tests {
             input.try_recv().is_err(),
             "form editing cannot compile, invoke or approve implicitly"
         );
-        let params = json!({"source":harness.state().source,"register":false});
+        let params = json!({"source":harness.state().session.source,"register":false});
         harness
             .state_mut()
             .request("jarvis.capability.compile", params, "");
@@ -5330,7 +5563,7 @@ mod tests {
     #[test]
     fn anchor_creation_cannot_replace_a_changed_editor() {
         let (mut app, _input, _output) = app();
-        app.source = "changed".into();
+        app.session.source = "changed".into();
         let mut request = pending("jarvis.anchor.create", "visual");
         request.source = Some("original".into());
         request.run_binding = Some(app.run_id.clone());
@@ -5338,8 +5571,8 @@ mod tests {
             .apply_result(&request, json!({"visual":{}}))
             .unwrap_err();
         assert!(error.contains("editor changed"));
-        assert_eq!(app.source, "changed");
-        assert!(app.editor.is_none());
+        assert_eq!(app.session.source, "changed");
+        assert!(app.session.editor.is_none());
     }
 
     #[test]
@@ -5601,7 +5834,7 @@ mod tests {
     fn canonical_compiler_error_reaches_editor_without_local_substitution() {
         let (mut app, input, output) = app();
         app.tab = Tab::Editor;
-        app.source = "{\"invalid\":true}".into();
+        app.session.source = "{\"invalid\":true}".into();
         let mut harness = harness(app);
         harness
             .get_by_role_and_label(Role::Button, "Compile")
@@ -5636,7 +5869,7 @@ mod tests {
     fn changed_path_invalidates_compiled_identity_and_stale_load_is_discarded() {
         let (mut app, _, _) = app();
         app.capability = Some(serde_json::from_value::<Capability>(json!({"schema_version":1,"id":"test","revision":"1","description":"","parameters":[],"steps":[]})).unwrap());
-        app.source = "original".into();
+        app.session.source = "original".into();
         app.compiled_source = "original".into();
         app.digest = "hash".into();
         app.capability_path = "/a.json".into();
@@ -5649,7 +5882,7 @@ mod tests {
             app.apply_result(&pending("jarvis.capability.read", "/a.json"), response)
                 .is_err()
         );
-        assert_eq!(app.source, "original");
+        assert_eq!(app.session.source, "original");
     }
 
     #[test]
@@ -6729,11 +6962,11 @@ mod tests {
     fn picking_node_inserts_semantic_target_syncs_source_and_requires_recompilation() {
         let (mut app, _input, _output) = app();
         let source = include_str!("../../../../examples/balance.json");
-        app.source = source.into();
+        app.session.load_baseline(source.into());
         app.compiled_source = source.into();
         app.digest = "sha256:compiled".into();
         app.capability = Some(serde_json::from_str(source).unwrap());
-        app.editor = Some(Document::from_compiled_source(source).unwrap());
+        app.session.editor = Some(Document::from_compiled_source(source).unwrap());
         assert!(app.current_compilation());
 
         let obs: Observation = serde_json::from_value(json!({
@@ -6810,7 +7043,7 @@ mod tests {
             !state.current_compilation(),
             "picking a semantic target must require canonical compilation before execution"
         );
-        let updated: Value = serde_json::from_str(&state.source).unwrap();
+        let updated: Value = serde_json::from_str(&state.session.source).unwrap();
         assert_eq!(
             updated["targets"]["export_csv"]["strategies"][0]["role"],
             "button"
@@ -7668,5 +7901,430 @@ mod tests {
                 .is_some()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn loaded_editor_app() -> (Workbench, Receiver<Vec<u8>>, SyncSender<Message>) {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.capability.read".into());
+        app.ops.insert("jarvis.catalog.history".into());
+        app.ops.insert("jarvis.anchor.create".into());
+        let source = include_str!("../../../../examples/balance.json");
+        app.tab = Tab::Editor;
+        app.session.load_baseline(source.into());
+        app.compiled_source = source.into();
+        app.capability_path = "examples/balance.json".into();
+        app.compiled_path = app.capability_path.clone();
+        app.contract_path = "scenarios/balance-m1001.contract.json".into();
+        app.digest = "compiled-digest".into();
+        app.capability = Some(serde_json::from_str(source).unwrap());
+        app.inputs = vec![Input {
+            parameter: Parameter {
+                name: "member_id".into(),
+                kind: "string".into(),
+                sensitive: true,
+            },
+            text: "M-9999".into(),
+            currency: "USD".into(),
+            boolean: false,
+        }];
+        (app, input, output)
+    }
+
+    fn set_revision(harness: &mut Harness<'static, Workbench>, value: &str) {
+        let (target_node, target_tree) = harness
+            .get_by_role_and_label(Role::TextInput, "Revision")
+            .accesskit_node()
+            .locate();
+        harness.event(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_node,
+                target_tree,
+                data: Some(egui::accesskit::ActionData::Value(value.into())),
+            },
+        ));
+        harness.run_steps(3);
+    }
+
+    #[test]
+    fn dirty_guard_blocks_catalog_and_example_loads_until_discard_and_resets_history_on_read() {
+        let (mut app, input, _output) = loaded_editor_app();
+        app.entries.push(crate::model::Entry {
+            id: "sub".into(),
+            revision: "1".into(),
+            description: "Create subaccount".into(),
+            sha256: "abc".into(),
+            path: "examples/create-subaccount.json".into(),
+            promoted: false,
+        });
+        let baseline = app.session.baseline.clone();
+        let edited = baseline.replace("\"1\"", "\"2\"");
+        app.session
+            .record_form_edit(baseline.clone(), String::new(), false, edited.clone());
+        app.tab = Tab::Catalog;
+        let mut harness = harness(app);
+        harness.run_steps(3);
+
+        // Clicking Open in catalog_ui shows confirmation modal and sends nothing.
+        harness
+            .get_by_role_and_label(Role::Button, "Open sub / 1")
+            .click();
+        harness.run_steps(3);
+        assert!(input.try_recv().is_err());
+        assert!(harness.query_by_label("Cancel").is_some());
+        assert!(harness.query_by_label("Discard changes").is_some());
+        assert!(harness.state().tab == Tab::Catalog);
+        assert_eq!(harness.state().capability_path, "examples/balance.json");
+        assert_eq!(
+            harness.state().contract_path,
+            "scenarios/balance-m1001.contract.json"
+        );
+        assert_eq!(harness.state().inputs[0].text, "M-9999");
+
+        // Canceling keeps all state intact.
+        harness
+            .get_by_role_and_label(Role::Button, "Cancel")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Discard changes").is_none());
+        assert!(input.try_recv().is_err());
+        assert!(harness.state().tab == Tab::Catalog);
+        assert_eq!(harness.state().session.source, edited);
+        assert_eq!(harness.state().session.baseline, baseline);
+        assert_eq!(harness.state().capability_path, "examples/balance.json");
+        assert_eq!(
+            harness.state().contract_path,
+            "scenarios/balance-m1001.contract.json"
+        );
+        assert_eq!(harness.state().inputs[0].text, "M-9999");
+
+        // Clicking Load subaccount example also opens modal without mutating state.
+        harness
+            .get_by_role_and_label(Role::Button, "Load subaccount example")
+            .click();
+        harness.run_steps(3);
+        assert!(input.try_recv().is_err());
+        assert_eq!(
+            harness.state().contract_path,
+            "scenarios/balance-m1001.contract.json"
+        );
+        assert_eq!(harness.state().inputs.len(), 1);
+
+        // Confirming Discard changes dispatches jarvis.capability.read and updates fields.
+        harness
+            .get_by_role_and_label(Role::Button, "Discard changes")
+            .click();
+        harness.run_steps(3);
+        let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(request["op"], "jarvis.capability.read");
+        assert_eq!(request["params"]["path"], "examples/create-subaccount.json");
+        assert!(harness.state().tab == Tab::Editor);
+        assert_eq!(
+            harness.state().contract_path,
+            "scenarios/subaccount.contract.json"
+        );
+        assert_eq!(harness.state().inputs.len(), 2);
+
+        // Confirmed jarvis.capability.read resets undo/redo stacks and baseline.
+        let sub_source = include_str!("../../../../examples/create-subaccount.json");
+        let cap: Value = serde_json::from_str(sub_source).unwrap();
+        harness
+            .state_mut()
+            .apply_result(
+                &pending("jarvis.capability.read", "examples/create-subaccount.json"),
+                json!({
+                    "capability": cap,
+                    "digest": "new-digest",
+                    "source": sub_source
+                }),
+            )
+            .unwrap();
+        assert!(!harness.state().session.is_dirty());
+        assert!(!harness.state().session.can_undo());
+        assert!(!harness.state().session.can_redo());
+    }
+
+    #[test]
+    fn dirty_guard_blocks_editor_load_and_discovery_review_until_discard() {
+        let (mut app, input, _output) = loaded_editor_app();
+        let baseline = app.session.baseline.clone();
+        let edited = baseline.replace("\"1\"", "\"2\"");
+        app.session
+            .record_form_edit(baseline, String::new(), false, edited);
+        app.entries.push(crate::model::Entry {
+            id: "disc".into(),
+            revision: "3".into(),
+            description: "Discovered".into(),
+            sha256: "def".into(),
+            path: "examples/create-subaccount.json".into(),
+            promoted: false,
+        });
+        app.discovery = Some(Payload::from_value(
+            json!({"capability": {"id": "disc", "revision": "3"}}),
+        ));
+        let mut harness = harness(app);
+        harness.run_steps(3);
+
+        // Editor Load capability is guarded.
+        harness
+            .get_by_role_and_label(Role::Button, "Load capability")
+            .click();
+        harness.run_steps(3);
+        assert!(input.try_recv().is_err());
+        assert!(harness.query_by_label("Discard changes").is_some());
+        harness
+            .get_by_role_and_label(Role::Button, "Cancel")
+            .click();
+        harness.run_steps(3);
+        assert!(input.try_recv().is_err());
+
+        // Discovery review is guarded.
+        harness.state_mut().tab = Tab::Discovery;
+        harness.run_steps(3);
+        harness
+            .get_by_role_and_label(Role::Button, "Review discovered revision in editor")
+            .click();
+        harness.run_steps(3);
+        assert!(input.try_recv().is_err());
+        assert!(harness.state().tab == Tab::Discovery);
+        assert_eq!(harness.state().capability_path, "examples/balance.json");
+
+        harness
+            .get_by_role_and_label(Role::Button, "Discard changes")
+            .click();
+        harness.run_steps(3);
+        let request: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(request["op"], "jarvis.capability.read");
+        assert_eq!(request["params"]["path"], "examples/create-subaccount.json");
+        assert!(harness.state().tab == Tab::Editor);
+    }
+
+    #[test]
+    fn dirty_guard_intercepts_window_close_with_cancel_close_command() {
+        let (mut app, _input, _output) = loaded_editor_app();
+        let baseline = app.session.baseline.clone();
+        let edited = baseline.replace("\"1\"", "\"2\"");
+        app.session
+            .record_form_edit(baseline, String::new(), false, edited);
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        harness
+            .input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        harness.step();
+        let commands = harness
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default();
+        assert!(
+            commands.contains(&egui::ViewportCommand::CancelClose),
+            "dirty window close must emit CancelClose"
+        );
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Discard changes").is_some());
+
+        // Cancel dismisses modal and keeps allow_close false.
+        harness
+            .get_by_role_and_label(Role::Button, "Cancel")
+            .click();
+        harness.run_steps(2);
+        assert!(!harness.state().allow_close);
+        assert!(harness.query_by_label("Discard changes").is_none());
+
+        // Request close again and confirm discard.
+        harness
+            .input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "Discard changes")
+            .click();
+        harness.step();
+        let close_commands = harness
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default();
+        assert!(harness.state().allow_close);
+        assert!(
+            close_commands.contains(&egui::ViewportCommand::Close),
+            "confirming discard on close must emit Close"
+        );
+    }
+
+    #[test]
+    fn dirty_indicators_show_in_nav_and_header_and_clear_on_revert() {
+        let (app, _input, _output) = loaded_editor_app();
+        let mut harness = harness(app);
+        harness.run_steps(3);
+
+        assert!(harness.query_by_label("Editor & invocation").is_some());
+        assert!(harness.query_by_label("Editor & invocation •").is_none());
+        assert!(harness.query_by_label("Unsaved changes").is_none());
+
+        set_revision(&mut harness, "2");
+        assert!(harness.query_by_label("Editor & invocation •").is_some());
+        assert!(harness.query_by_label("Unsaved changes").is_some());
+
+        harness
+            .get_by_role_and_label(Role::Button, "Revert to baseline")
+            .click();
+        harness.run_steps(3);
+        assert!(!harness.state().session.is_dirty());
+        assert!(harness.query_by_label("Editor & invocation").is_some());
+        assert!(harness.query_by_label("Editor & invocation •").is_none());
+        assert!(harness.query_by_label("Unsaved changes").is_none());
+
+        // Revert itself is undoable.
+        harness.get_by_role_and_label(Role::Button, "Undo").click();
+        harness.run_steps(3);
+        assert!(harness.state().session.is_dirty());
+        assert!(harness.query_by_label("Editor & invocation •").is_some());
+        assert!(harness.query_by_label("Unsaved changes").is_some());
+    }
+
+    #[test]
+    fn undo_redo_across_forms_anchor_and_shortcuts() {
+        let (mut app, _input, _output) = loaded_editor_app();
+        app.run_id = "run-1".into();
+        let mut harness = harness(app);
+        harness.run_steps(3);
+
+        // 1. Structured form edit.
+        set_revision(&mut harness, "2");
+        assert!(harness.state().session.source.contains("\"2\""));
+        assert!(harness.state().session.can_undo());
+
+        // 2. Visual anchor insertion.
+        let mut req = pending("jarvis.anchor.create", "visual_btn");
+        req.source = Some(harness.state().session.source.clone());
+        req.run_binding = Some("run-1".into());
+        let anchor_value = json!({
+            "visual": {
+                "png_base64": "test-png",
+                "sha256": "a".repeat(64),
+                "width": 16,
+                "height": 16,
+                "frame_width": 64,
+                "frame_height": 64,
+                "window_width": 64.0,
+                "window_height": 64.0,
+                "scale": 1.0,
+                "search": {"x": 0, "y": 0, "width": 32, "height": 32},
+                "click": {"x": 8, "y": 8}
+            }
+        });
+        harness
+            .state_mut()
+            .apply_result(&req, anchor_value)
+            .unwrap();
+        harness.run_steps(2);
+        assert!(harness.state().session.source.contains("visual_btn"));
+
+        // 3. Ctrl+Z undoes anchor insertion.
+        harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Z);
+        harness.run_steps(2);
+        assert!(!harness.state().session.source.contains("visual_btn"));
+        assert!(harness.state().session.source.contains("\"2\""));
+
+        // 4. Ctrl+Z again undoes form edit back to baseline.
+        harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Z);
+        harness.run_steps(2);
+        assert!(!harness.state().session.is_dirty());
+
+        // 5. Ctrl+Shift+Z redoes form edit.
+        harness.key_press_modifiers(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Z);
+        harness.run_steps(2);
+        assert!(harness.state().session.source.contains("\"2\""));
+
+        // 6. Ctrl+Y redoes anchor insertion.
+        harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Y);
+        harness.run_steps(2);
+        assert!(harness.state().session.source.contains("visual_btn"));
+
+        // 7. Toolbar Undo / Redo buttons work identically.
+        harness.get_by_role_and_label(Role::Button, "Undo").click();
+        harness.run_steps(2);
+        assert!(!harness.state().session.source.contains("visual_btn"));
+        harness.get_by_role_and_label(Role::Button, "Redo").click();
+        harness.run_steps(2);
+        assert!(harness.state().session.source.contains("visual_btn"));
+    }
+
+    #[test]
+    fn raw_json_edits_resync_forms_without_certifying_and_preserve_on_syntax_error() {
+        let (app, _input, _output) = loaded_editor_app();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 2000.0))
+            .build_ui_state(|ui, app| app.draw(ui), app);
+        harness.run_steps(3);
+        assert!(harness.state().current_compilation());
+
+        // Focus Capability JSON and paste valid edited JSON.
+        harness
+            .get_by_role_and_label(Role::MultilineTextInput, "Capability JSON")
+            .click();
+        harness.run_steps(2);
+        let valid_edit = harness
+            .state()
+            .session
+            .source
+            .replace("\"revision\": \"1\"", "\"revision\": \"5\"");
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness.event(egui::Event::Paste(valid_edit));
+        harness.run_steps(3);
+
+        assert!(harness.state().session.editor.is_some());
+        assert!(!harness.state().session.forms_stale);
+        assert!(!harness.state().current_compilation());
+        assert!(
+            harness
+                .state()
+                .session
+                .editor
+                .as_ref()
+                .unwrap()
+                .source()
+                .unwrap()
+                .contains("\"5\"")
+        );
+
+        // Flush coalescing batch so the next invalid edit is a separate undo step.
+        harness.state_mut().session.flush_raw_edit();
+
+        // Introduce invalid JSON syntax while keeping focus on Capability JSON.
+        harness.event(egui::Event::Text("{broken".into()));
+        harness.run_steps(3);
+        assert!(
+            harness.state().session.editor.is_some(),
+            "temporarily invalid raw JSON must not wipe last valid Document"
+        );
+        assert!(harness.state().session.forms_stale);
+        assert!(!harness.state().current_compilation());
+        assert!(
+            harness
+                .query_by_label("Structured forms are out of sync with raw JSON. Fix the JSON syntax error or undo to resume form editing.")
+                .is_some()
+        );
+
+        // Ctrl+Z while Capability JSON has focus uses unified stack and resyncs forms.
+        harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Z);
+        harness.run_steps(3);
+        assert!(!harness.state().session.forms_stale);
+        assert!(harness.state().session.editor.is_some());
+        assert!(harness.state().session.editor_error.is_empty());
+        assert!(!harness.state().current_compilation());
     }
 }
