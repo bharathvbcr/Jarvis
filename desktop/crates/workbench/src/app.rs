@@ -1,4 +1,8 @@
 use crate::editor::{PixelPoint, PixelRect, VisualAnchor, rect_ui};
+use crate::gates::{
+    self, ActionGate, AssistedRecoveryGateInput, HumanActionGateInput, StartDiscoveryGateInput,
+    StartRunGateInput,
+};
 use crate::model::{
     Action, Capability, Control, DiscoveryStatus, DoctorReport, Entry, EvidenceReport, Input,
     InputsProfile, Node, Observation, Payload, PermissionState, PromotionHistory, Reconciliation,
@@ -852,6 +856,25 @@ impl Workbench {
         }
         let enabled = self.is_connected() && self.pending.len() < MAX_PENDING && extra_enabled;
         ui.add_enabled(enabled, egui::Button::new(label)).clicked()
+    }
+
+    fn gated_action_button(
+        &self,
+        ui: &mut egui::Ui,
+        label: &str,
+        busy_label: &str,
+        op: &str,
+        gate: &ActionGate,
+    ) -> bool {
+        if self.busy(op) {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.add_enabled(false, egui::Button::new(busy_label));
+            });
+            return false;
+        }
+        let available = self.is_connected() && self.pending.len() < MAX_PENDING;
+        gates::gated_button_in_row(ui, label, gate, available).clicked()
     }
 
     fn fail_async_op(&mut self, op: &str, subject: &str, error: &str) {
@@ -2964,6 +2987,8 @@ impl Workbench {
                 }
             }
         }
+        let promote_gate =
+            gates::promote_revision(self.current_compilation(), self.capability_path.is_empty());
         ui.horizontal_wrapped(|ui| {
             if self.action_button(
                 ui,
@@ -2991,18 +3016,19 @@ impl Workbench {
                     "",
                 );
             }
-            if self.action_button(
+            if self.gated_action_button(
                 ui,
                 "Promote revision",
                 "Promoting revision…",
                 "jarvis.catalog.promote",
-                self.current_compilation() && !self.capability_path.is_empty(),
+                &promote_gate,
             ) && let Some(capability) = &self.capability
             {
                 let params = json!({"id":capability.id,"revision":capability.revision});
                 self.request("jarvis.catalog.promote", params, "");
             }
         });
+        gates::gate_hint(ui, Some("Promote revision"), &promote_gate);
         if !self.compiler_error.is_empty() {
             ui.colored_label(egui::Color32::RED, &self.compiler_error);
         }
@@ -3060,13 +3086,17 @@ impl Workbench {
             96,
             false,
         );
-        if self.action_button(
+        let codegen_gate =
+            gates::generate_go_binding(self.current_compilation(), self.capability_path.is_empty());
+        let generate = self.gated_action_button(
             ui,
             "Generate Go binding",
             "Generating Go binding…",
             "jarvis.codegen",
-            ready,
-        ) {
+            &codegen_gate,
+        );
+        gates::gate_hint(ui, None, &codegen_gate);
+        if generate {
             self.request(
                 "jarvis.codegen",
                 json!({"capability_path":self.capability_path,"package_name":self.package_name}),
@@ -3302,19 +3332,24 @@ impl Workbench {
                 ui.label(
                     "Assisted recovery is requested explicitly while paused and leaves resumption to you.",
                 );
-                let can_start = self.current_compilation()
-                    && self.run_list.desktop_owner.is_empty()
-                    && !self.capability_path.is_empty()
-                    && !self.contract_path.is_empty()
-                    && self.discovery_finished
-                    && self.run.as_ref().is_none_or(|r| r.finished);
-                if self.action_button(
+                let start_run_gate = gates::start_native_run(StartRunGateInput {
+                    current_compilation: self.current_compilation(),
+                    capability_path_empty: self.capability_path.is_empty(),
+                    contract_path_empty: self.contract_path.is_empty(),
+                    desktop_owner_active: !self.run_list.desktop_owner.is_empty(),
+                    run_start_busy: self.busy("jarvis.run.start"),
+                    discovery_finished: self.discovery_finished,
+                    active_run_unfinished: self.run.as_ref().is_some_and(|r| !r.finished),
+                });
+                let start = self.gated_action_button(
                     ui,
                     "Start native run",
                     "Starting native run…",
                     "jarvis.run.start",
-                    can_start,
-                ) {
+                    &start_run_gate,
+                );
+                gates::gate_hint(ui, None, &start_run_gate);
+                if start {
                     self.start_run();
                 }
             });
@@ -3467,6 +3502,8 @@ impl Workbench {
                 });
             }
             if run.state.phase == "paused" {
+                let control_in_flight =
+                    self.busy("jarvis.run.control") || self.control_pending.is_some();
                 ui.group(|ui| {
                     ui.heading("Human control of this session");
                     ui.label("Each press sends one broker action, bound to this session and fresh observation.");
@@ -3484,14 +3521,26 @@ impl Workbench {
                             format!("Recovery blocked: {reason}"),
                         );
                     }
+                    let assist_gate = gates::assisted_recovery(AssistedRecoveryGateInput {
+                        ready: connected,
+                        snapshot_valid: self.snapshot_valid,
+                        run_assisted: self.run_assisted,
+                        assistance_status: &run.assistance,
+                        assist_busy,
+                        control_in_flight,
+                    });
                     ui.horizontal(|ui| {
-                        let can_assist =
-                            idle && !assist_busy && readiness.eligible && !readiness.running;
-                        if ui
-                            .add_enabled(can_assist, egui::Button::new("Request one assisted recovery"))
-                            .clicked()
-                        {
+                        let can_assist = idle
+                            && assist_gate.enabled()
+                            && readiness.eligible
+                            && !readiness.running;
+                        let response = ui
+                            .add_enabled(can_assist, egui::Button::new("Request one assisted recovery"));
+                        if response.clicked() {
                             assist = true;
+                        }
+                        if !assist_gate.enabled() {
+                            response.on_disabled_hover_text(assist_gate.tooltip_text());
                         }
                         if readiness.running {
                             let can_cancel_assist =
@@ -3504,6 +3553,7 @@ impl Workbench {
                             }
                         }
                     });
+                    gates::gate_hint(ui, None, &assist_gate);
                     ui.label("After assisted recovery, inspect the new capture and resume manually.");
                     ui.horizontal(|ui| {
                         for (kind,label) in [("focus","Focus attached window"),("refresh","Capture current state")] {
@@ -3513,12 +3563,63 @@ impl Workbench {
                     let observation = run.observation.as_ref().filter(|o| o.complete && o.epoch == run.state.epoch);
                     if let Some(observation) = observation {
                         ui.label(format!("{} · PID {} · window {}", observation.window.title, observation.window.pid, observation.window.window_id));
-                        egui::ComboBox::from_label("Human action target").selected_text(if self.selected_node.is_empty() { "Choose a captured control" } else { &self.selected_node }).show_ui(ui, |ui| {
-                            for node in &observation.nodes { if node.enabled { ui.selectable_value(&mut self.selected_node, node.id.clone(), format!("{}: {} [{}]", node.role, node.name, node.id)); } }
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.human_kind, "press".into(), "Press control");
+                            ui.selectable_value(&mut self.human_kind, "set_value".into(), "Set value");
                         });
-                        ui.horizontal(|ui| { ui.selectable_value(&mut self.human_kind, "press".into(), "Press control"); ui.selectable_value(&mut self.human_kind, "set_value".into(), "Set value"); });
-                        if self.human_kind == "set_value" { editable_text(ui, "Human replacement text", "human-text", &mut self.human_text, 65536, false); }
-                        if ui.add_enabled(idle && !self.selected_node.is_empty(), egui::Button::new("Apply this human action")).clicked() { human = true; }
+                        let compatible_nodes =
+                            gates::compatible_human_nodes(&observation.nodes, &self.human_kind);
+                        if !self.selected_node.is_empty()
+                            && !compatible_nodes
+                                .iter()
+                                .any(|node| node.id == self.selected_node)
+                        {
+                            self.selected_node.clear();
+                        }
+                        let selected_label = compatible_nodes
+                            .iter()
+                            .find(|node| node.id == self.selected_node)
+                            .map(|node| gates::format_takeover_node_label(node))
+                            .unwrap_or_else(|| {
+                                if compatible_nodes.is_empty() {
+                                    "No compatible controls for this action".into()
+                                } else {
+                                    "Choose a compatible control".into()
+                                }
+                            });
+                        egui::ComboBox::from_label("Human action target")
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                if compatible_nodes.is_empty() {
+                                    ui.weak("No compatible controls available for this action.");
+                                } else {
+                                    for node in &compatible_nodes {
+                                        ui.selectable_value(
+                                            &mut self.selected_node,
+                                            node.id.clone(),
+                                            gates::format_takeover_node_label(node),
+                                        );
+                                    }
+                                }
+                            });
+                        if self.human_kind == "set_value" {
+                            editable_text(ui, "Human replacement text", "human-text", &mut self.human_text, 65536, false);
+                        }
+                        let has_compatible_selection = compatible_nodes
+                            .iter()
+                            .any(|node| node.id == self.selected_node);
+                        let human_gate = gates::human_action(HumanActionGateInput {
+                            ready: connected,
+                            snapshot_valid: self.snapshot_valid,
+                            control_in_flight,
+                            action_kind: &self.human_kind,
+                            compatible_count: compatible_nodes.len(),
+                            has_compatible_selection,
+                        });
+                        if gates::gated_button_in_row(ui, "Apply this human action", &human_gate, idle).clicked() {
+                            human = true;
+                        }
+                        gates::gate_hint(ui, None, &human_gate);
                     } else { ui.label("Capture a fresh state in this epoch before choosing a target."); }
                 });
             }
@@ -4429,17 +4530,14 @@ impl Workbench {
             64,
             false,
         );
-        if ui
-            .add_enabled(
-                gemini_configured
-                    && self.discovery_finished
-                    && self.run.as_ref().is_none_or(|r| r.finished)
-                    && !self.discovery_task.trim().is_empty()
-                    && !self.busy("jarvis.discovery.start"),
-                egui::Button::new("Start discovery"),
-            )
-            .clicked()
-        {
+        let discovery_gate = gates::start_discovery(StartDiscoveryGateInput {
+            gemini_configured,
+            task_empty: self.discovery_task.trim().is_empty(),
+            discovery_finished: self.discovery_finished,
+            active_run_unfinished: self.run.as_ref().is_some_and(|r| !r.finished),
+            discovery_start_busy: self.busy("jarvis.discovery.start"),
+        });
+        if gates::gated_button(ui, "Start discovery", &discovery_gate).clicked() {
             match self.discovery_inputs() {
                 Ok(mut params) => {
                     params["task"] = json!(self.discovery_task);
@@ -4819,13 +4917,19 @@ impl Workbench {
         if let Some(run) = &self.run {
             ui.label(format!("Evidence directory: {}", run.evidence_dir));
         }
-        if self.action_button(
+        let run_selected = !self.run_id.is_empty();
+        let snapshot_loaded = self.run.is_some();
+        let run_finished = self.run.as_ref().is_some_and(|r| r.finished);
+        let verify_gate = gates::verify_evidence(run_selected, snapshot_loaded, run_finished);
+        let verify = self.gated_action_button(
             ui,
             "Verify recorded evidence",
             "Verifying recorded evidence…",
             "jarvis.evidence.verify",
-            !self.run_id.is_empty() && self.run.as_ref().is_some_and(|r| r.finished),
-        ) {
+            &verify_gate,
+        );
+        gates::gate_hint(ui, None, &verify_gate);
+        if verify {
             let id = self.run_id.clone();
             self.request("jarvis.evidence.verify", json!({"run_id":id}), &id);
         }
@@ -4839,15 +4943,21 @@ impl Workbench {
             4096,
             false,
         );
-        if self.action_button(
+        let export_gate = gates::export_evidence(
+            run_selected,
+            snapshot_loaded,
+            run_finished,
+            &self.export_path,
+        );
+        let export = self.gated_action_button(
             ui,
             "Export evidence bundle",
             "Exporting evidence bundle…",
             "jarvis.evidence.export",
-            !self.run_id.is_empty()
-                && self.export_path.ends_with(".zip")
-                && self.run.as_ref().is_some_and(|r| r.finished),
-        ) {
+            &export_gate,
+        );
+        gates::gate_hint(ui, None, &export_gate);
+        if export {
             let id = self.run_id.clone();
             self.request(
                 "jarvis.evidence.export",
@@ -4875,15 +4985,20 @@ impl Workbench {
         ) {
             self.request("jarvis.trace.load", json!({"path":self.trace_path}), "");
         }
-        if self.action_button(
+        let replay_gate = gates::replay_trace(
+            self.current_compilation(),
+            self.capability_path.is_empty(),
+            self.trace_path.is_empty(),
+        );
+        let replay = self.gated_action_button(
             ui,
             "Replay trace & compare final state",
             "Replaying trace…",
             "jarvis.trace.replay",
-            self.current_compilation()
-                && !self.capability_path.is_empty()
-                && !self.trace_path.is_empty(),
-        ) {
+            &replay_gate,
+        );
+        gates::gate_hint(ui, None, &replay_gate);
+        if replay {
             match self.invocation() {
                 Ok(params) => {
                     self.request("jarvis.trace.replay", json!({"path":self.trace_path,"capability_path":self.capability_path,"inputs":params["inputs"]}), "");
@@ -9520,5 +9635,492 @@ mod tests {
         app.pending.clear();
         app.disconnect("stopped".into(), Some(1));
         assert_eq!(app.next_repaint_delay(now), None);
+    }
+
+    fn compiled_registered_app() -> (Workbench, Receiver<Vec<u8>>, SyncSender<Message>) {
+        let (mut app, input, output) = app();
+        let source = include_str!("../../../../examples/balance.json");
+        app.tab = Tab::Run;
+        app.session.load_baseline(source.into());
+        app.compiled_source = source.into();
+        app.capability_path = "examples/balance.json".into();
+        app.compiled_path = app.capability_path.clone();
+        app.contract_path = "scenarios/balance-m1001.contract.json".into();
+        app.digest = "compiled-digest".into();
+        app.capability = Some(serde_json::from_str(source).unwrap());
+        (app, input, output)
+    }
+
+    #[test]
+    fn editor_unregistered_compiled_edit_explains_registration_blocker_for_promote_run_and_codegen()
+    {
+        let (mut app, input, _output) = compiled_registered_app();
+        app.contract_path.clear();
+        let mut edited: Value = serde_json::from_str(&app.session.source).unwrap();
+        edited["revision"] = json!("2");
+        app.session.source = serde_json::to_string_pretty(&edited).unwrap();
+        let mut request = pending("jarvis.capability.compile", "");
+        request.source = Some(app.session.source.clone());
+        app.apply_result(
+            &request,
+            json!({
+                "capability": edited,
+                "digest": "new-digest",
+            }),
+        )
+        .unwrap();
+        assert!(app.current_compilation());
+        assert!(app.capability_path.is_empty());
+
+        let mut harness = harness(app);
+        for (tab, button, hint) in [
+            (
+                Tab::Editor,
+                "Promote revision",
+                "Promote revision blocked: register the compiled revision first.",
+            ),
+            (
+                Tab::Run,
+                "Start native run",
+                "Blocked: register the compiled revision and provide an acceptance contract path.",
+            ),
+            (
+                Tab::Bindings,
+                "Generate Go binding",
+                "Blocked: register the compiled revision first.",
+            ),
+        ] {
+            harness.state_mut().tab = tab;
+            harness.run_steps(3);
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, button)
+                    .accesskit_node()
+                    .is_disabled(),
+                "{button} must be disabled when revision is unregistered"
+            );
+            assert!(
+                harness.query_by_label(hint).is_some(),
+                "expected hint `{hint}` on {button}"
+            );
+        }
+        assert!(
+            input.try_recv().is_err(),
+            "rendering prerequisite hints must not dispatch any backend request"
+        );
+    }
+
+    type GateCase = (&'static str, fn(&mut Workbench), &'static str);
+
+    #[test]
+    fn start_native_run_explains_launcher_preconditions_and_stays_synchronized() {
+        let cases: [GateCase; 5] = [
+            (
+                "uncompiled source",
+                |app| app.session.source.push('\n'),
+                "Blocked: compile the current capability source.",
+            ),
+            (
+                "unregistered revision",
+                |app| {
+                    app.capability_path.clear();
+                    app.compiled_path.clear();
+                },
+                "Blocked: register the compiled revision.",
+            ),
+            (
+                "missing contract path",
+                |app| app.contract_path.clear(),
+                "Blocked: provide an acceptance contract path.",
+            ),
+            (
+                "active desktop owner",
+                |app| app.run_list.desktop_owner = "run-other".into(),
+                "Blocked: wait for the active desktop session to release input.",
+            ),
+            (
+                "active discovery",
+                |app| app.discovery_finished = false,
+                "Blocked: wait for the active discovery session to finish.",
+            ),
+        ];
+
+        let (app_ready, _input, _output) = compiled_registered_app();
+        let ready_harness = harness(app_ready);
+        assert!(
+            !ready_harness
+                .get_by_role_and_label(Role::Button, "Start native run")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        for (name, mutate, expected_hint) in cases {
+            let (mut app, input, _output) = compiled_registered_app();
+            mutate(&mut app);
+            let harness = harness(app);
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, "Start native run")
+                    .accesskit_node()
+                    .is_disabled(),
+                "Start native run must be disabled for case: {name}"
+            );
+            assert!(
+                harness.query_all_by_label(expected_hint).next().is_some(),
+                "expected hint `{expected_hint}` for case: {name}"
+            );
+            assert!(input.try_recv().is_err());
+        }
+
+        let (mut app, input, _output) = compiled_registered_app();
+        app.pending
+            .insert("in-flight".into(), pending("jarvis.run.start", ""));
+        let harness = harness(app);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Starting native run…")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Blocked: wait for the pending run launch request to finish.")
+                .is_some()
+        );
+        assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn assisted_recovery_explains_opt_in_prior_run_and_in_flight_blockers() {
+        let cases: [GateCase; 4] = [
+            (
+                "opt-in unchecked",
+                |app| app.run_assisted = false,
+                "Blocked: enable assisted recovery before starting this run.",
+            ),
+            (
+                "assistance already ran",
+                |app| {
+                    app.run_assisted = true;
+                    app.run.as_mut().unwrap().assistance = "completed".into();
+                },
+                "Blocked: assisted recovery already ran for this session.",
+            ),
+            (
+                "assistance currently running",
+                |app| {
+                    app.run_assisted = true;
+                    app.run.as_mut().unwrap().assistance = "running".into();
+                },
+                "Blocked: wait for assisted recovery to finish.",
+            ),
+            (
+                "assistance request in flight",
+                |app| {
+                    app.run_assisted = true;
+                    app.pending
+                        .insert("assist-1".into(), pending("jarvis.run.assist", "run-1"));
+                },
+                "Blocked: wait for the in-flight request to finish.",
+            ),
+        ];
+
+        for (name, mutate, expected_hint) in cases {
+            let (mut app, _input, _output) = app();
+            app.tab = Tab::Run;
+            app.run_id = "run-1".into();
+            let mut run = snapshot();
+            run.state.phase = "paused".into();
+            app.run = Some(run);
+            mutate(&mut app);
+            let harness = harness(app);
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, "Request one assisted recovery")
+                    .accesskit_node()
+                    .is_disabled(),
+                "assisted recovery must be disabled for case: {name}"
+            );
+            assert!(
+                harness.query_by_label(expected_hint).is_some(),
+                "expected hint `{expected_hint}` for case: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn paused_takeover_filters_targets_shows_badges_and_clears_incompatible_selection() {
+        let (mut app, input, _output) = app();
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        let mut run: RunSnapshot = serde_json::from_value(json!({
+            "run_id": "run-1",
+            "state": {
+                "run_id": "run-1",
+                "session_id": "desktop-1",
+                "epoch": 3,
+                "sequence": 14,
+                "phase": "paused",
+                "capability_sha256": "abc",
+                "step_index": 0,
+                "observation": {"id": "obs-14", "target_id": "", "matches": 0, "complete": true, "actionable": true}
+            },
+            "finished": false,
+            "records": [],
+            "observation": {
+                "observation_id": "obs-14",
+                "epoch": 3,
+                "complete": true,
+                "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                "nodes": [
+                    {"id": "btn-submit", "role": "button", "name": "Submit", "value": null, "enabled": true, "editable": false, "actions": ["press"]},
+                    {"id": "lbl-readonly", "role": "text_field", "name": "Balance", "value": "$10", "enabled": true, "editable": false, "actions": ["set_value"]},
+                    {"id": "inp-member", "role": "text_field", "name": "Member ID", "value": "", "enabled": true, "editable": true, "actions": ["press", "set_value"]},
+                    {"id": "btn-disabled", "role": "button", "name": "Locked", "value": null, "enabled": false, "editable": false, "actions": ["press"]}
+                ],
+                "screenshot": {"mime_type": "image/png", "base64": "", "width": 32, "height": 32}
+            }
+        }))
+        .unwrap();
+        app.run = Some(run.clone());
+        let mut harness = harness(app);
+
+        // Initially no node is selected under Press control.
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Apply this human action")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label("Blocked: select a compatible target control.")
+                .is_some()
+        );
+
+        // Open ComboBox under Press control and verify only press-compatible enabled nodes appear with badges.
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Human action target")
+            .click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("button: Submit (btn-submit) [press]")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label("text_field: Member ID (inp-member) [press] [editable]")
+                .is_some()
+        );
+        assert!(harness.query_by_label_contains("lbl-readonly").is_none());
+        assert!(harness.query_by_label_contains("btn-disabled").is_none());
+
+        // Select Submit button -> Apply button becomes enabled.
+        harness
+            .get_by_label("button: Submit (btn-submit) [press]")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().selected_node, "btn-submit");
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Apply this human action")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        // Switch to Set value -> incompatible button selection is cleared and Apply disables.
+        harness.get_by_label("Set value").click();
+        harness.run_steps(3);
+        assert!(harness.state().selected_node.is_empty());
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Apply this human action")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        // Open ComboBox under Set value -> only editable set_value node appears.
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Human action target")
+            .click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("text_field: Member ID (inp-member) [press] [editable]")
+                .is_some()
+        );
+        assert!(harness.query_by_label_contains("btn-submit").is_none());
+        assert!(harness.query_by_label_contains("lbl-readonly").is_none());
+
+        // When no editable controls exist in the capture, Apply stays disabled with a specific explanation.
+        run.observation
+            .as_mut()
+            .unwrap()
+            .nodes
+            .retain(|n| n.id == "btn-submit");
+        harness.state_mut().run = Some(run);
+        harness.run_steps(3);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Apply this human action")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label(
+                    "Blocked: no editable controls in this capture support setting a value."
+                )
+                .is_some()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Apply this human action")
+            .click();
+        harness.run_steps(3);
+        assert!(input.try_recv().is_err());
+        assert!(harness.state().error.is_empty());
+    }
+
+    #[test]
+    fn discovery_and_evidence_gates_show_inline_hints_and_stay_synchronized() {
+        // Discovery tab checks.
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Discovery;
+        let mut harness = harness(app);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Start discovery")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label(
+                    "Blocked: configure the Gemini credential and enter a discovery task description."
+                )
+                .is_some()
+        );
+
+        harness.state_mut().ops.insert("jarvis.doctor".into());
+        harness
+            .state_mut()
+            .apply_result(&pending("jarvis.doctor", ""), sample_diagnostic(true, true))
+            .unwrap();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("Blocked: enter a discovery task description.")
+                .is_some()
+        );
+
+        harness.state_mut().discovery_task = "Find member balance".into();
+        harness.state_mut().discovery_finished = false;
+        harness.state_mut().run = Some(snapshot());
+        harness.run_steps(3);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Start discovery")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_label(
+                    "Blocked: wait for the current discovery session to finish and wait for the active run to finish."
+                )
+                .is_some()
+        );
+
+        harness.state_mut().discovery_finished = true;
+        harness.state_mut().run = None;
+        harness.run_steps(3);
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Start discovery")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        // Evidence tab checks.
+        harness.state_mut().tab = Tab::Evidence;
+        harness.run_steps(3);
+        for button in [
+            "Verify recorded evidence",
+            "Export evidence bundle",
+            "Replay trace & compare final state",
+        ] {
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, button)
+                    .accesskit_node()
+                    .is_disabled(),
+                "{button} must be disabled without prerequisites"
+            );
+        }
+        assert!(
+            harness
+                .query_by_label("Blocked: select a finished run first.")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label(
+                    "Blocked: select a finished run first and enter an export path ending in .zip."
+                )
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label(
+                    "Blocked: compile a capability in the Editor tab, register the compiled capability in the Editor tab, and enter an offline trace path."
+                )
+                .is_some()
+        );
+
+        // Unfinished run + non-.zip export path.
+        harness.state_mut().run_id = "run-1".into();
+        harness.state_mut().run = Some(snapshot());
+        harness.state_mut().export_path = "/tmp/evidence.tar".into();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("Blocked: wait for the selected run to finish.")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label(
+                    "Blocked: wait for the selected run to finish and use a .zip file suffix for the export path."
+                )
+                .is_some()
+        );
+
+        // Satisfy all Evidence tab prerequisites.
+        let source = include_str!("../../../../examples/balance.json");
+        let state = harness.state_mut();
+        state.run.as_mut().unwrap().finished = true;
+        state.export_path = "/tmp/evidence.zip".into();
+        state.session.source = source.into();
+        state.compiled_source = source.into();
+        state.capability_path = "examples/balance.json".into();
+        state.compiled_path = state.capability_path.clone();
+        state.digest = "compiled-digest".into();
+        state.capability = Some(serde_json::from_str(source).unwrap());
+        state.trace_path = "/tmp/trace.json".into();
+        harness.run_steps(3);
+        for button in [
+            "Verify recorded evidence",
+            "Export evidence bundle",
+            "Replay trace & compare final state",
+        ] {
+            assert!(
+                !harness
+                    .get_by_role_and_label(Role::Button, button)
+                    .accesskit_node()
+                    .is_disabled(),
+                "{button} must be enabled once prerequisites are met"
+            );
+        }
     }
 }
