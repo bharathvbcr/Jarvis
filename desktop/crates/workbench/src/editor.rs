@@ -228,6 +228,26 @@ struct Limits {
 }
 
 impl Document {
+    pub fn visual_anchor(&self, key: &str) -> Option<&VisualAnchor> {
+        self.targets.get(key)?.visual.as_ref()
+    }
+
+    pub fn update_visual_anchor(
+        &mut self,
+        key: &str,
+        search: PixelRect,
+        click: PixelPoint,
+    ) -> Result<(), String> {
+        let visual = self
+            .targets
+            .get_mut(key)
+            .and_then(|target| target.visual.as_mut())
+            .ok_or_else(|| format!("Visual target `{key}` no longer exists."))?;
+        visual.search = search;
+        visual.click = click;
+        Ok(())
+    }
+
     pub fn insert_visual(&mut self, key: &str, visual: VisualAnchor) -> Result<(), String> {
         if key.is_empty()
             || key.len() > 96
@@ -359,7 +379,7 @@ impl Document {
         Ok(source)
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+    pub fn ui(&mut self, ui: &mut egui::Ui, open_anchor_studio: &mut Option<String>) -> bool {
         let before = self.source();
         ui.heading("Structured capability editor");
         ui.label("Edit the artifact using forms. Compile to validate types, targets, edges and policy before registration or execution.");
@@ -449,6 +469,9 @@ impl Document {
                         if let Some(visual) = &mut target.visual {
                             ui.label("Visual anchor · exact pixels · human approval required");
                             ui.small(format!("Template {} · {}×{} pixels; frame {}×{}; scale {}", visual.sha256, visual.width, visual.height, visual.frame_width, visual.frame_height, visual.scale));
+                            if ui.button("Open in Anchor Studio").clicked() {
+                                *open_anchor_studio = Some(key.clone());
+                            }
                             rect_ui(ui, "Search region", &mut visual.search, visual.frame_width, visual.frame_height);
                             number(ui, "Click X inside template", &mut visual.click.x, 0..=visual.width.saturating_sub(1));
                             number(ui, "Click Y inside template", &mut visual.click.y, 0..=visual.height.saturating_sub(1));
@@ -994,7 +1017,7 @@ mod tests {
             .build_ui_state(
                 |ui, doc| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        doc.ui(ui);
+                        doc.ui(ui, &mut None);
                     });
                 },
                 doc,

@@ -1,6 +1,6 @@
 //! Unified editor session state: capability draft, baseline tracking,
 //! bounded undo/redo snapshot history, and raw JSON edit coalescing.
-use crate::editor::{Document, VisualAnchor};
+use crate::editor::{Document, PixelPoint, PixelRect, VisualAnchor};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -272,6 +272,20 @@ impl EditorSession {
             "Fix invalid raw JSON before inserting a visual anchor.",
             "Compile a capability before inserting an anchor",
             |document| document.insert_visual(key, visual),
+        )
+    }
+
+    /// Update a saved visual target's search region and click point as a single undoable step.
+    pub fn update_visual_anchor(
+        &mut self,
+        key: &str,
+        search: PixelRect,
+        click: PixelPoint,
+    ) -> Result<(), String> {
+        self.edit_document(
+            "Fix invalid raw JSON before editing a visual anchor.",
+            "Compile a capability before editing an anchor",
+            |document| document.update_visual_anchor(key, search, click),
         )
     }
 
