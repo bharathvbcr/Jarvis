@@ -42,6 +42,13 @@ type DiscoveryRequest struct {
 	Fixture       string                    `json:"fixture,omitempty"`
 }
 
+type discoveryGetRequest struct {
+	RunID              string `json:"run_id"`
+	CursorRecords      int    `json:"cursor_records,omitempty"`
+	KnownObservationID string `json:"known_observation_id,omitempty"`
+	OmitScreenshot     bool   `json:"omit_screenshot,omitempty"`
+}
+
 func (a *App) configureDiscovery(r *serve.Router) error {
 	if err := r.Register("jarvis.discovery.start", handler(func(_ context.Context, p DiscoveryRequest) (runID, error) {
 		id, err := a.Discover(p)
@@ -49,7 +56,12 @@ func (a *App) configureDiscovery(r *serve.Router) error {
 	})); err != nil {
 		return err
 	}
-	return r.Register("jarvis.discovery.get", handler(func(_ context.Context, p runID) (RunView, error) { return a.Get(p.RunID) }))
+	return r.Register("jarvis.discovery.get", handler(func(_ context.Context, p discoveryGetRequest) (RunView, error) {
+		return a.runView(p.RunID, p.CursorRecords, nil, viewOptions{
+			KnownObservationID: p.KnownObservationID,
+			OmitScreenshot:     p.OmitScreenshot,
+		})
+	}))
 }
 func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if err := a.ctx.Err(); err != nil {
