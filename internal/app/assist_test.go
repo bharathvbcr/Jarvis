@@ -398,6 +398,13 @@ func TestCancelRunImmediatelyAbortsActiveRecovery(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Cancel run did not abort active recovery goroutine within 1s")
 	}
+	// The recovery goroutine still writes assistance.json into the evidence
+	// directory after the provider aborts; the test must not return (and let
+	// t.TempDir cleanup run) until that goroutine has fully finished.
+	waitForCondition(t, 2*time.Second, "assisted recovery goroutine to finish", func() bool {
+		v, err := a.GetSince("run-1", 0)
+		return err == nil && !v.AssistanceReadiness.Running
+	})
 }
 
 func TestSafeRecoveryAdmittedBeforeCancelMarksUsedAndBlocksSecondAttempt(t *testing.T) {
