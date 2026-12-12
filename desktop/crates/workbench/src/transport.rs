@@ -17,42 +17,295 @@ pub const MAX_RESPONSE: usize = 20 * 1024 * 1024;
 pub const MAX_REQUEST: usize = 4 * 1024 * 1024;
 pub const MAX_STDERR_LINES: usize = 200;
 pub const MAX_STDERR_BYTES: usize = 16 * 1024;
-const MAX_STDERR_LINE_BYTES: usize = 1024;
+const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
 static SUPERVISORS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 
+/// Bounded in-memory ring buffer for redacted backend stderr lines.
+/// Raw stderr bytes are redacted before storage and never persisted to disk.
 #[derive(Default)]
-struct StderrBuffer {
+pub struct StderrBuffer {
+    inner: Mutex<StderrRing>,
+}
+
+#[derive(Default)]
+struct StderrRing {
     lines: VecDeque<String>,
-    bytes: usize,
+    total_bytes: usize,
+    truncated: bool,
 }
 
 impl StderrBuffer {
-    fn push(&mut self, mut line: String) {
-        if line.len() > MAX_STDERR_LINE_BYTES {
-            let mut end = MAX_STDERR_LINE_BYTES;
-            while !line.is_char_boundary(end) {
-                end -= 1;
-            }
-            line.truncate(end);
-            line.push('…');
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_raw_line(&self, raw_line: &str) {
+        let mut redacted = redact_stderr_line(raw_line.trim_end_matches(['\r', '\n']));
+        if redacted.is_empty() {
+            return;
         }
-        let line_len = line.len();
-        while self.lines.len() >= MAX_STDERR_LINES
-            || (!self.lines.is_empty() && self.bytes + line_len > MAX_STDERR_BYTES)
-        {
-            if let Some(removed) = self.lines.pop_front() {
-                self.bytes = self.bytes.saturating_sub(removed.len());
+        if redacted.len() > MAX_STDERR_BYTES {
+            let suffix = "… [truncated]";
+            let max_prefix = MAX_STDERR_BYTES.saturating_sub(suffix.len());
+            let mut cut = max_prefix;
+            while cut > 0 && !redacted.is_char_boundary(cut) {
+                cut -= 1;
             }
+            redacted.truncate(cut);
+            redacted.push_str(suffix);
         }
-        if line_len <= MAX_STDERR_BYTES {
-            self.bytes += line_len;
-            self.lines.push_back(line);
+        if let Ok(mut ring) = self.inner.lock() {
+            while ring.lines.len() >= MAX_STDERR_LINES
+                || ring.total_bytes + redacted.len() > MAX_STDERR_BYTES
+            {
+                if let Some(oldest) = ring.lines.pop_front() {
+                    ring.total_bytes = ring.total_bytes.saturating_sub(oldest.len());
+                    ring.truncated = true;
+                } else {
+                    break;
+                }
+            }
+            ring.total_bytes += redacted.len();
+            ring.lines.push_back(redacted);
         }
     }
 
-    fn snapshot(&self) -> Vec<String> {
-        self.lines.iter().cloned().collect()
+    pub fn snapshot(&self) -> (Vec<String>, bool) {
+        match self.inner.lock() {
+            Ok(ring) => (ring.lines.iter().cloned().collect(), ring.truncated),
+            Err(_) => (Vec::new(), false),
+        }
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().map_or(true, |ring| ring.lines.is_empty())
+    }
+}
+
+/// Redacts common secret, credential, and API key patterns from a single stderr line.
+pub fn redact_stderr_line(line: &str) -> String {
+    let pass1 = redact_key_value_patterns(line);
+    redact_known_token_prefixes(&pass1)
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "api_key",
+        "apikey",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "authorization",
+        "credential",
+        "private_key",
+        "access_key",
+        "client_secret",
+        "bearer",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn redact_key_value_patterns(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        // Check for "Bearer <token>" (case-insensitive)
+        if i + 7 <= len
+            && input[i..].len() >= 7
+            && input[i..i + 7].eq_ignore_ascii_case("bearer ")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            out.push_str(&input[i..i + 7]);
+            i += 7;
+            while i < len && bytes[i] == b' ' {
+                out.push(' ');
+                i += 1;
+            }
+            let start = i;
+            while i < len
+                && !matches!(
+                    bytes[i],
+                    b' ' | b'\t' | b',' | b';' | b'"' | b'\'' | b')' | b']' | b'}'
+                )
+            {
+                i += 1;
+            }
+            if i > start {
+                out.push_str("[REDACTED]");
+            }
+            continue;
+        }
+
+        // Check for identifier/key followed by '=' or ':' (including JSON `"key": "val"`)
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let key_start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            let key = &input[key_start..i];
+            let after_key = i;
+            // Optional closing quote for JSON keys like "api_key": "..."
+            let mut sep_idx = after_key;
+            if sep_idx < len && (bytes[sep_idx] == b'"' || bytes[sep_idx] == b'\'') {
+                sep_idx += 1;
+            }
+            while sep_idx < len && bytes[sep_idx] == b' ' {
+                sep_idx += 1;
+            }
+            if is_sensitive_key(key)
+                && sep_idx < len
+                && (bytes[sep_idx] == b'=' || bytes[sep_idx] == b':')
+            {
+                let sep = bytes[sep_idx];
+                sep_idx += 1;
+                while sep_idx < len && bytes[sep_idx] == b' ' {
+                    sep_idx += 1;
+                }
+                // Preserve key + separator + spaces
+                out.push_str(&input[key_start..sep_idx]);
+                if sep_idx < len && (bytes[sep_idx] == b'"' || bytes[sep_idx] == b'\'') {
+                    let quote = bytes[sep_idx];
+                    out.push(quote as char);
+                    sep_idx += 1;
+                    while sep_idx < len && bytes[sep_idx] != quote {
+                        if bytes[sep_idx] == b'\\' && sep_idx + 1 < len {
+                            sep_idx += 2;
+                        } else {
+                            sep_idx += 1;
+                        }
+                    }
+                    out.push_str("[REDACTED]");
+                    if sep_idx < len && bytes[sep_idx] == quote {
+                        out.push(quote as char);
+                        sep_idx += 1;
+                    }
+                } else {
+                    // For `Authorization: Bearer ...`, let the Bearer prefix stay visible
+                    if sep == b':'
+                        && sep_idx + 7 <= len
+                        && input[sep_idx..sep_idx + 7].eq_ignore_ascii_case("bearer ")
+                    {
+                        out.push_str(&input[sep_idx..sep_idx + 7]);
+                        sep_idx += 7;
+                        while sep_idx < len && bytes[sep_idx] == b' ' {
+                            out.push(' ');
+                            sep_idx += 1;
+                        }
+                    }
+                    let val_start = sep_idx;
+                    while sep_idx < len
+                        && !matches!(
+                            bytes[sep_idx],
+                            b' ' | b'\t' | b',' | b';' | b'"' | b'\'' | b')' | b']' | b'}'
+                        )
+                    {
+                        sep_idx += 1;
+                    }
+                    if sep_idx > val_start {
+                        out.push_str("[REDACTED]");
+                    }
+                }
+                i = sep_idx;
+                continue;
+            }
+            out.push_str(key);
+            continue;
+        }
+
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn redact_known_token_prefixes(input: &str) -> String {
+    const PREFIXES: &[(&str, usize)] = &[
+        ("AIza", 10),
+        ("sk-", 10),
+        ("ghp_", 10),
+        ("gho_", 10),
+        ("ghu_", 10),
+        ("ghs_", 10),
+        ("ghr_", 10),
+        ("github_pat_", 10),
+        ("AKIA", 12),
+        ("xoxb-", 10),
+        ("xoxp-", 10),
+        ("xoxa-", 10),
+        ("xoxr-", 10),
+    ];
+
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if boundary {
+            let mut matched_end = None;
+            for &(prefix, min_suffix) in PREFIXES {
+                if input[i..].starts_with(prefix) {
+                    let mut end = i + prefix.len();
+                    while end < len
+                        && (bytes[end].is_ascii_alphanumeric()
+                            || bytes[end] == b'_'
+                            || bytes[end] == b'-')
+                    {
+                        end += 1;
+                    }
+                    if end - (i + prefix.len()) >= min_suffix {
+                        matched_end = Some(end);
+                        break;
+                    }
+                }
+            }
+            if let Some(end) = matched_end {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn read_stderr_stream(stderr: impl Read, buffer: &StderrBuffer) {
+    let mut reader = BufReader::new(stderr);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let read = match reader
+            .by_ref()
+            .take(MAX_STDERR_LINE_BYTES as u64)
+            .read_until(b'\n', &mut raw)
+        {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if read == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&raw);
+        buffer.push_raw_line(&text);
+        raw.fill(0);
+    }
+    raw.fill(0);
 }
 
 /// Called after the native event loop returns, so process reaping never blocks
@@ -103,7 +356,10 @@ pub enum Message {
         frame: Option<Frame>,
         image_error: Option<String>,
     },
-    Disconnected(String),
+    Disconnected {
+        reason: String,
+        exit_code: Option<i32>,
+    },
 }
 
 /// Bounded queues and dedicated pipe threads keep all process I/O and image
@@ -112,7 +368,8 @@ pub struct Backend {
     requests: SyncSender<Vec<u8>>,
     messages: Receiver<Message>,
     stop: Arc<AtomicBool>,
-    stderr: Arc<Mutex<StderrBuffer>>,
+    stderr: Arc<StderrBuffer>,
+    exit_code: Arc<Mutex<Option<i32>>>,
 }
 
 impl Backend {
@@ -139,11 +396,8 @@ impl Backend {
         let (requests, incoming) = mpsc::sync_channel::<Vec<u8>>(MAX_PENDING);
         let (outgoing, messages) = mpsc::sync_channel(MAX_PENDING);
         let stop = Arc::new(AtomicBool::new(false));
-        let stderr = Arc::new(Mutex::new(StderrBuffer::default()));
-        let stderr_capture = stderr.clone();
-        std::thread::spawn(move || {
-            read_stderr(stderr_pipe, stderr_capture);
-        });
+        let stderr = Arc::new(StderrBuffer::new());
+        let exit_code: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
         let writer_stop = stop.clone();
         std::thread::spawn(move || {
             while !writer_stop.load(Ordering::Acquire) {
@@ -164,16 +418,27 @@ impl Backend {
                 }
             }
         });
-        let reader_stop = stop.clone();
+        let stderr_reader_buf = stderr.clone();
         std::thread::spawn(move || {
-            read_responses(output, &outgoing, &reader_stop);
+            read_stderr_stream(stderr_pipe, &stderr_reader_buf);
+        });
+        let reader_stop = stop.clone();
+        let reader_exit_code = exit_code.clone();
+        std::thread::spawn(move || {
+            read_responses(output, &outgoing, &reader_stop, Some(&reader_exit_code));
             reader_stop.store(true, Ordering::Release);
         });
         let supervisor_stop = stop.clone();
+        let supervisor_exit_code = exit_code.clone();
         let supervisor = std::thread::spawn(move || {
             loop {
                 match child.try_wait() {
-                    Ok(Some(_)) => break,
+                    Ok(Some(status)) => {
+                        if let Ok(mut slot) = supervisor_exit_code.lock() {
+                            *slot = status.code();
+                        }
+                        break;
+                    }
                     Ok(None) if !supervisor_stop.load(Ordering::Acquire) => {
                         std::thread::sleep(Duration::from_millis(50))
                     }
@@ -182,13 +447,20 @@ impl Backend {
                         // backend cancellation before forcing process teardown.
                         let deadline = Instant::now() + Duration::from_millis(750);
                         while Instant::now() < deadline {
-                            if matches!(child.try_wait(), Ok(Some(_))) {
+                            if let Ok(Some(status)) = child.try_wait() {
+                                if let Ok(mut slot) = supervisor_exit_code.lock() {
+                                    *slot = status.code();
+                                }
                                 return;
                             }
                             std::thread::sleep(Duration::from_millis(25));
                         }
                         let _ = child.kill();
-                        let _ = child.wait();
+                        if let Ok(status) = child.wait()
+                            && let Ok(mut slot) = supervisor_exit_code.lock()
+                        {
+                            *slot = status.code();
+                        }
                         break;
                     }
                 }
@@ -215,7 +487,20 @@ impl Backend {
             messages,
             stop,
             stderr,
+            exit_code,
         })
+    }
+
+    pub fn stderr(&self) -> Arc<StderrBuffer> {
+        self.stderr.clone()
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        self.exit_code.lock().ok().and_then(|slot| *slot)
+    }
+
+    pub fn exit_code_handle(&self) -> Arc<Mutex<Option<i32>>> {
+        self.exit_code.clone()
     }
 
     pub fn send(&self, request: Request) -> Result<(), String> {
@@ -247,22 +532,12 @@ impl Backend {
     }
 
     pub fn stderr_lines(&self) -> Vec<String> {
-        self.stderr
-            .lock()
-            .map(|guard| guard.snapshot())
-            .unwrap_or_default()
+        self.stderr.snapshot().0
     }
 
     #[cfg(test)]
     pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    pub fn push_test_stderr(&self, line: &str) {
-        if let Ok(mut guard) = self.stderr.lock() {
-            guard.push(line.to_owned());
-        }
     }
 
     #[cfg(test)]
@@ -274,7 +549,8 @@ impl Backend {
                 requests,
                 messages,
                 stop: Arc::new(AtomicBool::new(false)),
-                stderr: Arc::new(Mutex::new(StderrBuffer::default())),
+                stderr: Arc::new(StderrBuffer::new()),
+                exit_code: Arc::new(Mutex::new(None)),
             },
             incoming,
             outgoing,
@@ -285,54 +561,6 @@ impl Backend {
 impl Drop for Backend {
     fn drop(&mut self) {
         self.stop();
-    }
-}
-
-fn read_stderr(stderr: impl Read, buffer: Arc<Mutex<StderrBuffer>>) {
-    let mut reader = BufReader::new(stderr);
-    let mut current = Vec::new();
-    let mut truncated = false;
-    let mut chunk = [0u8; 4096];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                for &byte in &chunk[..n] {
-                    if byte == b'\n' {
-                        let mut text = String::from_utf8_lossy(&current).into_owned();
-                        if text.ends_with('\r') {
-                            text.pop();
-                        }
-                        if truncated {
-                            text.push('…');
-                        }
-                        if let Ok(mut guard) = buffer.lock() {
-                            guard.push(text);
-                        }
-                        current.clear();
-                        truncated = false;
-                    } else if current.len() < MAX_STDERR_LINE_BYTES {
-                        current.push(byte);
-                    } else {
-                        truncated = true;
-                    }
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    if !current.is_empty() {
-        let mut text = String::from_utf8_lossy(&current).into_owned();
-        if text.ends_with('\r') {
-            text.pop();
-        }
-        if truncated {
-            text.push('…');
-        }
-        if let Ok(mut guard) = buffer.lock() {
-            guard.push(text);
-        }
     }
 }
 
@@ -351,7 +579,12 @@ fn bounded_line(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-fn read_responses(output: impl Read, outgoing: &SyncSender<Message>, stop: &AtomicBool) {
+fn read_responses(
+    output: impl Read,
+    outgoing: &SyncSender<Message>,
+    stop: &AtomicBool,
+    exit_code: Option<&Mutex<Option<i32>>>,
+) {
     let mut reader = BufReader::new(output);
     let result = (|| -> Result<(), String> {
         while !stop.load(Ordering::Acquire) {
@@ -399,8 +632,12 @@ fn read_responses(output: impl Read, outgoing: &SyncSender<Message>, stop: &Atom
         }
         Ok(())
     })();
-    if let Err(error) = result {
-        let _ = outgoing.try_send(Message::Disconnected(error));
+    if let Err(reason) = result {
+        let code = exit_code.and_then(|slot| slot.lock().ok().and_then(|guard| *guard));
+        let _ = outgoing.try_send(Message::Disconnected {
+            reason,
+            exit_code: code,
+        });
     }
 }
 
@@ -546,9 +783,11 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         for raw in [b"secret text\n".as_slice(), b"{\"id\":\"x\",\"ok\":true}\n"] {
             let (out, input) = std::sync::mpsc::sync_channel(8);
-            super::read_responses(Cursor::new(raw), &out, &AtomicBool::new(false));
+            super::read_responses(Cursor::new(raw), &out, &AtomicBool::new(false), None);
             match input.try_recv().unwrap() {
-                super::Message::Disconnected(message) => assert!(!message.contains("secret text")),
+                super::Message::Disconnected { reason, .. } => {
+                    assert!(!reason.contains("secret text"))
+                }
                 _ => panic!("invalid stream accepted"),
             }
         }
@@ -556,31 +795,104 @@ mod tests {
 
     #[test]
     fn stderr_ring_buffer_enforces_line_and_byte_limits() {
-        use super::{MAX_STDERR_BYTES, MAX_STDERR_LINES, StderrBuffer, read_stderr};
-        use std::sync::{Arc, Mutex};
+        use super::{MAX_STDERR_BYTES, MAX_STDERR_LINES, StderrBuffer, read_stderr_stream};
 
-        let buf = Arc::new(Mutex::new(StderrBuffer::default()));
+        let buf = StderrBuffer::new();
         let mut data = String::new();
         for i in 0..250 {
             data.push_str(&format!("line-{i:03}\n"));
         }
-        read_stderr(Cursor::new(data.as_bytes()), buf.clone());
-        let lines = buf.lock().unwrap().snapshot();
+        read_stderr_stream(Cursor::new(data.as_bytes()), &buf);
+        let (lines, truncated) = buf.snapshot();
+        assert!(truncated);
         assert_eq!(lines.len(), MAX_STDERR_LINES);
         assert_eq!(lines.first().unwrap(), "line-050");
         assert_eq!(lines.last().unwrap(), "line-249");
 
         // Verify 16 KiB byte cap with long lines.
-        let byte_buf = Arc::new(Mutex::new(StderrBuffer::default()));
+        let byte_buf = StderrBuffer::new();
         let mut big = String::new();
         for i in 0..100 {
             big.push_str(&format!("entry-{i:03}-{}\n", "x".repeat(500)));
         }
-        read_stderr(Cursor::new(big.as_bytes()), byte_buf.clone());
-        let captured = byte_buf.lock().unwrap().snapshot();
+        read_stderr_stream(Cursor::new(big.as_bytes()), &byte_buf);
+        let (captured, _) = byte_buf.snapshot();
         let total_bytes: usize = captured.iter().map(String::len).sum();
         assert!(total_bytes <= MAX_STDERR_BYTES);
         assert!(captured.last().unwrap().starts_with("entry-099-"));
+    }
+
+    #[test]
+    fn stderr_redaction_masks_keys_tokens_and_preserves_normal_diagnostics() {
+        let cases = [
+            (
+                "WARN: GEMINI_API_KEY=AIzaSyTestSecret1234567890 failed",
+                "AIzaSyTestSecret1234567890",
+                "GEMINI_API_KEY=[REDACTED]",
+            ),
+            (
+                "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload",
+                "eyJhbGciOiJIUzI1NiJ9",
+                "Authorization: Bearer [REDACTED]",
+            ),
+            (
+                "{\"api_key\": \"my-secret-value\", \"status\": \"ok\"}",
+                "my-secret-value",
+                "\"api_key\": \"[REDACTED]\"",
+            ),
+            (
+                "crash with standalone sk-proj-1234567890abcdef in trace",
+                "sk-proj-1234567890abcdef",
+                "[REDACTED]",
+            ),
+            (
+                "token=abc123456 password=hunter2",
+                "hunter2",
+                "token=[REDACTED] password=[REDACTED]",
+            ),
+        ];
+        for (input, secret, expected_fragment) in cases {
+            let redacted = super::redact_stderr_line(input);
+            assert!(
+                !redacted.contains(secret),
+                "secret leaked in redacted output: {redacted}"
+            );
+            assert!(
+                redacted.contains(expected_fragment),
+                "expected fragment `{expected_fragment}` in `{redacted}`"
+            );
+        }
+        let benign = "jarvis serve v0.2.0 starting (pid=41892, workspace=/tmp/jarvis)";
+        assert_eq!(super::redact_stderr_line(benign), benign);
+    }
+
+    #[test]
+    fn stderr_ring_buffer_bounds_memory_to_16_kib_and_evicts_oldest_lines() {
+        let buf = super::StderrBuffer::new();
+        for idx in 0..400 {
+            buf.push_raw_line(&format!(
+                "line-{idx:04} payload={} token=secret-{idx}",
+                "x".repeat(80)
+            ));
+        }
+        let (lines, truncated) = buf.snapshot();
+        assert!(truncated, "overflow must mark buffer as truncated");
+        let total_bytes: usize = lines.iter().map(String::len).sum();
+        assert!(
+            total_bytes <= super::MAX_STDERR_BYTES,
+            "ring buffer exceeded 16 KiB: {total_bytes}"
+        );
+        assert!(
+            lines.last().unwrap().contains("line-0399"),
+            "newest line must be retained"
+        );
+        assert!(
+            !lines.first().unwrap().contains("line-0000"),
+            "oldest line must be evicted"
+        );
+        for line in &lines {
+            assert!(!line.contains("secret-"), "secrets must never be stored");
+        }
     }
 
     #[cfg(unix)]
@@ -610,7 +922,7 @@ mod tests {
                 "child process blocked on stderr pipe"
             );
             match backend.poll() {
-                Ok(super::Message::Disconnected(_)) => break,
+                Ok(super::Message::Disconnected { .. }) => break,
                 _ => std::thread::sleep(Duration::from_millis(10)),
             }
         }
@@ -633,6 +945,57 @@ mod tests {
 
         drop(backend);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_backend_crash_captures_redacted_stderr_and_exit_code() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-workbench-stderr-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("fake-jarvis.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'FATAL: startup failed GEMINI_API_KEY=AIzaSyCrashSecret1234567890' >&2\nexit 7\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let backend = Backend::spawn(&script, &dir).unwrap();
+        let stderr = backend.stderr();
+        let exit_handle = backend.exit_code_handle();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_disconnect = false;
+        while Instant::now() < deadline {
+            if let Ok(super::Message::Disconnected { .. }) = backend.poll() {
+                saw_disconnect = true;
+            }
+            let (lines, _) = stderr.snapshot();
+            let code = exit_handle.lock().ok().and_then(|g| *g);
+            if saw_disconnect && !lines.is_empty() && code.is_some() {
+                assert_eq!(code, Some(7));
+                assert!(lines.iter().any(|l| l.contains("FATAL: startup failed")));
+                assert!(lines.iter().all(|l| !l.contains("AIzaSyCrashSecret")));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.contains("GEMINI_API_KEY=[REDACTED]"))
+                );
+                drop(backend);
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        panic!("timed out waiting for crash stderr and exit code");
     }
 
     #[test]
@@ -659,7 +1022,7 @@ mod tests {
                         assert_eq!(response.id, id);
                         break response;
                     }
-                    Ok(super::Message::Disconnected(error)) => panic!("{error}"),
+                    Ok(super::Message::Disconnected { reason, .. }) => panic!("{reason}"),
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
                         std::thread::sleep(Duration::from_millis(10))
                     }
