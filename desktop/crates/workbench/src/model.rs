@@ -152,6 +152,7 @@ where
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Screenshot {
     pub mime_type: String,
+    #[serde(default)]
     pub base64: String,
     pub width: u32,
     pub height: u32,
