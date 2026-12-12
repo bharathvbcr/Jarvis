@@ -127,9 +127,11 @@ var agentOps = map[string]opPolicy{
 	"jarvis.discovery.get":     {class: OpProcessScoped},
 }
 
-// humanControls are the jarvis.run.control kinds only a person may send.
-// The rest (deny, cancel, pause, refresh, focus) can only stop or re-observe.
-var humanControls = []string{"approve", "resume"}
+// safeControls are the jarvis.run.control kinds that can only stop or
+// re-observe a run. Every other control kind (including approve, resume,
+// takeover, handback, human_act, assisted_action, and unknown/missing kinds)
+// is treated as a human decision.
+var safeControls = []string{"deny", "cancel", "pause", "refresh", "focus"}
 
 // OpInfo describes one served op for `jarvis ops`.
 type OpInfo struct {
@@ -156,7 +158,7 @@ func AgentOps(served []string) []OpInfo {
 			info.PathParams = append([]string(nil), p.paths...)
 			switch {
 			case op == "jarvis.run.control":
-				info.Note = "control kinds " + strings.Join(humanControls, " and ") + " are human-only; in yolo mode answer them on replay/discover --events --yolo stdin"
+				info.Note = "only control kinds " + strings.Join(safeControls, ", ") + " are non-human controls; all other kinds are human-only (in yolo mode answer them on replay/discover --events --yolo stdin)"
 			case p.live:
 				info.Note = "needs a live run or credential; in yolo mode use replay/discover --events --yolo"
 			}
@@ -189,7 +191,7 @@ func (a *App) AdmitAgent(op string, params json.RawMessage, inline bool, mode Ag
 	}
 	if op == "jarvis.run.control" && mode != AgentModeYolo {
 		if kind, needs := controlNeedsHuman(params); needs {
-			return refuse(ErrAgentRefused, "jarvis.run.control kind %q is a human decision; approve it at a terminal (jarvis replay) or in the workbench", kind)
+			return refuse(ErrAgentRefused, "jarvis.run.control kind %q is not an allowlisted safe control; approve or intervene at a terminal (jarvis replay) or in the workbench", kind)
 		}
 	}
 	switch {
@@ -264,37 +266,55 @@ func (a *App) agentPath(path string) error {
 	return nil
 }
 
-// controlNeedsHuman reports whether jarvis.run.control params carry a kind
-// only a person may send. Params it cannot read are treated as needing one.
+// controlNeedsHuman reports whether jarvis.run.control params require a person
+// because control.kind is missing, empty, unreadable, or outside safeControls.
 func controlNeedsHuman(params json.RawMessage) (string, bool) {
 	fields, err := objectFields(params)
 	if err != nil {
 		return "unreadable", true
 	}
+	foundControl := false
 	for key, value := range fields {
 		if !strings.EqualFold(key, "control") {
 			continue
 		}
+		foundControl = true
 		control, err := objectFields(value)
 		if err != nil {
 			return "unreadable", true
 		}
+		foundKind := false
 		for k, v := range control {
 			if !strings.EqualFold(k, "kind") {
 				continue
 			}
+			foundKind = true
 			var kind string
 			if err := json.Unmarshal(v, &kind); err != nil {
 				return "unreadable", true
 			}
-			for _, human := range humanControls {
-				if strings.EqualFold(strings.TrimSpace(kind), human) {
-					return kind, true
-				}
+			if !isSafeControl(kind) {
+				return kind, true
 			}
 		}
+		if !foundKind {
+			return "", true
+		}
+	}
+	if !foundControl {
+		return "", true
 	}
 	return "", false
+}
+
+func isSafeControl(kind string) bool {
+	trimmed := strings.TrimSpace(kind)
+	for _, safe := range safeControls {
+		if strings.EqualFold(trimmed, safe) {
+			return true
+		}
+	}
+	return false
 }
 
 // objectFields decodes a params object with the handlers' own strict

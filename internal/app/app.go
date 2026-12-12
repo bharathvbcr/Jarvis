@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -632,6 +633,16 @@ func (a *App) ListRuns() RunList {
 	return out
 }
 func (a *App) Control(ctx context.Context, id string, c computer.Control) error {
+	switch strings.ToLower(strings.TrimSpace(c.Kind)) {
+	case "human_act":
+		return errors.New(`control kind "human_act" must use jarvis.run.act (ActHuman)`)
+	case "assisted_action":
+		return errors.New(`control kind "assisted_action" must use jarvis.run.assist (Assist)`)
+	case "takeover":
+		return errors.New(`control kind "takeover" must use jarvis.run.takeover (Takeover)`)
+	case "handback":
+		return errors.New(`control kind "handback" must use jarvis.run.handback (Handback)`)
+	}
 	e, err := a.entry(id)
 	if err != nil {
 		return err
