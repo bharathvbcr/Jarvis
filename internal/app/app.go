@@ -620,7 +620,24 @@ func (a *App) Get(id string) (RunView, error) { return a.GetSince(id, 0) }
 // The view is a private copy: nothing in it aliases run state, so a caller may
 // write to any part of it (TestGetViewCannotMutateRunState).
 func (a *App) GetSince(id string, cursor int) (RunView, error) {
-	return a.runView(id, cursor, nil)
+	return a.runView(id, cursor, nil, viewOptions{})
+}
+
+type viewOptions struct {
+	KnownObservationID string
+	OmitScreenshot     bool
+}
+
+func omitObservationScreenshot(obs *computer.Observation, opts viewOptions) *computer.Observation {
+	if obs == nil || obs.Screenshot.Base64 == "" {
+		return obs
+	}
+	if !opts.OmitScreenshot && (opts.KnownObservationID == "" || obs.ID != opts.KnownObservationID) {
+		return obs
+	}
+	withoutFrame := *obs
+	withoutFrame.Screenshot.Base64 = ""
+	return &withoutFrame
 }
 
 // recordPage selects the page of source records a paged query returns and
@@ -629,7 +646,7 @@ type recordPage func(source []computer.Record) (page []computer.Record, matched,
 
 // runView assembles a private copy of the run view holding the records from
 // index cursor on, narrowed by sel when it is non-nil.
-func (a *App) runView(id string, cursor int, sel recordPage) (RunView, error) {
+func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (RunView, error) {
 	e, err := a.entry(id)
 	if err != nil {
 		return RunView{}, err
@@ -673,6 +690,7 @@ func (a *App) runView(id string, cursor int, sel recordPage) (RunView, error) {
 			v.Matching = &diagnostic
 		}
 	}
+	v.Observation = omitObservationScreenshot(v.Observation, opts)
 	// The copy is the last step, after every live value is in v, so nothing the
 	// caller can reach is owned by the run, whether or not the run copied it.
 	return ownedCopy(v), nil
@@ -680,18 +698,20 @@ func (a *App) runView(id string, cursor int, sel recordPage) (RunView, error) {
 
 // RunQuery carries optional filter and pagination parameters for jarvis.run.get.
 // When all filter and paging fields are empty/zero, QueryRun delegates to
-// GetSince to preserve incremental cursor polling semantics.
+// incremental cursor polling semantics while honoring screenshot options.
 type RunQuery struct {
-	RunID         string  `json:"run_id"`
-	CursorRecords int     `json:"cursor_records,omitempty"`
-	Query         string  `json:"query,omitempty"`
-	Kind          string  `json:"kind,omitempty"`
-	Stage         string  `json:"stage,omitempty"`
-	Actor         string  `json:"actor,omitempty"`
-	Epoch         *uint64 `json:"epoch,omitempty"`
-	RefusalsOnly  bool    `json:"refusals_only,omitempty"`
-	Offset        int     `json:"offset,omitempty"`
-	Limit         int     `json:"limit,omitempty"`
+	RunID              string  `json:"run_id"`
+	CursorRecords      int     `json:"cursor_records,omitempty"`
+	KnownObservationID string  `json:"known_observation_id,omitempty"`
+	OmitScreenshot     bool    `json:"omit_screenshot,omitempty"`
+	Query              string  `json:"query,omitempty"`
+	Kind               string  `json:"kind,omitempty"`
+	Stage              string  `json:"stage,omitempty"`
+	Actor              string  `json:"actor,omitempty"`
+	Epoch              *uint64 `json:"epoch,omitempty"`
+	RefusalsOnly       bool    `json:"refusals_only,omitempty"`
+	Offset             int     `json:"offset,omitempty"`
+	Limit              int     `json:"limit,omitempty"`
 }
 
 const (
@@ -711,10 +731,14 @@ func (q RunQuery) isPagedOrFiltered() bool {
 }
 
 // QueryRun returns a RunView filtered and/or paginated according to q. When no
-// filter or pagination fields are set, it delegates to GetSince.
+// filter or pagination fields are set, it uses incremental cursor polling.
 func (a *App) QueryRun(q RunQuery) (RunView, error) {
+	opts := viewOptions{
+		KnownObservationID: q.KnownObservationID,
+		OmitScreenshot:     q.OmitScreenshot,
+	}
 	if !q.isPagedOrFiltered() {
-		return a.GetSince(q.RunID, q.CursorRecords)
+		return a.runView(q.RunID, q.CursorRecords, nil, opts)
 	}
 	if q.Offset < 0 {
 		return RunView{}, errors.New("record offset must be non-negative")
@@ -742,7 +766,7 @@ func (a *App) QueryRun(q RunQuery) (RunView, error) {
 			matched++
 		}
 		return page, matched, q.Offset
-	})
+	}, opts)
 }
 
 func recordMatches(r computer.Record, q RunQuery) bool {
