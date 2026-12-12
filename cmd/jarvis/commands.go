@@ -110,6 +110,7 @@ func addAgentBaseFlags(fs *flag.FlagSet, dst *agentBaseFlags) {
 type doctorFlags struct {
 	rootFlags
 	hostBinaryFlags
+	requireGemini bool
 }
 
 type discoverFlags struct {
@@ -223,6 +224,7 @@ var commandRegistry = []*commandSpec{
 			o := &doctorFlags{}
 			addRootFlag(fs, &o.rootFlags)
 			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			fs.BoolVar(&o.requireGemini, "require-gemini", false, "exit non-zero when Gemini credential is not configured")
 			return o
 		},
 		run: runDoctor,

@@ -781,7 +781,9 @@ type Diagnostic struct {
 	// Gusset is the in-process Rust policy engine: "ok", "not_linked" (a
 	// cgo-off build, which is what `dev build` ships), or the failure. A
 	// not_linked engine is a fact about the build, not a fault.
-	Gusset string `json:"gusset"`
+	Gusset string            `json:"gusset"`
+	Ready  bool              `json:"ready"`
+	Checks []DiagnosticCheck `json:"checks"`
 }
 
 // gussetStatus renders the result of gussetcheck.SelfTest for the doctor report.
@@ -810,7 +812,7 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	c, err := a.broker()
 	if err != nil {
 		d.Error = err.Error()
-		return d
+		return finalizeDiagnostic(d)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -818,5 +820,5 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	if err != nil {
 		d.Error = err.Error()
 	}
-	return d
+	return finalizeDiagnostic(d)
 }

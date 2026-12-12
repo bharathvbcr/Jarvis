@@ -201,7 +201,14 @@ func runDoctor(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout
 		return err
 	}
 	defer a.Close()
-	return writeJSON(stdout, doctorReport{Diagnostic: a.Doctor(ctx), Log: currentLogStatus()})
+	diag := a.Doctor(ctx)
+	if err := writeJSON(stdout, doctorReport{Diagnostic: diag, Log: currentLogStatus()}); err != nil {
+		return err
+	}
+	if !diag.Ready || (opts.requireGemini && !diag.GeminiConfigured) {
+		return &exitError{code: exitFailed}
+	}
+	return nil
 }
 
 func runCompile(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {

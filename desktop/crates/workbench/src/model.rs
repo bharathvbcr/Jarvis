@@ -470,6 +470,52 @@ impl Input {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DiagnosticCheck {
+    pub id: String,
+    pub label: String,
+    pub scope: String,
+    pub status: String,
+    pub detail: String,
+    pub remediation: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Diagnostic {
+    pub platform: String,
+    pub architecture: String,
+    pub error: String,
+    pub gemini_configured: bool,
+    #[serde(default, deserialize_with = "null_map")]
+    pub binaries: BTreeMap<String, bool>,
+    pub qualification: String,
+    pub gusset: String,
+    pub ready: bool,
+    #[serde(default, deserialize_with = "null_vec")]
+    pub checks: Vec<DiagnosticCheck>,
+}
+
+impl Diagnostic {
+    pub fn failed_core_checks(&self) -> Vec<&DiagnosticCheck> {
+        self.checks
+            .iter()
+            .filter(|check| check.scope == "core" && check.status == "fail")
+            .collect()
+    }
+
+    pub fn has_core_failures(&self) -> bool {
+        !self.failed_core_checks().is_empty() || (!self.checks.is_empty() && !self.ready)
+    }
+
+    pub fn gemini_check(&self) -> Option<&DiagnosticCheck> {
+        self.checks
+            .iter()
+            .find(|check| check.id == "gemini_credential")
+    }
+}
+
 /// A bounded line comparison for review; it deliberately does not claim a
 /// minimal edit script. Unchanged equal-position lines are omitted.
 pub fn revision_diff(before: &str, after: &str) -> Vec<String> {

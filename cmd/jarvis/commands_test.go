@@ -42,7 +42,7 @@ func TestTopLevelHelpListsAllCommandsAndExitsZero(t *testing.T) {
 
 func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 	expectedFlags := map[string][]string{
-		"doctor":       {"root", "broker", "verifier", "bank"},
+		"doctor":       {"root", "broker", "verifier", "bank", "require-gemini"},
 		"budget":       {"root"},
 		"discover":     {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "fixture", "resume-session", "events", "yolo", "gate-timeout", "export"},
 		"compile":      {"root", "capability", "register"},
