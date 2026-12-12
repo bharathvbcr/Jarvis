@@ -71,6 +71,9 @@ type promotion struct {
 
 func (a *App) Configure(r *serve.Router) error {
 	ops := map[string]serve.Handler{
+		"jarvis.budget.get": handler(func(ctx context.Context, _ empty) (CampaignBudget, error) {
+			return a.CampaignBudget(ctx)
+		}),
 		"jarvis.catalog.list": handler(func(_ context.Context, _ empty) (struct {
 			Entries []catalog.Entry `json:"entries"`
 		}, error) {

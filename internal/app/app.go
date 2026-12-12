@@ -72,9 +72,44 @@ type RunView struct {
 	Interventions     []computer.InterventionRequest `json:"interventions,omitempty"`
 	// Operator is "agent" for a run an agent operated in yolo mode. Such a run
 	// is never evidence of a human approval.
-	Operator       string                     `json:"operator,omitempty"`
-	Reconciliation *Reconciliation            `json:"reconciliation,omitempty"`
-	Matching       *computer.MatchDiagnostics `json:"matching,omitempty"`
+	Operator          string                     `json:"operator,omitempty"`
+	Reconciliation    *Reconciliation            `json:"reconciliation,omitempty"`
+	Matching          *computer.MatchDiagnostics `json:"matching,omitempty"`
+	DiscoveryProgress *DiscoveryProgress         `json:"discovery_progress,omitempty"`
+}
+
+// DiscoveryUsage holds cumulative token counts observed during discovery.
+type DiscoveryUsage struct {
+	InputTokens      int `json:"input_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	CacheReadTokens  int `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens  int `json:"reasoning_tokens,omitempty"`
+}
+
+// DiscoveryBudgetSummary summarizes campaign ledger spend against the soft cap.
+type DiscoveryBudgetSummary struct {
+	CommittedNanoUSD int64  `json:"committed_nano_usd"`
+	InFlightNanoUSD  int64  `json:"in_flight_nano_usd"`
+	SoftCapNanoUSD   int64  `json:"soft_cap_nano_usd"`
+	RemainingNanoUSD int64  `json:"remaining_nano_usd"`
+	CommittedUSD     string `json:"committed_usd,omitempty"`
+	RemainingUSD     string `json:"remaining_usd,omitempty"`
+}
+
+// DiscoveryProgress reports live telemetry for an active or completed discovery run.
+// Every field is an exported value type so ownedCopy copies RunView with no hidden references.
+type DiscoveryProgress struct {
+	ModelSteps     int                    `json:"model_steps"`
+	MaxModelSteps  int                    `json:"max_model_steps"`
+	DesktopActions int                    `json:"desktop_actions"`
+	MaxActions     int                    `json:"max_actions"`
+	ActiveTool     string                 `json:"active_tool,omitempty"`
+	LastTool       string                 `json:"last_tool,omitempty"`
+	LastToolStatus string                 `json:"last_tool_status,omitempty"`
+	Usage          DiscoveryUsage         `json:"usage"`
+	ElapsedMS      int64                  `json:"elapsed_ms"`
+	Budget         DiscoveryBudgetSummary `json:"budget"`
 }
 type runEntry struct {
 	mu        sync.Mutex
@@ -585,6 +620,11 @@ func (a *App) GetSince(id string, cursor int) (RunView, error) {
 	v.Records = v.Records[cursor:]
 	v.Assisted = e.assisted
 	v.TotalRecords = total
+	if v.DiscoveryProgress != nil && !v.Finished && !e.startedAt.IsZero() {
+		p := *v.DiscoveryProgress
+		p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+		v.DiscoveryProgress = &p
+	}
 	live := e.liveSource
 	if live == nil && e.run != nil {
 		live = e.run

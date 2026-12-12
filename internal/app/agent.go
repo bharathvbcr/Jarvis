@@ -94,6 +94,7 @@ type opPolicy struct {
 // TestEveryServedJarvisOpIsClassified fails when an op is added without a
 // row here, so the gate is default-deny rather than default-allow.
 var agentOps = map[string]opPolicy{
+	"jarvis.budget.get":         {class: OpAgent, inline: true},
 	"jarvis.catalog.list":       {class: OpAgent, inline: true},
 	"jarvis.catalog.history":    {class: OpAgent, inline: true},
 	"jarvis.capability.read":    {class: OpAgent, inline: true, paths: []string{"path"}},

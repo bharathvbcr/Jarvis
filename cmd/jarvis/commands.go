@@ -124,6 +124,10 @@ type discoverFlags struct {
 	resumeSession string
 }
 
+type budgetFlags struct {
+	rootFlags
+}
+
 type compileFlags struct {
 	rootFlags
 	capability string
@@ -243,6 +247,19 @@ var commandRegistry = []*commandSpec{
 			return o
 		},
 		run: runDiscover,
+	},
+	{
+		name:    "budget",
+		tokens:  []string{"budget"},
+		group:   groupEvidence,
+		summary: "Inspect the campaign budget ledger without starting the host",
+		usage:   "jarvis budget [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &budgetFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			return o
+		},
+		run: runBudget,
 	},
 	{
 		name:    "compile",

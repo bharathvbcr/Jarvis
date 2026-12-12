@@ -78,6 +78,20 @@ func runGussetCheck(ctx context.Context, _ any, _ []string, _ io.Reader, stdout,
 	return gussetCheck(ctx, stdout)
 }
 
+func runBudget(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+	opts := rawOpts.(*budgetFlags)
+	absRoot, _, err := resolveRoot(opts.root)
+	if err != nil {
+		return err
+	}
+	// Budget inspection reads the campaign ledger without starting the product host, broker, or bank.
+	report, err := app.InspectCampaignBudget(ctx, absRoot)
+	if err != nil {
+		return err
+	}
+	return writeJSON(stdout, report)
+}
+
 func runTraceReplay(_ context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
 	opts := rawOpts.(*traceReplayFlags)
 	_, resolve, err := resolveRoot(opts.root)
