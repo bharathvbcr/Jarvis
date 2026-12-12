@@ -11,13 +11,15 @@ This directory holds Jarvis's 7-layer specifications (`spec.md`, `plan.md`, `res
 
 ## Validation
 
-Run from the repository root:
+`go run ./cmd/dev test` (which also runs in GitHub Actions CI on every pull request and push to `main`) compiles the pinned `devcouncil` host binary in its `devcouncil-host` step and runs `spec validate --all --strict` from the repository root as the `check-specs` step.
+
+To run spec validation standalone against a `devcouncil` binary already on `PATH`:
 
 ```bash
 go run ./cmd/dev check-specs   # devcouncil spec validate --all --strict
 ```
 
-The command fails loudly when the `devcouncil` binary is missing. It is deliberately not part of `dev test` or the GitHub Actions workflow, because CI runners do not carry the binary.
+The standalone command fails loudly when the `devcouncil` binary is missing.
 
 ## Cross-Repository Boundary Reference
 

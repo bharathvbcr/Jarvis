@@ -65,6 +65,13 @@ func setArgs(t *testing.T, args ...string) {
 	old := os.Args
 	os.Args = append([]string{"jarvis"}, args...)
 	t.Cleanup(func() { os.Args = old })
+	if len(args) > 0 && args[0] == "serve" {
+		// gussetcheck.Shutdown closes the process-wide engine permanently,
+		// which would break cgo engine tests running later in this binary.
+		oldShutdown := shutdownGusset
+		shutdownGusset = func(time.Duration) error { return nil }
+		t.Cleanup(func() { shutdownGusset = oldShutdown })
+	}
 }
 
 func readLog(t *testing.T, dir string) string {

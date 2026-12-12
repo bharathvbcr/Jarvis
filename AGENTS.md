@@ -32,10 +32,15 @@ Important surfaces:
 
 ## Local verification
 
-Run the same checks locally that CI executes in `.github/workflows/ci.yml`:
+Run the same `cmd/dev` commands that the GitHub Actions `gate` job runs before opening a PR:
 
-- `go run ./cmd/dev lint` — runs Go formatting (`gofmt -l cmd internal`), Go static analysis (`go vet ./...`), desktop Rust formatting (`cargo fmt --manifest-path desktop/Cargo.toml --check`), and desktop Rust Clippy (`cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --all-targets -- -D warnings`).
-- `go run ./cmd/dev test` — runs the full CI gate plan, including the `dev lint` checks alongside the Go and Rust test suites.
+```bash
+go run ./cmd/dev bootstrap     # clone pinned upstreams, write go.work, and run check-pins
+go run ./cmd/dev lint          # gofmt, go vet, desktop cargo fmt --check, and desktop cargo clippy -D warnings
+go run ./cmd/dev test          # lint checks, Go & Cargo suites, dc-verify, strict spec validation, boundary check, and cgo Gusset race/check steps on unix
+go run ./cmd/dev build         # compile native Cargo binaries, link build/jarvis with cgo, run gusset-check, and bundle JarvisWorkbench.app on macOS
+go run ./cmd/dev check-specs   # standalone spec validation when devcouncil is already on PATH
+```
 
 ## Repository hygiene
 

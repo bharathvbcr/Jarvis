@@ -21,9 +21,18 @@ Thank you for your interest in contributing to Jarvis!
 - Run `go run ./cmd/dev lint` for fast Go (`gofmt`, `go vet`) and desktop Rust
   (`cargo fmt --check`, `cargo clippy -- -D warnings`) formatting and static
   analysis checks.
-- Run `go run ./cmd/dev test` (the same shared check plan CI runs in
-  `.github/workflows/ci.yml`, including all lint steps alongside the Go and
-  Rust test suites) before opening a PR.
+- Run the full `cmd/dev` verification sequence before opening a PR (this matches
+  the GitHub Actions `gate` job):
+  - `go run ./cmd/dev bootstrap` — restore pinned upstreams, generate `go.work`,
+    and verify pins (`check-pins`).
+  - `go run ./cmd/dev test` — run the lint checks, Go and Cargo test suites,
+    `dc-verify`, strict spec validation against the compiled `devcouncil` host,
+    dependency-boundary checks, and (on Unix) cgo Gusset `-race` and
+    `gusset-check` checks.
+  - `go run ./cmd/dev build` — build native Cargo binaries, link `build/jarvis`
+    with cgo, run `gusset-check`, and bundle `JarvisWorkbench.app` on macOS.
+  - `go run ./cmd/dev check-specs` — standalone strict spec validation when
+    `devcouncil` is already installed on `PATH`.
 - Keep commits scoped and describe the verification you ran in your PR description.
 
 ## Licensing & Developer Certificate of Origin (DCO 1.1)

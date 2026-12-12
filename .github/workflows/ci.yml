@@ -1,11 +1,14 @@
 # The gate this repository already has, run by a machine on a checkout nobody has
-# been developing on: restore the pinned upstreams, then `dev test`.
+# been developing on: restore the pinned upstreams, then `dev test` and `dev build`.
 #
 # There is deliberately no second list of checks here. `dev test` is the plan
 # (Jarvis Go suites, Manvi Go packages, the desktop and native Cargo
-# workspaces, DevCouncil's dc-verify against a host it builds, and the
-# dependency-boundary check), and `dev bootstrap` ends with `check-pins`, which
-# refuses a lock that disagrees with Manvi's, DevCouncil's or go.mod's own pins.
+# workspaces, DevCouncil's dc-verify and strict spec validation against a host
+# it builds, the dependency-boundary check, and on unix the cgo Gusset race
+# tests and gusset-check), `dev build` compiles the native binaries, links
+# `build/jarvis` with cgo, runs `gusset-check`, and bundles the macOS app on
+# macOS, and `dev bootstrap` ends with `check-pins`, which refuses a lock that
+# disagrees with Manvi's, DevCouncil's or go.mod's own pins.
 # A step added here but not to the plan would pass in CI and not on a laptop.
 #
 # The upstreams are cloned from the revisions in upstream.lock.json, never from a
@@ -162,6 +165,9 @@ jobs:
       # wait. Use it to replace the job timeout above.
       - name: Test plan
         run: go run ./cmd/dev test
+
+      - name: Build and bundle
+        run: go run ./cmd/dev build
 
       - name: Prune and measure Rust cache
         if: success() && steps.rust-cache.outputs.cache-hit != 'true'
