@@ -150,7 +150,7 @@ func wantCode(t *testing.T, got *serve.Error, code string) {
 func TestAdmitAgentRefusesHumanOnlyOps(t *testing.T) {
 	a, _ := agentApp(t)
 	for _, op := range []string{
-		"jarvis.catalog.promote", "jarvis.run.assist", "jarvis.run.takeover", "jarvis.run.handback",
+		"jarvis.catalog.promote", "jarvis.run.assist", "jarvis.run.assist.cancel", "jarvis.run.takeover", "jarvis.run.handback",
 		"jarvis.run.act", "jarvis.key.set", "jarvis.inputs.put", "jarvis.inputs.delete", "jarvis.inputs.get", "jarvis.evidence.export",
 	} {
 		t.Run(op, func(t *testing.T) { wantCode(t, a.AdmitAgent(op, nil, false, AgentModeDefault), ErrAgentRefused) })

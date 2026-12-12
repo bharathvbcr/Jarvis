@@ -145,6 +145,14 @@ func (a *App) Configure(r *serve.Router) error {
 				Admitted bool `json:"admitted"`
 			}{err == nil}, err
 		}),
+		"jarvis.run.assist.cancel": handler(func(_ context.Context, p runID) (struct {
+			Canceled bool `json:"canceled"`
+		}, error) {
+			err := a.CancelAssist(p.RunID)
+			return struct {
+				Canceled bool `json:"canceled"`
+			}{err == nil}, err
+		}),
 		"jarvis.run.get": handler(func(_ context.Context, p struct {
 			RunID         string `json:"run_id"`
 			CursorRecords int    `json:"cursor_records,omitempty"`
