@@ -1,0 +1,50 @@
+#!/bin/sh
+# Enforce Developer Certificate of Origin 1.1 (DCO.txt) locally by verifying
+# that non-merge commits carry a valid `Signed-off-by: Name <email>` trailer.
+#
+# Activate once per clone:
+#   git config core.hooksPath .githooks
+set -eu
+
+if [ $# -lt 1 ] || [ ! -f "$1" ]; then
+  echo "Usage: $0 <commit-msg-file>" >&2
+  exit 1
+fi
+
+msg_file="$1"
+
+# Skip merge commits (either an in-progress git merge or a merge subject line).
+if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+  exit 0
+fi
+
+# Strip git verbose diff scissors, comment lines, and CR characters.
+cleaned=$(sed '/^# ---* >8 ---*$/,$d' "$msg_file" | git stripspace --strip-comments | tr -d '\r')
+
+first_line=$(printf '%s\n' "$cleaned" | sed -n '1p')
+case "$first_line" in
+  "Merge branch "*|"Merge pull request "*|"Merge remote-tracking branch "*|"Merge tag "*)
+    exit 0
+    ;;
+esac
+
+SOB_REGEX='^Signed-off-by: [^[:space:]<>][^<>]* <[^[:space:]<>@]+@[^[:space:]<>@]+>$'
+trailers=$(printf '%s\n' "$cleaned" | git interpret-trailers --parse)
+
+if printf '%s\n' "$trailers" | grep -Eq "$SOB_REGEX"; then
+  exit 0
+fi
+
+cat >&2 <<'EOF'
+Error: Missing or invalid DCO 1.1 `Signed-off-by: Name <email>` trailer.
+
+Every commit in Jarvis must certify the Developer Certificate of Origin 1.1
+(see DCO.txt and CONTRIBUTING.md).
+
+Re-run with `-s` to add your sign-off automatically:
+  git commit -s -m "your commit message"
+
+Or amend the previous commit:
+  git commit --amend -s --no-edit
+EOF
+exit 1
