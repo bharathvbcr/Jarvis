@@ -763,7 +763,10 @@ mod tests {
             "screenshot":{"mime_type":"image/png","base64":STANDARD.encode(encoded.into_inner()),"width":2,"height":1}
         })).unwrap();
         assert_eq!(
-            super::decode_frame(&observation).unwrap().image.size,
+            super::decode_frame(&observation)
+                .unwrap()
+                .image
+                .resolution(),
             [2, 1]
         );
         observation.complete = false;
