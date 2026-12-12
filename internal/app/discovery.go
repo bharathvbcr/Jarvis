@@ -124,61 +124,36 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	client, err := a.broker()
-	if err != nil {
-		failure = err
-		return
-	}
 	binding, err := a.profile(req.Tenant)
 	if err != nil {
 		failure = err
 		return
 	}
-	pid := req.PID
-	var bank *ownedBank
-	if pid == 0 {
-		dir := filepath.Join(a.cfg.Root, ".local", "bank", e.view.RunID)
-		if err = os.MkdirAll(dir, 0700); err != nil {
-			failure = err
-			return
-		}
-		bank, err = startOwnedBank(ctx, a.cfg.Bank, "--tenant", req.Tenant, "--state", filepath.Join(dir, "state.json"))
-		if err != nil {
-			failure = err
-			return
-		}
-		pid = uint32(bank.cmd.Process.Pid)
-		defer func() {
-			failure = errors.Join(failure, bank.stop())
-		}()
-
-	}
-	// No deadline of Jarvis's own: AttachFocusedReady bounds itself (25 s) and
-	// lets an attempt in flight finish, where a shorter deadline here would cut
-	// it off and retire the broker for a slow window instead of reporting it.
-	s, admission, err := client.AttachFocusedReady(ctx, e.view.RunID, pid, binding.Profile.ReadOnlyTargets)
-	e.mu.Lock()
-	e.view.Admission = admission
-	e.mu.Unlock()
+	bs, err := a.openBankSession(ctx, bankSessionOptions{
+		RunID:           e.view.RunID,
+		Tenant:          req.Tenant,
+		PID:             req.PID,
+		BankDirName:     e.view.RunID,
+		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
+		ExpectedTitle:   binding.Profile.WindowTitle,
+		OnAdmission: func(admission computer.AttachmentReadiness) {
+			e.mu.Lock()
+			e.view.Admission = admission
+			e.mu.Unlock()
+		},
+		MismatchError: func(string) error {
+			return errors.New("discovery attachment does not match the trusted tenant profile")
+		},
+	})
 	if err != nil {
-		err = bank.admissionError(err)
-		failure = errors.Join(err, a.discardBroker(client))
+		failure = err
 		return
 	}
+	defer bs.close(&failure, nil)
+	client, s := bs.client, bs.session
 	e.mu.Lock()
 	e.session = s
 	e.mu.Unlock()
-	defer func() {
-		detach, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if _, err := client.Control(detach, s, "detach"); err != nil && failure == nil {
-			failure = err
-		}
-	}()
-	if s.Window.Title != binding.Profile.WindowTitle {
-		failure = errors.New("discovery attachment does not match the trusted tenant profile")
-		return
-	}
 	scrubber := credentials.NewScrubber()
 	scrubber.WatchAll(a.credentials)
 	privacy := bankPrivacy(binding.Policy, req.Inputs)

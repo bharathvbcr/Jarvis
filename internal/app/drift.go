@@ -2,10 +2,7 @@ package app
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -99,44 +96,27 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	if err != nil {
 		return out, err
 	}
-	client, err := a.broker()
-	if err != nil {
-		return out, err
-	}
 	runID, err := identifier()
 	if err != nil {
 		return out, err
 	}
-	var bank *ownedBank
-	ownedPID := pid
-	if ownedPID == 0 {
-		bankDir := filepath.Join(a.cfg.Root, ".local", "bank", "drift-"+runID)
-		if err = os.MkdirAll(bankDir, 0700); err != nil {
-			return out, err
-		}
-		bank, err = startOwnedBank(ctx, a.cfg.Bank, "--tenant", tenant, "--state", filepath.Join(bankDir, "state.json"))
-		if err != nil {
-			return out, err
-		}
-		ownedPID = uint32(bank.cmd.Process.Pid)
-		defer func() { _ = bank.stop() }()
-	}
-	// No deadline of Jarvis's own: AttachFocusedReady bounds itself (25 s) and
-	// lets an attempt in flight finish, where a shorter deadline here would cut
-	// it off and retire the broker for a slow window instead of reporting it.
-	session, _, err := client.AttachFocusedReady(ctx, runID, ownedPID, binding.Profile.ReadOnlyTargets)
+	bs, err := a.openBankSession(ctx, bankSessionOptions{
+		RunID:           runID,
+		Tenant:          tenant,
+		PID:             pid,
+		BankDirName:     "drift-" + runID,
+		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
+		ExpectedTitle:   binding.Profile.WindowTitle,
+		MismatchError: func(actualTitle string) error {
+			return fmt.Errorf("attached window %q does not match profile", actualTitle)
+		},
+		IgnoreCleanupErrors: true,
+	})
 	if err != nil {
-		err = bank.admissionError(err)
-		return out, errors.Join(err, a.discardBroker(client))
+		return out, err
 	}
-	defer func() {
-		c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_, _ = client.Control(c, session, "detach")
-	}()
-	if session.Window.Title != binding.Profile.WindowTitle {
-		return out, fmt.Errorf("attached window %q does not match profile", session.Window.Title)
-	}
+	defer bs.close(nil, nil)
+	client, session := bs.client, bs.session
 	// A freshly launched window is usually still settling, and replay handles
 	// that with bounded re-observation. Observing once here made the diagnostic
 	// fail where execution succeeds: every campaign run needed exactly one
