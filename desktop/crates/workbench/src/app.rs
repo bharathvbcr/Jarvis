@@ -315,6 +315,58 @@ struct JobReply {
     error: Option<String>,
 }
 
+struct JsonPreview {
+    text: String,
+    truncated: bool,
+}
+
+fn format_json_preview(value: &Value) -> JsonPreview {
+    struct Preview(Vec<u8>);
+    impl std::io::Write for Preview {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0.len() + bytes.len() > 128 * 1024 {
+                return Err(std::io::Error::other("preview limit"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut preview = Preview(Vec::new());
+    let truncated = serde_json::to_writer_pretty(&mut preview, value).is_err();
+    JsonPreview {
+        text: String::from_utf8_lossy(&preview.0).into_owned(),
+        truncated,
+    }
+}
+
+fn strip_observation_screenshot_base64(value: &mut Value) {
+    if let Some(Value::String(base64)) = value
+        .get_mut("observation")
+        .and_then(Value::as_object_mut)
+        .and_then(|obs| obs.get_mut("screenshot"))
+        .and_then(Value::as_object_mut)
+        .and_then(|shot| shot.get_mut("base64"))
+    {
+        base64.clear();
+    }
+    if let Some(records) = value.get_mut("records").and_then(Value::as_array_mut) {
+        for record in records {
+            if let Some(Value::String(base64)) = record
+                .get_mut("observation")
+                .and_then(Value::as_object_mut)
+                .and_then(|obs| obs.get_mut("screenshot"))
+                .and_then(Value::as_object_mut)
+                .and_then(|shot| shot.get_mut("base64"))
+            {
+                base64.clear();
+            }
+        }
+    }
+}
+
 pub struct Workbench {
     lifecycle: BackendLifecycle,
     generation: u64,
@@ -410,6 +462,9 @@ pub struct Workbench {
     discovery_subaccount: String,
     discovery_id: String,
     discovery: AsyncResult<Payload<DiscoveryStatus>>,
+    discovery_preview: Option<JsonPreview>,
+    #[cfg(test)]
+    discovery_preview_formats: usize,
     discovery_finished: bool,
     inputs_profiles: Vec<InputsProfile>,
     selected_inputs_app: String,
@@ -526,6 +581,9 @@ impl Workbench {
             discovery_subaccount: String::new(),
             discovery_id: String::new(),
             discovery: AsyncResult::Idle,
+            discovery_preview: None,
+            #[cfg(test)]
+            discovery_preview_formats: 0,
             discovery_finished: true,
             inputs_profiles: Vec::new(),
             selected_inputs_app: String::new(),
@@ -599,6 +657,12 @@ impl Workbench {
                 Some(backend)
             }
             BackendLifecycle::Unconfigured { .. } | BackendLifecycle::Disconnected { .. } => None,
+        }
+    }
+
+    fn invalidate_frame_cache(&self) {
+        if let Some(backend) = self.backend() {
+            backend.invalidate_frame_cache();
         }
     }
 
@@ -801,12 +865,14 @@ impl Workbench {
         self.human_text.clear();
         self.displayed_observation = None;
         self.texture = None;
+        self.invalidate_frame_cache();
         self.image_error.clear();
         self.doctor.reset();
         self.doctor_refresh_needed = false;
         self.evidence.reset();
         self.discovery_id.clear();
         self.discovery.reset();
+        self.discovery_preview = None;
         self.discovery_finished = true;
     }
 
@@ -822,6 +888,9 @@ impl Workbench {
             .collect();
         for req_id in stale_polls {
             self.pending.remove(&req_id);
+            if let Some(backend) = self.backend() {
+                backend.forget_request(&req_id);
+            }
             self.record_expired_request(req_id);
         }
         let abandoned = if timed_out {
@@ -1162,6 +1231,9 @@ impl Workbench {
                 .collect();
             for (id, op, subject) in expired_ids {
                 self.pending.remove(&id);
+                if let Some(backend) = self.backend() {
+                    backend.forget_request(&id);
+                }
                 self.record_expired_request(id);
                 if op == "jarvis.run.get" {
                     self.snapshot_valid = false;
@@ -1279,6 +1351,9 @@ impl Workbench {
         {
             // The user selected another session while this response was in
             // flight. Its state and frame cannot influence the new selection.
+            if pending.op == "jarvis.run.get" && frame.is_some() {
+                self.invalidate_frame_cache();
+            }
             return;
         }
         if !response.ok {
@@ -1386,12 +1461,18 @@ impl Workbench {
                 _ => false,
             };
             if accept {
-                let texture = context.load_texture(
-                    format!("sanitized-{}", frame.observation_id),
-                    frame.image,
-                    egui::TextureOptions::LINEAR,
-                );
-                self.texture = Some((frame.observation_id, texture));
+                let already_loaded = self
+                    .texture
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &frame.observation_id);
+                if !already_loaded {
+                    let texture = context.load_texture(
+                        format!("sanitized-{}", frame.observation_id),
+                        frame.image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.texture = Some((frame.observation_id, texture));
+                }
                 self.image_error.clear();
             }
         }
@@ -1481,6 +1562,7 @@ impl Workbench {
         self.selected_record = None;
         self.displayed_observation = None;
         self.texture = None;
+        self.invalidate_frame_cache();
         self.desired_frame = None;
         self.picked_node_id = None;
         self.hovered_node_id = None;
@@ -1874,6 +1956,7 @@ impl Workbench {
                         .is_some_and(|idx| idx >= self.records.len())
                     {
                         self.selected_record = None;
+                        self.invalidate_frame_cache();
                     }
                 } else {
                     if pending.cursor != self.records.len() {
@@ -2119,8 +2202,11 @@ impl Workbench {
                 self.next_poll = Instant::now();
             }
             "jarvis.discovery.get" => {
+                let mut value = value;
+                strip_observation_screenshot_base64(&mut value);
                 let was_finished = self.discovery_finished;
                 self.discovery_finished = value.get("finished") == Some(&Value::Bool(true));
+                let preview_changed = self.discovery.value().is_none_or(|prev| prev.raw != value);
                 let payload = Payload::from_value(value);
                 if self.discovery_finished {
                     self.discovery.set_loaded(payload);
@@ -2129,6 +2215,9 @@ impl Workbench {
                         status: "Discovery in progress…".into(),
                         previous: Some(payload),
                     };
+                }
+                if preview_changed {
+                    self.discovery_preview = None;
                 }
                 if self.discovery_finished && !was_finished {
                     self.request("jarvis.catalog.list", json!({}), "");
@@ -3833,12 +3922,16 @@ impl Workbench {
                     .clicked()
                 {
                     self.timeline_filter.offset = 0;
-                    self.selected_record = None;
+                    if self.selected_record.take().is_some() {
+                        self.invalidate_frame_cache();
+                    }
                     query_timeline = true;
                 }
                 if ui.button("Clear filters").clicked() {
                     self.timeline_filter = TimelineFilter::default();
-                    self.selected_record = None;
+                    if self.selected_record.take().is_some() {
+                        self.invalidate_frame_cache();
+                    }
                     self.timeline_paged = self.total_records > MAX_RECORDS;
                     query_timeline = true;
                 }
@@ -3853,7 +3946,9 @@ impl Workbench {
                         .timeline_filter
                         .offset
                         .saturating_sub(TIMELINE_PAGE_SIZE);
-                    self.selected_record = None;
+                    if self.selected_record.take().is_some() {
+                        self.invalidate_frame_cache();
+                    }
                     query_timeline = true;
                 }
                 let has_next = self.records_offset + self.records.len() < matched;
@@ -3865,7 +3960,9 @@ impl Workbench {
                     .clicked()
                 {
                     self.timeline_filter.offset = self.records_offset + TIMELINE_PAGE_SIZE;
-                    self.selected_record = None;
+                    if self.selected_record.take().is_some() {
+                        self.invalidate_frame_cache();
+                    }
                     query_timeline = true;
                 }
             });
@@ -4076,6 +4173,7 @@ impl Workbench {
         self.timeline_filter = TimelineFilter::default();
         self.selected_record = None;
         self.texture = None;
+        self.invalidate_frame_cache();
         self.displayed_observation = None;
         self.desired_frame = None;
         self.evidence.reset();
@@ -4998,7 +5096,15 @@ impl Workbench {
             );
         }
         async_status_ui(ui, &self.discovery);
-        discovery_status_ui(ui, self.discovery.value());
+        #[cfg(test)]
+        discovery_status_ui(
+            ui,
+            self.discovery.value(),
+            &mut self.discovery_preview,
+            &mut self.discovery_preview_formats,
+        );
+        #[cfg(not(test))]
+        discovery_status_ui(ui, self.discovery.value(), &mut self.discovery_preview);
         if !self.discovery_id.is_empty() && ui.button("Inspect live discovery session").clicked() {
             self.select_run(self.discovery_id.clone());
         }
@@ -5948,7 +6054,12 @@ fn promotion_history_ui(ui: &mut egui::Ui, payload: Option<&Payload<PromotionHis
     technical_details_json(ui, "promotion-history-json", &payload.raw);
 }
 
-fn discovery_status_ui(ui: &mut egui::Ui, payload: Option<&Payload<DiscoveryStatus>>) {
+fn discovery_status_ui(
+    ui: &mut egui::Ui,
+    payload: Option<&Payload<DiscoveryStatus>>,
+    preview_cache: &mut Option<JsonPreview>,
+    #[cfg(test)] format_count: &mut usize,
+) {
     let Some(payload) = payload else {
         ui.label("No discovery session started yet.");
         return;
@@ -6014,7 +6125,23 @@ fn discovery_status_ui(ui: &mut egui::Ui, payload: Option<&Payload<DiscoveryStat
     } else {
         partial_payload_fallback(ui, "Discovery status", payload.parse_error.as_deref());
     }
-    technical_details_json(ui, "discovery-status-json", &payload.raw);
+    egui::CollapsingHeader::new("Technical details (JSON) · 128 KiB preview limit")
+        .id_salt("discovery-status-json")
+        .default_open(false)
+        .show(ui, |ui| {
+            if payload.raw.is_null() {
+                ui.label("No result loaded.");
+                return;
+            }
+            let preview = preview_cache.get_or_insert_with(|| {
+                #[cfg(test)]
+                {
+                    *format_count += 1;
+                }
+                format_json_preview(&payload.raw)
+            });
+            json_preview_view(ui, preview);
+        });
 }
 
 fn evidence_report_ui(ui: &mut egui::Ui, payload: Option<&Payload<EvidenceReport>>) {
@@ -6403,30 +6530,20 @@ fn selected_record_summary_ui(ui: &mut egui::Ui, record: &Record) {
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|error| format!("Backend schema mismatch: {error}"))
 }
+fn json_preview_view(ui: &mut egui::Ui, preview: &JsonPreview) {
+    ui.monospace(&preview.text);
+    if preview.truncated {
+        ui.label("JSON preview stopped at 128 KiB. Export the evidence for the complete data.");
+    }
+}
+
 fn json_view(ui: &mut egui::Ui, value: &Value) {
     if value.is_null() {
         ui.label("No result loaded.");
         return;
     }
-    struct Preview(Vec<u8>);
-    impl std::io::Write for Preview {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.0.len() + bytes.len() > 128 * 1024 {
-                return Err(std::io::Error::other("preview limit"));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut preview = Preview(Vec::new());
-    let truncated = serde_json::to_writer_pretty(&mut preview, value).is_err();
-    ui.monospace(String::from_utf8_lossy(&preview.0));
-    if truncated {
-        ui.label("JSON preview stopped at 128 KiB. Export the evidence for the complete data.");
-    }
+    let preview = format_json_preview(value);
+    json_preview_view(ui, &preview);
 }
 
 impl eframe::App for Workbench {
@@ -10928,5 +11045,254 @@ mod tests {
                 "{button} must be enabled once prerequisites are met"
             );
         }
+    }
+
+    #[test]
+    fn reply_reuses_existing_texture_handle_when_observation_id_is_unchanged() {
+        let (mut app, _input, _output) = app();
+        let ctx = egui::Context::default();
+        app.run_id = "run-1".into();
+
+        let make_run_reply = |obs_id: &str| {
+            json!({
+                "run_id": "run-1",
+                "state": {"run_id": "run-1", "session_id": "s1", "epoch": 1, "sequence": 1, "phase": "running"},
+                "finished": false,
+                "observation": {
+                    "observation_id": obs_id,
+                    "epoch": 1,
+                    "complete": true,
+                    "window": {"pid": 1, "window_id": 1, "title": "Bank", "foreground": true},
+                    "nodes": [],
+                    "screenshot": {"mime_type": "image/png", "base64": "", "width": 2, "height": 2}
+                },
+                "records": [],
+                "total_records": 0
+            })
+        };
+
+        // First reply loads texture for obs-1.
+        app.pending
+            .insert("req-1".into(), pending("jarvis.run.get", "run-1"));
+        app.reply(
+            &ctx,
+            Response {
+                id: "req-1".into(),
+                ok: true,
+                result: Some(make_run_reply("obs-1")),
+                error: None,
+            },
+            Some(crate::transport::Frame {
+                observation_id: "obs-1".into(),
+                image: egui::ColorImage::filled([2, 2], egui::Color32::WHITE),
+            }),
+            None,
+        );
+        let first_id = app.texture.as_ref().expect("texture loaded").1.id();
+        assert_eq!(app.texture.as_ref().unwrap().0, "obs-1");
+
+        // Second reply with the same observation_id must keep the exact existing TextureHandle.
+        app.pending
+            .insert("req-2".into(), pending("jarvis.run.get", "run-1"));
+        app.reply(
+            &ctx,
+            Response {
+                id: "req-2".into(),
+                ok: true,
+                result: Some(make_run_reply("obs-1")),
+                error: None,
+            },
+            Some(crate::transport::Frame {
+                observation_id: "obs-1".into(),
+                image: egui::ColorImage::filled([2, 2], egui::Color32::BLACK),
+            }),
+            None,
+        );
+        let second_id = app.texture.as_ref().expect("texture retained").1.id();
+        assert_eq!(
+            second_id, first_id,
+            "unchanged observation_id must reuse existing TextureHandle without calling load_texture"
+        );
+
+        // Reply with a new observation_id allocates and stores a fresh TextureHandle.
+        app.pending
+            .insert("req-3".into(), pending("jarvis.run.get", "run-1"));
+        app.reply(
+            &ctx,
+            Response {
+                id: "req-3".into(),
+                ok: true,
+                result: Some(make_run_reply("obs-2")),
+                error: None,
+            },
+            Some(crate::transport::Frame {
+                observation_id: "obs-2".into(),
+                image: egui::ColorImage::filled([2, 2], egui::Color32::BLUE),
+            }),
+            None,
+        );
+        let third_id = app.texture.as_ref().expect("new texture loaded").1.id();
+        assert_eq!(app.texture.as_ref().unwrap().0, "obs-2");
+        assert_ne!(
+            third_id, first_id,
+            "new observation_id must upload a new TextureHandle"
+        );
+    }
+
+    #[test]
+    fn discovery_apply_result_strips_screenshot_base64_and_caches_preview_across_repaints() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Discovery;
+        let payload_with_b64 = json!({
+            "run_id": "disc-1",
+            "finished": false,
+            "state": {"phase": "running", "epoch": 1, "step_index": 2},
+            "observation": {
+                "observation_id": "obs-disc-1",
+                "epoch": 1,
+                "complete": true,
+                "window": {"pid": 1, "window_id": 1, "title": "Bank", "foreground": true},
+                "nodes": [],
+                "screenshot": {
+                    "mime_type": "image/png",
+                    "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+                    "width": 1,
+                    "height": 1
+                }
+            }
+        });
+        app.apply_result(
+            &pending("jarvis.discovery.get", "disc-1"),
+            payload_with_b64.clone(),
+        )
+        .unwrap();
+
+        let stored = &app.discovery.value().expect("discovery stored").raw;
+        assert_eq!(
+            stored["observation"]["screenshot"]["base64"],
+            json!(""),
+            "observation.screenshot.base64 must be stripped before storing self.discovery"
+        );
+
+        let mut harness = harness(app);
+        // Collapsed by default: zero JSON preview serializations.
+        harness.run_steps(3);
+        assert_eq!(harness.state().discovery_preview_formats, 0);
+
+        // Expanding Technical details (JSON) serializes once and reuses the cache across repaints.
+        harness
+            .get_by_label("Technical details (JSON) · 128 KiB preview limit")
+            .click();
+        harness.run_steps(5);
+        assert_eq!(
+            harness.state().discovery_preview_formats,
+            1,
+            "discovery_ui must cache formatted preview string across unchanged repaints"
+        );
+
+        // Identical poll does not invalidate the cached preview.
+        harness
+            .state_mut()
+            .apply_result(&pending("jarvis.discovery.get", "disc-1"), payload_with_b64)
+            .unwrap();
+        harness.run_steps(3);
+        assert_eq!(harness.state().discovery_preview_formats, 1);
+
+        // Changed discovery payload invalidates cache and re-formats once.
+        harness
+            .state_mut()
+            .apply_result(
+                &pending("jarvis.discovery.get", "disc-1"),
+                json!({
+                    "run_id": "disc-1",
+                    "finished": true,
+                    "state": {"phase": "completed", "epoch": 2, "step_index": 3}
+                }),
+            )
+            .unwrap();
+        harness.run_steps(3);
+        assert_eq!(harness.state().discovery_preview_formats, 2);
+    }
+
+    #[test]
+    fn select_run_and_show_latest_frame_invalidate_transport_cache_and_restore_texture() {
+        let (mut app, _input, _output) = app();
+        let ctx = egui::Context::default();
+        app.ops.insert("jarvis.run.get".into());
+        app.run_id = "run-1".into();
+        let tex = ctx.load_texture(
+            "sanitized-obs-1",
+            egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        app.texture = Some(("obs-1".into(), tex));
+        app.backend()
+            .unwrap()
+            .set_last_decoded_observation_for_test(Some("obs-1"));
+
+        // Switching runs clears self.texture and invalidates the transport's last decoded observation.
+        app.select_run("run-2".into());
+        assert!(app.texture.is_none());
+        assert_eq!(
+            app.backend().unwrap().last_decoded_observation_for_test(),
+            None
+        );
+
+        // Clicking "Show latest captured frame" also clears self.texture and invalidates the cache.
+        let tex2 = ctx.load_texture(
+            "sanitized-obs-hist",
+            egui::ColorImage::filled([1, 1], egui::Color32::GRAY),
+            egui::TextureOptions::LINEAR,
+        );
+        app.selected_record = Some(0);
+        app.texture = Some(("obs-hist".into(), tex2));
+        app.backend()
+            .unwrap()
+            .set_last_decoded_observation_for_test(Some("obs-live"));
+
+        app.show_latest_frame();
+        assert!(app.selected_record.is_none());
+        assert!(app.texture.is_none());
+        assert_eq!(
+            app.backend().unwrap().last_decoded_observation_for_test(),
+            None
+        );
+
+        // The next jarvis.run.get reply restores self.texture.
+        app.pending.clear();
+        app.pending
+            .insert("req-restore".into(), pending("jarvis.run.get", "run-2"));
+        app.reply(
+            &ctx,
+            Response {
+                id: "req-restore".into(),
+                ok: true,
+                result: Some(json!({
+                    "run_id": "run-2",
+                    "state": {"run_id": "run-2", "session_id": "s2", "epoch": 1, "sequence": 1, "phase": "running"},
+                    "finished": false,
+                    "observation": {
+                        "observation_id": "obs-live",
+                        "epoch": 1,
+                        "complete": true,
+                        "window": {"pid": 1, "window_id": 1, "title": "Bank", "foreground": true},
+                        "nodes": [],
+                        "screenshot": {"mime_type": "image/png", "base64": "", "width": 1, "height": 1}
+                    },
+                    "records": [],
+                    "total_records": 0
+                })),
+                error: None,
+            },
+            Some(crate::transport::Frame {
+                observation_id: "obs-live".into(),
+                image: egui::ColorImage::filled([1, 1], egui::Color32::GREEN),
+            }),
+            None,
+        );
+        assert_eq!(
+            app.texture.as_ref().map(|(id, _)| id.as_str()),
+            Some("obs-live")
+        );
     }
 }
