@@ -181,6 +181,7 @@ pub struct Workbench {
     human_kind: String,
     human_text: String,
     displayed_observation: Option<Observation>,
+    desired_frame: Option<(String, String)>,
     texture: Option<(String, egui::TextureHandle)>,
     image_error: String,
     anchor_key: String,
@@ -266,6 +267,7 @@ impl Workbench {
             human_kind: "press".into(),
             human_text: String::new(),
             displayed_observation: None,
+            desired_frame: None,
             texture: None,
             image_error: String::new(),
             anchor_key: "visual_target".into(),
@@ -328,6 +330,7 @@ impl Workbench {
         self.pending.clear();
         self.expired_requests.clear();
         self.jobs.clear();
+        self.desired_frame = None;
         self.run_assisted = false;
         self.run_id.clear();
         self.run = None;
@@ -484,6 +487,7 @@ impl Workbench {
                     self.pending.clear();
                     self.expired_requests.clear();
                     self.jobs.clear();
+                    self.desired_frame = None;
                     self.error = error;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -495,6 +499,7 @@ impl Workbench {
                     self.pending.clear();
                     self.expired_requests.clear();
                     self.jobs.clear();
+                    self.desired_frame = None;
                     break;
                 }
             }
@@ -508,6 +513,7 @@ impl Workbench {
             self.pending.clear();
             self.expired_requests.clear();
             self.jobs.clear();
+            self.desired_frame = None;
             self.error = "Backend request exceeded its deadline. Connection stopped; no operation was retried. Reconcile the run before starting another.".into();
         } else {
             let expired_ids: Vec<(String, String)> = self
@@ -546,10 +552,12 @@ impl Workbench {
                     self.pending.clear();
                     self.expired_requests.clear();
                     self.jobs.clear();
+                    self.desired_frame = None;
                     self.error = "Backend job exceeded its deadline. Connection stopped; no operation was retried. Reconcile the run before starting another.".into();
                 }
             }
         }
+        self.flush_desired_frame();
         if self.ready && !self.busy("jarvis.job.get") {
             let due = self
                 .jobs
@@ -599,6 +607,17 @@ impl Workbench {
         frame: Option<Frame>,
         image_error: Option<String>,
     ) {
+        self.handle_reply(context, response, frame, image_error);
+        self.flush_desired_frame();
+    }
+
+    fn handle_reply(
+        &mut self,
+        context: &egui::Context,
+        response: Response,
+        frame: Option<Frame>,
+        image_error: Option<String>,
+    ) {
         let Some(pending) = self.pending.remove(&response.id) else {
             if let Some(pos) = self
                 .expired_requests
@@ -611,6 +630,7 @@ impl Workbench {
             self.error = "Received an uncorrelated backend response; connection stopped.".into();
             self.backend.stop();
             self.ready = false;
+            self.desired_frame = None;
             return;
         };
         if matches!(
@@ -680,15 +700,23 @@ impl Workbench {
             self.error = error;
             return;
         }
-        if let Some(error) = image_error {
+        let frame_matches = match pending.op.as_str() {
+            "jarvis.frame.get" => self.selected_observation_id() == Some(pending.subject.as_str()),
+            "jarvis.run.get" => self.selected_record.is_none(),
+            _ => true,
+        };
+        if frame_matches && let Some(error) = image_error {
             self.image_error = error;
         }
         if let Some(frame) = frame {
             let accept = match pending.op.as_str() {
-                "jarvis.frame.get" => self
-                    .displayed_observation
-                    .as_ref()
-                    .is_some_and(|o| o.observation_id == frame.observation_id),
+                "jarvis.frame.get" => {
+                    self.selected_observation_id() == Some(frame.observation_id.as_str())
+                        && self
+                            .displayed_observation
+                            .as_ref()
+                            .is_some_and(|o| o.observation_id == frame.observation_id)
+                }
                 "jarvis.run.get" => {
                     self.selected_record.is_none()
                         && self
@@ -708,6 +736,101 @@ impl Workbench {
                 self.texture = Some((frame.observation_id, texture));
                 self.image_error.clear();
             }
+        }
+    }
+
+    fn selected_observation_id(&self) -> Option<&str> {
+        self.selected_record
+            .and_then(|index| self.records.get(index))
+            .and_then(|record| record.observation.as_ref())
+            .map(|observation| observation.observation_id.as_str())
+    }
+
+    fn loading_frame_id(&self) -> Option<&str> {
+        if let Some((run_id, observation_id)) = &self.desired_frame
+            && run_id == &self.run_id
+            && self.selected_observation_id() == Some(observation_id.as_str())
+        {
+            return Some(observation_id.as_str());
+        }
+        let selected_id = self.selected_observation_id()?;
+        self.pending
+            .values()
+            .chain(self.jobs.values().map(|job| &job.original))
+            .find(|pending| {
+                pending.op == "jarvis.frame.get"
+                    && pending.run_binding.as_deref() == Some(self.run_id.as_str())
+                    && pending.subject == selected_id
+            })
+            .map(|pending| pending.subject.as_str())
+    }
+
+    fn request_frame(&mut self, observation_id: String) {
+        if self.run_id.is_empty() || observation_id.is_empty() {
+            return;
+        }
+        if self.ready
+            && self.ops.contains("jarvis.frame.get")
+            && (self.busy("jarvis.frame.get") || self.pending.len() >= MAX_PENDING)
+        {
+            self.desired_frame = Some((self.run_id.clone(), observation_id));
+            return;
+        }
+        self.desired_frame = None;
+        let run_id = self.run_id.clone();
+        self.request(
+            "jarvis.frame.get",
+            json!({"run_id": run_id, "observation_id": observation_id}),
+            &observation_id,
+        );
+    }
+
+    fn flush_desired_frame(&mut self) {
+        if !self.ready || self.busy("jarvis.frame.get") || self.pending.len() >= MAX_PENDING {
+            return;
+        }
+        let Some((run_id, observation_id)) = self.desired_frame.take() else {
+            return;
+        };
+        if run_id != self.run_id {
+            return;
+        }
+        if self.selected_observation_id() != Some(observation_id.as_str()) {
+            return;
+        }
+        if self
+            .displayed_observation
+            .as_ref()
+            .is_some_and(|o| o.observation_id == observation_id)
+            && self
+                .texture
+                .as_ref()
+                .is_some_and(|(id, _)| id == &observation_id)
+        {
+            return;
+        }
+        self.request(
+            "jarvis.frame.get",
+            json!({"run_id": run_id, "observation_id": observation_id}),
+            &observation_id,
+        );
+    }
+
+    fn show_latest_frame(&mut self) {
+        self.selected_record = None;
+        self.displayed_observation = None;
+        self.texture = None;
+        self.desired_frame = None;
+        self.picked_node_id = None;
+        self.hovered_node_id = None;
+        self.next_poll = Instant::now();
+        if self.ready && !self.run_id.is_empty() && !self.busy("jarvis.run.get") {
+            let id = self.run_id.clone();
+            self.request(
+                "jarvis.run.get",
+                json!({"run_id": id, "cursor_records": self.records.len()}),
+                &id,
+            );
         }
     }
 
@@ -1157,18 +1280,11 @@ impl Workbench {
                     );
                 }
                 let mut captured: Captured = decode(value)?;
-                let selected_id = self
-                    .selected_record
-                    .and_then(|index| self.records.get(index))
-                    .and_then(|record| record.observation.as_ref())
-                    .map(|observation| observation.observation_id.as_str());
-                if selected_id != Some(pending.subject.as_str()) {
-                    return Err(
-                        "Frame selection changed; stale historical image was discarded.".into(),
-                    );
-                }
                 if captured.observation.observation_id != pending.subject {
                     return Err("Historical frame identity mismatch.".into());
+                }
+                if self.selected_observation_id() != Some(pending.subject.as_str()) {
+                    return Ok(());
                 }
                 captured.observation.screenshot.base64.clear();
                 self.displayed_observation = Some(captured.observation);
@@ -1833,6 +1949,7 @@ impl Workbench {
         }
         let mut control = None;
         let mut frame_id = None;
+        let mut return_to_latest = false;
         let mut human = false;
         let mut assist = false;
         let mut cancel_assist = false;
@@ -1869,8 +1986,6 @@ impl Workbench {
                             .as_ref()
                             .is_some_and(|o| o.observation_id == reconciliation.observation_id)
                     });
-                    self.displayed_observation = None;
-                    self.texture = None;
                     frame_id = Some(reconciliation.observation_id.clone());
                 }
             }
@@ -1934,7 +2049,14 @@ impl Workbench {
                                 ui.add(egui::Image::new(texture).uv(uv).fit_to_exact_size(egui::vec2(anchor.width as f32 * 2.0, anchor.height as f32 * 2.0)));
                             }
                         }
-                        if !visual_frame_ready { ui.label("Show the latest decoded capture before approving this visual click."); }
+                        if !visual_frame_ready {
+                            ui.horizontal(|ui| {
+                                ui.label("Show the latest decoded capture before approving this visual click.");
+                                if ui.button("Return to latest capture").clicked() {
+                                    return_to_latest = true;
+                                }
+                            });
+                        }
                         ui.label("The worker rechecks the exact pixels, geometry and input recipient after approval. Any uncertainty refuses dispatch.");
                     }
                     ui.horizontal(|ui| {
@@ -2055,6 +2177,9 @@ impl Workbench {
         }
         if let Some(control) = control {
             self.submit_control(control);
+        }
+        if return_to_latest {
+            self.show_latest_frame();
         }
         if human {
             self.human_action();
@@ -2201,13 +2326,7 @@ impl Workbench {
             self.request_run_get();
         }
         if ui.button("Show latest captured frame").clicked() {
-            self.selected_record = None;
-            self.displayed_observation = None;
-            self.texture = None;
-            self.picked_node_id = None;
-            self.hovered_node_id = None;
-            self.next_poll = Instant::now();
-            self.request_run_get();
+            self.show_latest_frame();
         }
         egui::ScrollArea::vertical()
             .id_salt("timeline")
@@ -2233,12 +2352,14 @@ impl Workbench {
                             .clicked()
                         {
                             self.selected_record = Some(index);
-                            self.displayed_observation = None;
-                            self.texture = None;
                             self.picked_node_id = None;
                             self.hovered_node_id = None;
                             if let Some(o) = &record.observation {
                                 frame_id = Some(o.observation_id.clone());
+                            } else {
+                                self.displayed_observation = None;
+                                self.texture = None;
+                                self.desired_frame = None;
                             }
                         }
                     }
@@ -2286,11 +2407,7 @@ impl Workbench {
             }
         }
         if let Some(id) = frame_id {
-            self.request(
-                "jarvis.frame.get",
-                json!({"run_id":self.run_id,"observation_id":id}),
-                &id,
-            );
+            self.request_frame(id);
         }
         self.frame_ui(ui);
         self.anchor_ui(ui);
@@ -2403,6 +2520,7 @@ impl Workbench {
         self.selected_record = None;
         self.texture = None;
         self.displayed_observation = None;
+        self.desired_frame = None;
         self.evidence = Value::Null;
         self.control_pending = None;
         self.selected_node.clear();
@@ -2531,21 +2649,31 @@ impl Workbench {
     }
 
     fn frame_ui(&mut self, ui: &mut egui::Ui) {
+        let loading = self.loading_frame_id().map(str::to_owned);
         let observation = self
             .displayed_observation
             .as_ref()
             .or_else(|| {
-                if self.selected_record.is_none() {
+                if self.selected_record.is_none() || loading.is_some() {
                     self.run.as_ref().and_then(|r| r.observation.as_ref())
                 } else {
                     None
                 }
             })
             .cloned();
+        if observation.is_none() && loading.is_none() {
+            return;
+        }
+        ui.heading("Sanitized native capture");
+        if let Some(loading_id) = &loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("Loading capture {loading_id}…"));
+            });
+        }
         let Some(observation) = observation else {
             return;
         };
-        ui.heading("Sanitized native capture");
         let scale_note = observation
             .window
             .scale
@@ -5016,6 +5144,370 @@ mod tests {
         assert_eq!(
             updated["targets"]["export_csv"]["strategies"][0]["ancestor"],
             "Lookup Form"
+        );
+    }
+
+    fn record_with_observation(
+        action_id: &str,
+        observation_id: Option<&str>,
+    ) -> crate::model::Record {
+        let observation = observation_id.map(|id| {
+            json!({
+                "observation_id": id,
+                "epoch": 3,
+                "complete": true,
+                "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                "nodes": [],
+                "screenshot": {"mime_type": "image/png", "base64": "", "width": 32, "height": 32}
+            })
+        });
+        serde_json::from_value(json!({
+            "kind": "action",
+            "stage": "after",
+            "action_id": action_id,
+            "actor": "worker",
+            "epoch": 3,
+            "observation": observation
+        }))
+        .unwrap()
+    }
+
+    fn frame_reply(id: &str, observation_id: &str) -> Message {
+        Message::Reply {
+            response: Response {
+                id: id.into(),
+                ok: true,
+                result: Some(json!({
+                    "observation": {
+                        "observation_id": observation_id,
+                        "epoch": 3,
+                        "complete": true,
+                        "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                        "nodes": [],
+                        "screenshot": {"mime_type": "image/png", "base64": "", "width": 2, "height": 2}
+                    }
+                })),
+                error: None,
+            },
+            frame: Some(crate::transport::Frame {
+                observation_id: observation_id.into(),
+                image: egui::ColorImage::filled([2, 2], egui::Color32::GRAY),
+            }),
+            image_error: None,
+        }
+    }
+
+    #[test]
+    fn rapid_timeline_clicks_coalesce_into_single_followup_frame_request() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.frame.get".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.run = Some(snapshot());
+        app.records = vec![
+            record_with_observation("act-1", Some("obs-1")),
+            record_with_observation("act-2", Some("obs-2")),
+            record_with_observation("act-3", Some("obs-3")),
+        ];
+        app.total_records = 3;
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        harness
+            .get_by_label("1 · action after · act-1 · worker · epoch 3")
+            .click();
+        harness.run_steps(2);
+        let first: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(first["op"], "jarvis.frame.get");
+        assert_eq!(first["params"]["observation_id"], "obs-1");
+
+        // Rapidly click obs-2 then obs-3 while obs-1 is still pending.
+        harness
+            .get_by_label("2 · action after · act-2 · worker · epoch 3")
+            .click();
+        harness.run_steps(2);
+        harness
+            .get_by_label("3 · action after · act-3 · worker · epoch 3")
+            .click();
+        harness.run_steps(2);
+
+        assert!(
+            harness.state().error.is_empty(),
+            "rapid timeline clicks must not raise pending-request errors"
+        );
+        assert!(
+            input.try_recv().is_err(),
+            "queued selections must wait until the active jarvis.frame.get finishes"
+        );
+        assert_eq!(
+            harness.state().desired_frame,
+            Some(("run-1".into(), "obs-3".into()))
+        );
+
+        // First response arrives after selection moved to obs-3: discard silently and flush obs-3.
+        output
+            .send(frame_reply(first["id"].as_str().unwrap(), "obs-1"))
+            .unwrap();
+        harness.run_steps(2);
+
+        assert!(
+            harness.state().error.is_empty(),
+            "superseded same-run frame must be discarded silently"
+        );
+        assert!(harness.state().displayed_observation.is_none());
+        let followup: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(followup["op"], "jarvis.frame.get");
+        assert_eq!(followup["params"]["observation_id"], "obs-3");
+        assert!(
+            input.try_recv().is_err(),
+            "superseded intermediate obs-2 must never be requested"
+        );
+
+        output
+            .send(frame_reply(followup["id"].as_str().unwrap(), "obs-3"))
+            .unwrap();
+        harness.run_steps(2);
+
+        assert_eq!(
+            harness
+                .state()
+                .displayed_observation
+                .as_ref()
+                .map(|o| o.observation_id.as_str()),
+            Some("obs-3")
+        );
+        assert_eq!(
+            harness.state().texture.as_ref().map(|(id, _)| id.as_str()),
+            Some("obs-3")
+        );
+        assert!(harness.state().desired_frame.is_none());
+        assert!(harness.state().error.is_empty());
+    }
+
+    #[test]
+    fn frame_ui_keeps_previous_frame_and_shows_loading_indicator_while_pending() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.frame.get".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.run = Some(snapshot());
+        app.records = vec![
+            record_with_observation("act-1", Some("obs-1")),
+            record_with_observation("act-2", Some("obs-2")),
+            record_with_observation("act-3", None),
+        ];
+        app.total_records = 3;
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        harness
+            .get_by_label("1 · action after · act-1 · worker · epoch 3")
+            .click();
+        harness.run_steps(2);
+        let first: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert!(harness.query_by_label("Sanitized native capture").is_some());
+        assert!(harness.query_by_label("Loading capture obs-1…").is_some());
+
+        output
+            .send(frame_reply(first["id"].as_str().unwrap(), "obs-1"))
+            .unwrap();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Loading capture obs-1…").is_none());
+        assert_eq!(
+            harness
+                .state()
+                .displayed_observation
+                .as_ref()
+                .map(|o| o.observation_id.as_str()),
+            Some("obs-1")
+        );
+
+        // Selecting obs-2 keeps obs-1 visible while loading obs-2.
+        harness
+            .get_by_label("2 · action after · act-2 · worker · epoch 3")
+            .click();
+        harness.run_steps(2);
+        let _second: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            harness
+                .state()
+                .displayed_observation
+                .as_ref()
+                .map(|o| o.observation_id.as_str()),
+            Some("obs-1")
+        );
+        assert_eq!(
+            harness.state().texture.as_ref().map(|(id, _)| id.as_str()),
+            Some("obs-1")
+        );
+        assert!(harness.query_by_label("Loading capture obs-2…").is_some());
+
+        // Selecting a record with no observation clears the frame and loading indicator.
+        harness
+            .get_by_label("3 · action after · act-3 · worker · epoch 3")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().displayed_observation.is_none());
+        assert!(harness.state().texture.is_none());
+        assert!(harness.state().desired_frame.is_none());
+        assert!(harness.query_by_label("Loading capture obs-2…").is_none());
+    }
+
+    #[test]
+    fn stale_same_run_frame_is_discarded_silently_and_abandoned_queue_is_cleared() {
+        let (mut app, _input, _output) = app();
+        app.run_id = "run-1".into();
+        app.records = vec![
+            record_with_observation("act-1", Some("obs-1")),
+            record_with_observation("act-2", Some("obs-2")),
+        ];
+        app.selected_record = Some(1);
+        let mut request = pending("jarvis.frame.get", "obs-1");
+        request.run_binding = Some("run-1".into());
+        let value = json!({
+            "observation": {
+                "observation_id": "obs-1",
+                "epoch": 3,
+                "complete": true,
+                "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                "nodes": [],
+                "screenshot": {"mime_type": "image/png", "base64": "", "width": 2, "height": 2}
+            }
+        });
+        assert!(app.apply_result(&request, value).is_ok());
+        assert!(app.displayed_observation.is_none());
+        assert!(app.error.is_empty());
+
+        app.desired_frame = Some(("run-1".into(), "obs-2".into()));
+        app.select_run("run-2".into());
+        assert!(app.desired_frame.is_none());
+
+        app.desired_frame = Some(("run-2".into(), "obs-3".into()));
+        let mut stale = pending("jarvis.run.control", "run-2");
+        stale.sent = Instant::now() - Duration::from_secs(31);
+        app.pending.insert("hung".into(), stale);
+        app.poll(&egui::Context::default());
+        assert!(app.desired_frame.is_none());
+    }
+
+    #[test]
+    fn visual_approval_inline_return_button_resets_to_latest_without_auto_approval() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.frame.get".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.run = Some(visual_snapshot());
+        app.records = vec![record_with_observation("act-1", Some("obs-old"))];
+        app.total_records = 1;
+        app.selected_record = Some(0);
+        let mut inflight = pending("jarvis.frame.get", "obs-earlier");
+        inflight.run_binding = Some("run-1".into());
+        app.pending.insert("inflight-frame".into(), inflight);
+        app.desired_frame = Some(("run-1".into(), "obs-old".into()));
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Approve this action")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Return to latest capture")
+            .click();
+        harness.run_steps(2);
+
+        assert!(harness.state().selected_record.is_none());
+        assert!(harness.state().desired_frame.is_none());
+        assert!(harness.state().displayed_observation.is_none());
+        assert!(harness.state().texture.is_none());
+
+        let sent: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(sent["op"], "jarvis.run.get");
+        assert_eq!(sent["params"]["run_id"], "run-1");
+        assert!(
+            input.try_recv().is_err(),
+            "returning to latest capture must not automatically approve"
+        );
+
+        let anchor = json!({"png_base64":"test-only-unrendered","sha256":"a".repeat(64),"width":8,"height":8,"frame_width":32,"frame_height":32,"window_width":32.0,"window_height":32.0,"scale":1.0,"search":{"x":0,"y":0,"width":16,"height":16},"click":{"x":4,"y":4}});
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: sent["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(json!({
+                        "run_id": "run-1",
+                        "state": {
+                            "run_id": "run-1",
+                            "session_id": "desktop-1",
+                            "epoch": 3,
+                            "sequence": 14,
+                            "phase": "awaiting_approval",
+                            "step_index": 0,
+                            "observation": {
+                                "id": "obs-14",
+                                "target_id": "visual-1",
+                                "matches": 1,
+                                "complete": true,
+                                "actionable": true,
+                                "visual": {
+                                    "target_id": "visual-1",
+                                    "anchor_sha256": "a".repeat(64),
+                                    "frame_sha256": "b".repeat(64),
+                                    "matched": {"x": 4, "y": 4, "width": 8, "height": 8},
+                                    "screen_bounds": {"x": 4.0, "y": 4.0, "width": 8.0, "height": 8.0}
+                                }
+                            }
+                        },
+                        "finished": false,
+                        "pending_action_id": "run-1:click",
+                        "records": [],
+                        "total_records": 1,
+                        "capability": {
+                            "schema_version": 1,
+                            "id": "visual",
+                            "revision": "1",
+                            "description": "",
+                            "parameters": null,
+                            "steps": [{"id": "click", "kind": "click", "effect": "change", "target": "icon"}],
+                            "targets": {"icon": {"visual": anchor}}
+                        },
+                        "observation": {
+                            "observation_id": "obs-14",
+                            "epoch": 3,
+                            "complete": true,
+                            "window": {"pid": 1, "window_id": 2, "title": "Bank", "foreground": true},
+                            "nodes": [],
+                            "screenshot": {"mime_type": "image/png", "base64": "", "width": 32, "height": 32}
+                        }
+                    })),
+                    error: None,
+                },
+                frame: Some(crate::transport::Frame {
+                    observation_id: "obs-14".into(),
+                    image: egui::ColorImage::filled([32, 32], egui::Color32::GRAY),
+                }),
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(2);
+
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Approve this action")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Return to latest capture")
+                .is_none()
+        );
+        assert!(
+            input.try_recv().is_err(),
+            "receiving latest capture must not auto-approve"
         );
     }
 }
