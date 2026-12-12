@@ -13,7 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-egui_kittest = { version = "=0.36.2", default-features = false }
+egui_kittest = { version = "=0.38.0", default-features = false }
 
 [lints]
 workspace = true
