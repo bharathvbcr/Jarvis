@@ -7419,6 +7419,10 @@ mod tests {
         );
         assert!(app.busy("jarvis.doctor"));
         assert_eq!(app.notice, "Diagnostics check · pending");
+        // A pending job is polled 600 ms after its receipt. Pin the deadline so a
+        // slow runner that takes longer than that to build the harness cannot
+        // send a legitimate jarvis.job.get poll before the no-request assertion.
+        app.jobs.get_mut("job-1").unwrap().next_poll = Instant::now() + Duration::from_secs(600);
         let mut harness = harness(app);
         assert!(
             input.try_recv().is_err(),
