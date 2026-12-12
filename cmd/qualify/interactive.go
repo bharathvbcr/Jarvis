@@ -165,11 +165,6 @@ func (t *terminalApprover) Decide(ctx context.Context, prompt approvalPrompt) (b
 	}
 }
 
-func waitTrial(ctx context.Context, host trialHost, id string) (app.RunView, bool, error) {
-	view, approvals, err := waitTrialWithApproval(ctx, host, id, nil, expectedForm{})
-	return view, approvals.Denied, err
-}
-
 func waitTrialWithApproval(ctx context.Context, host trialHost, id string, human approver, expected expectedForm) (app.RunView, trialApprovals, error) {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
