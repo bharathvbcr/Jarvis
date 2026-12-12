@@ -1,0 +1,218 @@
+package main
+
+import (
+	"bytes"
+	"flag"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestTopLevelHelpListsAllCommandsAndExitsZero(t *testing.T) {
+	allCommands := []string{
+		"doctor", "discover", "compile", "replay", "drift",
+		"trace replay", "verify", "catalog", "codegen",
+		"serve", "gusset-check", "ops", "call", "logs",
+	}
+	if len(commandRegistry) != len(allCommands) {
+		t.Fatalf("commandRegistry has %d commands, want %d", len(commandRegistry), len(allCommands))
+	}
+
+	for _, args := range [][]string{{"-h"}, {"--help"}, {"help"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			err := runArgs(args, strings.NewReader(""), &stdout, &stderr)
+			if exitCode(err) != 0 {
+				t.Fatalf("args=%v: exit %d (%v), want 0", args, exitCode(err), err)
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("args=%v: expected empty stdout, got %q", args, stdout.String())
+			}
+			out := stderr.String()
+			for _, cmd := range allCommands {
+				if !strings.Contains(out, cmd) {
+					t.Errorf("top-level help missing command %q:\n%s", cmd, out)
+				}
+			}
+		})
+	}
+}
+
+func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
+	expectedFlags := map[string][]string{
+		"doctor":       {"root", "broker", "verifier", "bank"},
+		"discover":     {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "fixture", "resume-session", "events", "yolo", "gate-timeout", "export"},
+		"compile":      {"root", "capability", "register"},
+		"replay":       {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "unattended", "events", "yolo", "gate-timeout", "export"},
+		"drift":        {"root", "broker", "verifier", "bank", "capability", "tenant", "pid"},
+		"trace replay": {"root", "capability", "inputs", "trace"},
+		"verify":       {"root", "verifier", "contract", "bundle", "run-id", "session-id", "epoch", "contract-sha256", "capability-sha256", "verifier-sha256", "policy-sha256", "artifacts-root"},
+		"catalog":      {"root"},
+		"codegen":      {"root", "capability", "out"},
+		"serve":        {"root", "broker", "verifier", "bank"},
+		"gusset-check": nil,
+		"ops":          {"root", "timeout", "yolo"},
+		"call":         {"root", "timeout", "yolo", "params"},
+		"logs":         {"path", "tail", "json"},
+	}
+
+	for _, spec := range commandRegistry {
+		t.Run(spec.name, func(t *testing.T) {
+			wantList, ok := expectedFlags[spec.name]
+			if !ok {
+				t.Fatalf("missing expectedFlags entry for %q", spec.name)
+			}
+			// Verify exact set of registered flags on the command's FlagSet.
+			fs, _ := buildFlagSet(spec)
+			gotSet := map[string]bool{}
+			fs.VisitAll(func(f *flag.Flag) { gotSet[f.Name] = true })
+			if len(gotSet) != len(wantList) {
+				t.Fatalf("%s registers %d flags (%v), want %d (%v)", spec.name, len(gotSet), gotSet, len(wantList), wantList)
+			}
+			for _, name := range wantList {
+				if !gotSet[name] {
+					t.Errorf("%s missing expected flag %q", spec.name, name)
+				}
+			}
+
+			// Verify -h, --help, and `help <cmd>` all print identical scoped help and exit 0.
+			invocations := [][]string{
+				append(append([]string{}, spec.tokens...), "-h"),
+				append(append([]string{}, spec.tokens...), "--help"),
+				append([]string{"help"}, spec.tokens...),
+			}
+			var baseline string
+			for i, argv := range invocations {
+				var stdout, stderr bytes.Buffer
+				err := runArgs(argv, strings.NewReader(""), &stdout, &stderr)
+				if exitCode(err) != 0 {
+					t.Fatalf("argv=%v: exit %d (%v), want 0", argv, exitCode(err), err)
+				}
+				if stdout.Len() != 0 {
+					t.Fatalf("argv=%v: stdout not empty: %q", argv, stdout.String())
+				}
+				got := stderr.String()
+				if !strings.Contains(got, "jarvis "+spec.name+":") {
+					t.Errorf("argv=%v: help header missing command name:\n%s", argv, got)
+				}
+				for _, name := range wantList {
+					if !strings.Contains(got, "-"+name) {
+						t.Errorf("argv=%v: help output missing flag -%s:\n%s", argv, name, got)
+					}
+				}
+				if i == 0 {
+					baseline = got
+				} else if got != baseline {
+					t.Errorf("argv=%v help differed from %v:\ngot:\n%s\nwant:\n%s", argv, invocations[0], got, baseline)
+				}
+			}
+		})
+	}
+}
+
+func TestCommandFlagIsolationExitsUsage(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"doctor_bundle", []string{"doctor", "--bundle", "x"}},
+		{"doctor_yolo", []string{"doctor", "--yolo"}},
+		{"discover_unattended", []string{"discover", "--unattended"}},
+		{"compile_tenant", []string{"compile", "--tenant", "north"}},
+		{"replay_provider", []string{"replay", "--provider", "fixture"}},
+		{"drift_fault", []string{"drift", "--fault", "none"}},
+		{"trace_replay_bundle", []string{"trace", "replay", "--bundle", "x"}},
+		{"verify_yolo", []string{"verify", "--yolo"}},
+		{"catalog_yolo", []string{"catalog", "--yolo"}},
+		{"codegen_register", []string{"codegen", "--register"}},
+		{"serve_yolo", []string{"serve", "--yolo"}},
+		{"gusset_check_root", []string{"gusset-check", "--root", "."}},
+		{"ops_params", []string{"ops", "--params", "{}"}},
+		{"call_bundle", []string{"call", "--bundle", "x", "jarvis.catalog.list"}},
+		{"call_after_op_bogus", []string{"call", "jarvis.catalog.list", "--bundle", "x"}},
+		{"logs_root", []string{"logs", "--root", "."}},
+		{"unknown_command", []string{"does-not-exist"}},
+		{"unknown_help_topic", []string{"help", "does-not-exist"}},
+		{"help_trace_without_replay", []string{"help", "trace"}},
+		{"help_extra_topic", []string{"help", "catalog", "extra"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			err := runArgs(tc.args, strings.NewReader(""), &stdout, &stderr)
+			if exitCode(err) != exitUsage {
+				t.Fatalf("args=%v: exit %d (%v), want %d", tc.args, exitCode(err), err, exitUsage)
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("args=%v: expected empty stdout, got %q", tc.args, stdout.String())
+			}
+		})
+	}
+}
+
+func TestServeHelpDoesNotCreateOrPruneDurableLogs(t *testing.T) {
+	dir := logEnv(t)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(dir, "jarvis.2026-01-01T000000Z.log")
+	if err := os.WriteFile(stale, []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-20 * 24 * time.Hour)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, argv := range [][]string{{"serve", "--help"}, {"serve", "-h"}, {"help", "serve"}} {
+		var stdout, stderr bytes.Buffer
+		err := runArgs(argv, strings.NewReader(""), &stdout, &stderr)
+		if exitCode(err) != 0 {
+			t.Fatalf("argv=%v: exit %d (%v), want 0", argv, exitCode(err), err)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("argv=%v: stdout not empty: %q", argv, stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "jarvis serve:") {
+			t.Fatalf("argv=%v: missing serve help:\n%s", argv, stderr.String())
+		}
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "jarvis.log")); !os.IsNotExist(err) {
+		t.Fatalf("serve --help created live log file: %v", err)
+	}
+	if _, err := os.Stat(stale); err != nil {
+		t.Fatalf("serve --help pruned expired archive: %v", err)
+	}
+}
+
+func TestCallPreservesFlagOrderingAndHelpAfterOp(t *testing.T) {
+	root := t.TempDir()
+
+	for name, args := range map[string][]string{
+		"flags_after_op":  {"call", "jarvis.catalog.list", "--params", "{}", "--root", root},
+		"flags_before_op": {"call", "--root", root, "jarvis.catalog.list", "--params", "{}"},
+		"single_dash":     {"call", "-root", root, "jarvis.catalog.list", "-params", "{}"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			err := runArgs(args, strings.NewReader(""), &stdout, &stderr)
+			if exitCode(err) != 0 {
+				t.Fatalf("args=%v: exit %d (%v), stderr=%q", args, exitCode(err), err, stderr.String())
+			}
+			if r := envelopeOf(t, stdout.Bytes()); !r.OK {
+				t.Fatalf("args=%v: call failed: %s", args, stdout.String())
+			}
+		})
+	}
+
+	// Help after positional OP also exits 0 with scoped help on stderr.
+	var stdout, stderr bytes.Buffer
+	err := runArgs([]string{"call", "jarvis.catalog.list", "--help"}, strings.NewReader(""), &stdout, &stderr)
+	if exitCode(err) != 0 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "-params") {
+		t.Fatalf("call OP --help: exit=%d err=%v stdout=%q stderr=%q", exitCode(err), err, stdout.String(), stderr.String())
+	}
+}

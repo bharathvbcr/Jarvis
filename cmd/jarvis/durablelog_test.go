@@ -164,11 +164,12 @@ func TestServeFailureIsLoggedWithItsExitCode(t *testing.T) {
 	withStdin(t, "")
 	swapStderr(t)
 	setArgs(t, "serve", "--bogus-flag")
-	if err := run(); err == nil {
-		t.Fatal("bad flag accepted")
+	err := run()
+	if exitCode(err) != exitUsage {
+		t.Fatalf("bad flag exit = %d (%v), want %d", exitCode(err), err, exitUsage)
 	}
 	got := readLog(t, dir)
-	if !strings.Contains(got, "ERROR [serve] serve failed err=") || !strings.Contains(got, "(outcome exit 1)") {
+	if !strings.Contains(got, "ERROR [serve] serve failed err=") || !strings.Contains(got, "(outcome exit 2)") {
 		t.Errorf("log:\n%s", got)
 	}
 }

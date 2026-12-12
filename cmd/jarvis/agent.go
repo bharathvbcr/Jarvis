@@ -7,7 +7,6 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -101,41 +100,50 @@ func fail(stdout io.Writer, id string, e *serve.Error) error {
 // operations the workbench reaches over `jarvis serve`, one per process,
 // through the same server and handlers, gated by app.AdmitAgent.
 func agentCommand(ctx context.Context, command string, args []string, stdin io.Reader, stdout io.Writer) error {
-	f := flag.NewFlagSet(command, flag.ContinueOnError)
-	root := f.String("root", ".", "Jarvis product root")
-	timeout := f.Duration("timeout", defaultCallTimeout, "bound on the whole call, including polling a background job")
-	params := f.String("params", "", "call: operation params as inline JSON, @FILE, or - for stdin (default {})")
-	yolo := f.Bool("yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo): admit promote and inputs.put; results are recorded as the agent's")
-	if err := f.Parse(args); err != nil {
-		return &exitError{code: exitUsage, err: err}
+	return agentCommandWithStderr(ctx, command, args, stdin, stdout, os.Stderr)
+}
+
+func agentCommandWithStderr(ctx context.Context, command string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	spec := findCommandByName(command)
+	if spec == nil || (command != "ops" && command != "call") {
+		return &exitError{code: exitUsage, err: fmt.Errorf("unknown command %q", command)}
 	}
-	rest := f.Args()
-	if command == "call" && len(rest) > 0 {
-		// Accept flags after the op too: jarvis call OP --params @p.json.
-		op := rest[0]
-		if err := f.Parse(rest[1:]); err != nil {
-			return &exitError{code: exitUsage, err: err}
-		}
-		rest = append([]string{op}, f.Args()...)
+	opts, rest, helpRequested, err := parseCommandFlags(spec, args, stderr)
+	if helpRequested || err != nil {
+		return err
 	}
+	return spec.run(ctx, opts, rest, stdin, stdout, stderr)
+}
+
+func runOps(ctx context.Context, rawOpts any, rest []string, stdin io.Reader, stdout, _ io.Writer) error {
+	opts := rawOpts.(*opsFlags)
+	return executeAgentCommand(ctx, "ops", opts.agentBaseFlags, "", rest, stdin, stdout)
+}
+
+func runCall(ctx context.Context, rawOpts any, rest []string, stdin io.Reader, stdout, _ io.Writer) error {
+	opts := rawOpts.(*callFlags)
+	return executeAgentCommand(ctx, "call", opts.agentBaseFlags, opts.params, rest, stdin, stdout)
+}
+
+func executeAgentCommand(ctx context.Context, command string, base agentBaseFlags, params string, rest []string, stdin io.Reader, stdout io.Writer) error {
 	id := command
 	switch {
 	case command == "ops" && len(rest) != 0:
 		return fail(stdout, id, refusal(serve.ErrBadRequest, "use: jarvis ops [--root DIR]"))
 	case command == "call" && len(rest) != 1:
 		return fail(stdout, id, refusal(serve.ErrBadRequest, "use: jarvis call OP [--params JSON|@FILE|-] [--root DIR] [--timeout D]"))
-	case *timeout <= 0 || *timeout > maxCallTimeout:
+	case base.timeout <= 0 || base.timeout > maxCallTimeout:
 		return fail(stdout, id, refusal(serve.ErrBadRequest, "--timeout must be within (0, %s]", maxCallTimeout))
 	}
-	mode, err := resolveAgentMode(*yolo)
+	mode, err := resolveAgentMode(base.yolo)
 	if err != nil {
 		return fail(stdout, id, refusal(serve.ErrBadRequest, "%v", err))
 	}
-	absRoot, err := filepath.Abs(*root)
+	absRoot, err := filepath.Abs(base.root)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	ctx, cancel := context.WithTimeout(ctx, base.timeout)
 	defer cancel()
 	a, err := app.New(ctx, app.Config{Root: absRoot, Operator: operatorFor(mode)})
 	if err != nil {
@@ -148,7 +156,7 @@ func agentCommand(ctx context.Context, command string, args []string, stdin io.R
 	if command == "call" {
 		op = rest[0]
 		var inline bool
-		if raw, inline, err = readParams(*params, stdin); err != nil {
+		if raw, inline, err = readParams(params, stdin); err != nil {
 			return fail(stdout, id, refusal(serve.ErrBadRequest, "--params: %v", err))
 		}
 		if e := a.AdmitAgent(op, raw, inline, mode); e != nil {
