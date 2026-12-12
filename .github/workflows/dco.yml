@@ -1,0 +1,87 @@
+# Enforces Developer Certificate of Origin 1.1 (DCO.txt) on pull requests
+# targeting main. Every non-merge commit in the PR range must carry a valid
+# `Signed-off-by: Name <email>` trailer.
+#
+# Uses only actions/checkout (pinned to the same SHA as ci.yml) and native git
+# commands — no third-party marketplace actions or extra runtimes.
+name: dco
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dco-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dco:
+    name: dco
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify DCO sign-offs
+        shell: sh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+
+          SOB_REGEX='^Signed-off-by: [^[:space:]<>][^<>]* <[^[:space:]<>@]+@[^[:space:]<>@]+>$'
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+              echo "Error: BASE_SHA and HEAD_SHA must be set for pull_request events." >&2
+              exit 1
+            fi
+            commits=$(git log --no-merges --format=%H "${BASE_SHA}..${HEAD_SHA}")
+          else
+            if git rev-parse -q --verify origin/main >/dev/null 2>&1 \
+              && [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+              commits=$(git log --no-merges --format=%H "origin/main..HEAD")
+            else
+              commits=$(git log --no-merges -n 1 --format=%H HEAD)
+            fi
+          fi
+
+          checked=0
+          failed=0
+
+          for sha in $commits; do
+            checked=$((checked + 1))
+            trailers=$(git show -s --format='%(trailers:key=Signed-off-by,unfold)' "$sha" | tr -d '\r')
+            if ! printf '%s\n' "$trailers" | grep -Eq "$SOB_REGEX"; then
+              subject=$(git show -s --format=%s "$sha")
+              echo "MISSING DCO SIGN-OFF: $sha ($subject)" >&2
+              failed=$((failed + 1))
+            fi
+          done
+
+          if [ "$failed" -gt 0 ]; then
+            cat >&2 <<'EOF'
+
+          DCO 1.1 check failed: one or more non-merge commits are missing a valid
+          `Signed-off-by: Name <email>` trailer (see CONTRIBUTING.md and DCO.txt).
+
+          To add a sign-off to your commits:
+            git commit --amend -s --no-edit          # single commit
+            git rebase --signoff main                # multiple commits
+
+          Then force-push your branch:
+            git push --force-with-lease
+          EOF
+            exit 1
+          fi
+
+          echo "DCO check passed: $checked non-merge commit(s) verified."
