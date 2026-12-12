@@ -584,13 +584,12 @@ fn read_responses(
     outgoing: &SyncSender<Message>,
     exit_code: Option<&Mutex<Option<i32>>>,
 ) {
-    read_responses_with_decoder(output, outgoing, stop, exit_code, decode_frame);
+    read_responses_with_decoder(output, outgoing, exit_code, decode_frame);
 }
 
 fn read_responses_with_decoder(
     output: impl Read,
     outgoing: &SyncSender<Message>,
-    stop: &AtomicBool,
     exit_code: Option<&Mutex<Option<i32>>>,
     mut decoder: impl FnMut(&Observation) -> Result<Frame, String>,
 ) {
@@ -839,7 +838,6 @@ mod tests {
     #[test]
     fn read_responses_skips_redundant_live_decodes_and_resets_after_historical_or_omitted() {
         use base64::{Engine, engine::general_purpose::STANDARD};
-        use std::sync::atomic::AtomicBool;
 
         let mut encoded = Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(2, 1)
@@ -883,7 +881,6 @@ mod tests {
         super::read_responses_with_decoder(
             Cursor::new(stream.as_bytes()),
             &out,
-            &AtomicBool::new(false),
             None,
             |observation| {
                 decode_calls += 1;
