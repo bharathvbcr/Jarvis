@@ -50,7 +50,7 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("commands: bootstrap, workspace, build, test, gusset, qualify, check-pins, check-specs, bundle-sources, package, release-evidence")
+		return errors.New("commands: bootstrap, workspace, build, lint, test, gusset, qualify, check-pins, check-specs, bundle-sources, package, release-evidence")
 	}
 	action := os.Args[1]
 	f := flag.NewFlagSet(action, flag.ContinueOnError)
@@ -187,6 +187,11 @@ func run() error {
 			return bundleMacApp(root, *version)
 		}
 		return nil
+	case "lint":
+		if err := workspace(); err != nil {
+			return err
+		}
+		return runSteps(ctx, lintSteps(root), *serial, os.Stderr, execTestStep)
 	case "test":
 		if err := workspace(); err != nil {
 			return err
@@ -241,25 +246,48 @@ func run() error {
 	}
 }
 
-// testStep is one command `dev test` runs; env is added after runCommand's
-// CGO_ENABLED=0, so it wins. id names the step in output and in needs, which
-// lists the steps that must pass before this one starts. name picks the lane:
-// see stepLane.
+// testStep is one command `dev test` or `dev lint` runs; env is added after
+// runCommand's CGO_ENABLED=0, so it wins. id names the step in output and in
+// needs, which lists the steps that must pass before this one starts. name
+// picks the lane: see stepLane. When run is non-nil, execTestStep calls it
+// instead of spawning name directly.
 type testStep struct {
 	id        string
 	dir, name string
 	args, env []string
 	needs     []string
+	run       func(context.Context, io.Writer) error
+}
+
+// lintSteps is the shared Go and Rust formatting and static-analysis plan run
+// by both `dev lint` and `dev test`.
+func lintSteps(root string) []testStep {
+	desktopDir := filepath.Join(root, "desktop")
+	desktopManifest := filepath.Join(desktopDir, "Cargo.toml")
+	return []testStep{
+		{
+			id:   "go-fmt",
+			dir:  root,
+			name: "go",
+			args: []string{"gofmt", "-l", "cmd", "internal"},
+			run: func(ctx context.Context, w io.Writer) error {
+				return checkGofmt(ctx, root, []string{"cmd", "internal"}, w)
+			},
+		},
+		{id: "go-vet", dir: root, name: "go", args: []string{"vet", "./..."}},
+		{id: "cargo-desktop-fmt", dir: desktopDir, name: "cargo", args: []string{"fmt", "--manifest-path", desktopManifest, "--check"}},
+		{id: "cargo-desktop-clippy", dir: desktopDir, name: "cargo", args: []string{"clippy", "--manifest-path", desktopManifest, "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"}},
+	}
 }
 
 // testSteps is the plan `dev test` runs: one Go step and one cargo step at a
 // time, in the order listed within each, with the Go host build ahead of
 // dc-verify. --serial runs it in this order, one step at a time.
 //
-// cargo-desktop waits for go-jarvis because go-jarvis runs cargo itself: the
-// cmd/dev tests build Rust fixtures. Left to overlap, that is two cargo jobs
-// at once, and on a host that gates cargo to one slot the fixture build waits
-// behind the whole desktop run.
+// cargo-desktop and cargo-desktop-clippy wait for go-jarvis because go-jarvis
+// runs cargo itself: the cmd/dev tests build Rust fixtures. Left to overlap,
+// that is two cargo jobs at once, and on a host that gates cargo to one slot
+// the fixture build waits behind the whole desktop run.
 //
 // dc-verify's json_contract audits DevCouncil's Go host and fails, by design,
 // when there is none, so the host is built from the pinned checkout first and
@@ -268,15 +296,29 @@ type testStep struct {
 // .local/upstream without listing DevCouncil, and hostEnv (the gusset engine's
 // cgo environment) because gusset does not compile without cgo.
 func testSteps(root, manvi, dc, host string, hostEnv []string) []testStep {
-	return []testStep{
-		{id: "go-jarvis", dir: root, name: "go", args: []string{"test", "./..."}},
-		{id: "go-manvi", dir: filepath.Join(manvi, "manvi"), name: "go", args: []string{"test", "./workflow/...", "./computer/...", "./llm/budget/...", "./session", "./tools", "./llm/replay", "./llm/gemini", "./llm/transport", "./agent", "./serve", "./gussetcheck"}},
-		{id: "cargo-desktop", dir: filepath.Join(root, "desktop"), name: "cargo", args: []string{"test", "--locked", "--workspace"}, needs: []string{"go-jarvis"}},
-		{id: "cargo-manvi-native", dir: filepath.Join(manvi, "native"), name: "cargo", args: []string{"test", "--locked", "--workspace"}},
-		{id: "devcouncil-host", dir: filepath.Join(dc, "backend", "go_orchestrator"), name: "go", args: []string{"build", "-o", host, "./cmd/devcouncil"}, env: append([]string{"GOWORK=off"}, hostEnv...)},
-		{id: "cargo-dc-verify", dir: filepath.Join(dc, "rust"), name: "cargo", args: []string{"test", "--locked", "-p", "dc-evidence", "-p", "dc-verify"}, env: []string{"DEVCOUNCIL_BIN=" + host}, needs: []string{"devcouncil-host"}},
-		{id: "qualify-boundaries", dir: root, name: "go", args: []string{"run", "./cmd/qualify", "--check-boundaries"}},
+	var earlyLint []testStep
+	var clippyStep testStep
+	for _, s := range lintSteps(root) {
+		if s.id == "cargo-desktop-clippy" {
+			s.needs = append([]string(nil), "go-jarvis")
+			clippyStep = s
+			continue
+		}
+		earlyLint = append(earlyLint, s)
 	}
+	steps := make([]testStep, 0, len(earlyLint)+8)
+	steps = append(steps, earlyLint...)
+	steps = append(steps,
+		testStep{id: "go-jarvis", dir: root, name: "go", args: []string{"test", "./..."}},
+		testStep{id: "go-manvi", dir: filepath.Join(manvi, "manvi"), name: "go", args: []string{"test", "./workflow/...", "./computer/...", "./llm/budget/...", "./session", "./tools", "./llm/replay", "./llm/gemini", "./llm/transport", "./agent", "./serve", "./gussetcheck"}},
+		testStep{id: "cargo-desktop", dir: filepath.Join(root, "desktop"), name: "cargo", args: []string{"test", "--locked", "--workspace"}, needs: []string{"go-jarvis"}},
+		clippyStep,
+		testStep{id: "cargo-manvi-native", dir: filepath.Join(manvi, "native"), name: "cargo", args: []string{"test", "--locked", "--workspace"}},
+		testStep{id: "devcouncil-host", dir: filepath.Join(dc, "backend", "go_orchestrator"), name: "go", args: []string{"build", "-o", host, "./cmd/devcouncil"}, env: append([]string{"GOWORK=off"}, hostEnv...)},
+		testStep{id: "cargo-dc-verify", dir: filepath.Join(dc, "rust"), name: "cargo", args: []string{"test", "--locked", "-p", "dc-evidence", "-p", "dc-verify"}, env: []string{"DEVCOUNCIL_BIN=" + host}, needs: []string{"devcouncil-host"}},
+		testStep{id: "qualify-boundaries", dir: root, name: "go", args: []string{"run", "./cmd/qualify", "--check-boundaries"}},
+	)
+	return steps
 }
 
 func copyBinary(src, dst string) error {
