@@ -55,7 +55,7 @@ func TestDiscoveryFramesAreDurableAndJournalFailureBlocksAdmission(t *testing.T)
 	}
 	defer a.Close()
 	a.runs["run"] = e
-	frame, err := a.Frame("run", "after")
+	frame, err := a.frame(context.Background(), "run", "after")
 	if err != nil || frame.Screenshot.Base64 == "" {
 		t.Fatalf("discovery frame unavailable: %v", err)
 	}

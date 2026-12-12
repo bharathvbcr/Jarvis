@@ -324,9 +324,6 @@ func (a *App) history(id string) ([]promotion, error) {
 	err = json.Unmarshal(b, &out)
 	return out, err
 }
-func (a *App) Frame(id, observation string) (computer.Observation, error) {
-	return a.frame(a.ctx, id, observation)
-}
 func (a *App) frame(ctx context.Context, id, observation string) (computer.Observation, error) {
 	if err := ctx.Err(); err != nil {
 		return computer.Observation{}, err
