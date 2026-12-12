@@ -12,3 +12,17 @@ regexes = [
   '''sk-test-0123456789abcdef''',
   '''jarvis-test-key-0123456789abcdef''',
 ]
+
+[[allowlists]]
+description = "Allow synthetic credential literals in the workbench stderr redaction tests"
+condition = "AND"
+paths = [
+  '''^desktop/crates/workbench/src/transport\.rs$''',
+  '''^desktop/crates/workbench/src/app\.rs$''',
+]
+regexes = [
+  '''AIzaSyTestSecret1234567890''',
+  '''AIzaSyCrashSecret1234567890''',
+  '''AIzaSyHiddenKey1234567890''',
+  '''eyJhbGciOiJIUzI1NiJ9\.secretpayload''',
+]

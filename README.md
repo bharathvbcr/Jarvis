@@ -231,7 +231,7 @@ runtime qualification is deferred by the user. See the exact results in
 
 ## Build, pins and run
 
-Prerequisites: Rust and Cargo with the target platform toolchain, Go 1.27.4, platform accessibility and capture permissions, and the pinned Manvi/DevCouncil checkouts. Upstream revisions are pinned in `upstream.lock.json` (with `go.mod` for Manvi); this README copies no SHAs, so read the lock for the current pins and run `go run ./cmd/dev check-pins` to verify checkouts against it. `cmd/dev` uses Go/Rust only. Platform-specific prerequisites are in `docs/platforms.md`.
+Prerequisites: Rust and Cargo with the target platform toolchain, Go 1.27.5, platform accessibility and capture permissions, and the pinned Manvi/DevCouncil checkouts. Upstream revisions are pinned in `upstream.lock.json` (with `go.mod` for Manvi); this README copies no SHAs, so read the lock for the current pins and run `go run ./cmd/dev check-pins` to verify checkouts against it. `cmd/dev` uses Go/Rust only. Platform-specific prerequisites are in `docs/platforms.md`.
 
 A packaged source archive includes `build/upstream/Manvi.bundle`,
 `build/upstream/DevCouncil.bundle` and `build/upstream/gusset.bundle`. Restore the exact reviewed revisions without
@@ -264,7 +264,7 @@ Manvi's CI builds this repository's main against every Manvi change, so an
 export Jarvis calls is removed in two pin bumps: Manvi adds the replacement,
 Jarvis pins it and migrates, then Manvi removes the old one and Jarvis pins
 again. The steps are in Manvi's `docs/COMPUTER_USE_FOUNDATIONS.md`, "Removing or
-renaming an export Jarvis calls". Go 1.27.4 must already be installed
+renaming an export Jarvis calls". Go 1.27.5 must already be installed
 for a fully offline bootstrap; automatic Go toolchain acquisition needs network
 access. Rust/Go dependency downloads are separate from restoring source bundles.
 

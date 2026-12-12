@@ -1,6 +1,6 @@
 module github.com/bharathvbcr/Jarvis
 
-go 1.27.4
+go 1.27.5
 
 require github.com/bharathvbcr/Manvi/manvi v0.0.0-20261203222245-1b32e25ad3fd
 

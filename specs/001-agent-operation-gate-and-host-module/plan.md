@@ -4,7 +4,7 @@
 
 ## 1. Technical Context
 
-- **Language**: Go (`go.mod` line `go 1.27.4`, module `github.com/bharathvbcr/Jarvis`), `CGO_ENABLED=0` by default with the Gusset engine linked only by `dev build --engine` on unix (`cmd/dev/main.go`).
+- **Language**: Go (`go.mod` line `go 1.27.5`, module `github.com/bharathvbcr/Jarvis`), `CGO_ENABLED=0` by default with the Gusset engine linked only by `dev build --engine` on unix (`cmd/dev/main.go`).
 - **Host**: `cmd/jarvis` builds an `internal/app.App` and serves it on Manvi's `serve` host plane; `App.Configure` registers every `jarvis.*` op (`internal/app/module.go`).
 - **Gate**: `internal/app/agent.go` holds `agentOps`, classes `OpAgent`, `OpHumanOnly`, `OpProcessScoped`, and the `humanControls` kinds `approve` and `resume`. `cmd/jarvis/agent.go` implements `jarvis ops` and `jarvis call`; `cmd/jarvis/watch.go` implements `--events`.
 - **Persistence**: per-run evidence directories (`operator.json`, journal, bundle), `.local/inputs/` for the inputs store and `serve.log`, `.local/gemini-campaign.json` for the spend ledger (`specs/002`).
