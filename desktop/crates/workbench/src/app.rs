@@ -5,10 +5,10 @@ use crate::gates::{
     StartRunGateInput,
 };
 use crate::model::{
-    Action, Capability, Control, DiscoveryStatus, DoctorReport, Entry, EvidenceReport, Input,
-    InputsProfile, Node, Observation, Payload, PermissionState, PromotionHistory, Reconciliation,
-    Record, RunList, RunSnapshot, RunSummary, State, TraceJournal, TraceReplay, VisualMatch,
-    revision_diff,
+    Action, Capability, Control, DiscoveryStatus, DoctorReport, Entry, EvidenceReport,
+    FilterFacetOption, Input, InputsProfile, Node, Observation, Payload, PermissionState,
+    PromotionHistory, Reconciliation, Record, RunList, RunSnapshot, RunSummary, State,
+    TimelineFacets, TraceJournal, TraceReplay, VisualMatch, revision_diff,
 };
 use crate::picker::{
     TreeItem, build_tree, filter_tree, has_overlay_geometry, hit_test_pixel, node_pixel_box,
@@ -375,6 +375,7 @@ pub struct Workbench {
     records_offset: usize,
     timeline_paged: bool,
     timeline_filter: TimelineFilter,
+    timeline_facets: Option<TimelineFacets>,
     selected_record: Option<usize>,
     next_poll: Instant,
     control_pending: Option<(u64, u64, String)>,
@@ -482,6 +483,7 @@ impl Workbench {
             records_offset: 0,
             timeline_paged: false,
             timeline_filter: TimelineFilter::default(),
+            timeline_facets: None,
             selected_record: None,
             next_poll: Instant::now(),
             control_pending: None,
@@ -796,6 +798,7 @@ impl Workbench {
         self.snapshot_valid = false;
         self.records.clear();
         self.total_records = 0;
+        self.timeline_facets = None;
         self.selected_record = None;
         self.next_poll = Instant::now();
         self.control_pending = None;
@@ -1505,6 +1508,86 @@ impl Workbench {
         );
     }
 
+    fn select_timeline_record(&mut self, index: usize) {
+        self.selected_record = Some(index);
+        self.picked_node_id = None;
+        self.hovered_node_id = None;
+        let observation_id = self
+            .records
+            .get(index)
+            .and_then(|record| record.observation.as_ref())
+            .map(|o| o.observation_id.clone());
+        if let Some(id) = observation_id {
+            self.request_frame(id);
+        } else {
+            self.displayed_observation = None;
+            self.texture = None;
+            self.desired_frame = None;
+        }
+    }
+
+    fn fallback_timeline_facets(&self) -> TimelineFacets {
+        let mut kinds: BTreeMap<String, FilterFacetOption> = BTreeMap::new();
+        let mut stages: BTreeMap<String, FilterFacetOption> = BTreeMap::new();
+        let mut actors: BTreeMap<String, FilterFacetOption> = BTreeMap::new();
+        for record in &self.records {
+            let kind_val = if record.kind.trim().is_empty() {
+                "record".to_string()
+            } else {
+                record.kind.trim().to_string()
+            };
+            kinds
+                .entry(kind_val.to_ascii_lowercase())
+                .or_insert_with(|| FilterFacetOption {
+                    value: kind_val,
+                    label: record_kind_label(&record.kind),
+                });
+
+            let stage_trimmed = record.stage.trim();
+            if !stage_trimmed.is_empty() {
+                stages
+                    .entry(stage_trimmed.to_ascii_lowercase())
+                    .or_insert_with(|| FilterFacetOption {
+                        value: stage_trimmed.to_string(),
+                        label: record_stage_label(stage_trimmed),
+                    });
+            }
+
+            let actor_val = if record.actor.trim().is_empty() {
+                "system".to_string()
+            } else {
+                record.actor.trim().to_string()
+            };
+            actors
+                .entry(actor_val.to_ascii_lowercase())
+                .or_insert_with(|| FilterFacetOption {
+                    value: actor_val,
+                    label: actor_label(&record.actor),
+                });
+        }
+        let sort_options = |map: BTreeMap<String, FilterFacetOption>| {
+            let mut out: Vec<FilterFacetOption> = map.into_values().collect();
+            out.sort_by(|a, b| {
+                a.label
+                    .to_ascii_lowercase()
+                    .cmp(&b.label.to_ascii_lowercase())
+                    .then_with(|| a.value.cmp(&b.value))
+            });
+            out
+        };
+        TimelineFacets {
+            kinds: sort_options(kinds),
+            stages: sort_options(stages),
+            actors: sort_options(actors),
+        }
+    }
+
+    fn effective_timeline_facets(&self) -> TimelineFacets {
+        self.timeline_facets
+            .clone()
+            .unwrap_or_else(|| self.fallback_timeline_facets())
+    }
+
     fn show_latest_frame(&mut self) {
         self.selected_record = None;
         self.displayed_observation = None;
@@ -1934,6 +2017,9 @@ impl Workbench {
                     if self.total_records > MAX_RECORDS {
                         self.timeline_paged = true;
                     }
+                }
+                if let Some(facets) = snapshot.filter_facets.clone() {
+                    self.timeline_facets = Some(facets);
                 }
                 if snapshot.finished {
                     self.control_pending = None;
@@ -3825,6 +3911,7 @@ impl Workbench {
                 self.total_records
             ));
         }
+        let facets = self.effective_timeline_facets();
         let mut query_timeline = false;
         ui.group(|ui| {
             ui.horizontal_wrapped(|ui| {
@@ -3836,30 +3923,39 @@ impl Workbench {
                     128,
                     false,
                 );
-                editable_text(
+                if facet_filter_combo(
                     ui,
                     "Kind",
-                    "timeline-kind",
                     &mut self.timeline_filter.kind,
-                    64,
-                    false,
-                );
-                editable_text(
+                    &facets.kinds,
+                    record_kind_label,
+                ) {
+                    self.timeline_filter.offset = 0;
+                    self.selected_record = None;
+                    query_timeline = true;
+                }
+                if facet_filter_combo(
                     ui,
                     "Stage",
-                    "timeline-stage",
                     &mut self.timeline_filter.stage,
-                    64,
-                    false,
-                );
-                editable_text(
+                    &facets.stages,
+                    record_stage_label,
+                ) {
+                    self.timeline_filter.offset = 0;
+                    self.selected_record = None;
+                    query_timeline = true;
+                }
+                if facet_filter_combo(
                     ui,
                     "Actor",
-                    "timeline-actor",
                     &mut self.timeline_filter.actor,
-                    64,
-                    false,
-                );
+                    &facets.actors,
+                    actor_label,
+                ) {
+                    self.timeline_filter.offset = 0;
+                    self.selected_record = None;
+                    query_timeline = true;
+                }
                 editable_text(
                     ui,
                     "Epoch",
@@ -3930,6 +4026,7 @@ impl Workbench {
         if ui.button("Show latest captured frame").clicked() {
             self.show_latest_frame();
         }
+        let mut timeline_click = None;
         egui::ScrollArea::vertical()
             .id_salt("timeline")
             .max_height(260.0)
@@ -3963,20 +4060,14 @@ impl Workbench {
                             .selectable_label(self.selected_record == Some(index), label)
                             .clicked()
                         {
-                            self.selected_record = Some(index);
-                            self.picked_node_id = None;
-                            self.hovered_node_id = None;
-                            if let Some(o) = &record.observation {
-                                frame_id = Some(o.observation_id.clone());
-                            } else {
-                                self.displayed_observation = None;
-                                self.texture = None;
-                                self.desired_frame = None;
-                            }
+                            timeline_click = Some(index);
                         }
                     }
                 },
             );
+        if let Some(index) = timeline_click {
+            self.select_timeline_record(index);
+        }
         if let Some(index) = self.selected_record
             && let Some(record) = self.records.get(index)
         {
@@ -4021,7 +4112,7 @@ impl Workbench {
         }
         self.frame_ui(ui);
         self.anchor_ui(ui);
-        let mut refusal_frame_id = None;
+        let mut refusal_click = None;
         egui::CollapsingHeader::new("Refusals and unresolved outcomes").show(ui, |ui| {
             let mut any = false;
             for (index, record) in self.records.iter().enumerate() {
@@ -4039,14 +4130,7 @@ impl Workbench {
                         .selectable_label(self.selected_record == Some(index), label)
                         .clicked()
                     {
-                        self.selected_record = Some(index);
-                        self.displayed_observation = None;
-                        self.texture = None;
-                        self.picked_node_id = None;
-                        self.hovered_node_id = None;
-                        if let Some(o) = &record.observation {
-                            refusal_frame_id = Some(o.observation_id.clone());
-                        }
+                        refusal_click = Some(index);
                     }
                 }
             }
@@ -4054,12 +4138,8 @@ impl Workbench {
                 ui.label("No refusals or unresolved outcomes in the loaded timeline page.");
             }
         });
-        if let Some(id) = refusal_frame_id {
-            self.request(
-                "jarvis.frame.get",
-                json!({"run_id":self.run_id,"observation_id":id}),
-                &id,
-            );
+        if let Some(index) = refusal_click {
+            self.select_timeline_record(index);
         }
     }
 
@@ -4133,6 +4213,7 @@ impl Workbench {
         self.records_offset = 0;
         self.timeline_paged = false;
         self.timeline_filter = TimelineFilter::default();
+        self.timeline_facets = None;
         self.selected_record = None;
         self.texture = None;
         self.displayed_observation = None;
@@ -6416,6 +6497,46 @@ fn visual_match_summary_ui(ui: &mut egui::Ui, visual: &VisualMatch) {
     }
 }
 
+fn facet_filter_combo(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: &mut String,
+    options: &[FilterFacetOption],
+    fallback_label: fn(&str) -> String,
+) -> bool {
+    let selected_text = if selected.trim().is_empty() {
+        "All".to_string()
+    } else {
+        options
+            .iter()
+            .find(|opt| {
+                opt.value.eq_ignore_ascii_case(selected) || opt.label.eq_ignore_ascii_case(selected)
+            })
+            .map(|opt| opt.label.clone())
+            .unwrap_or_else(|| fallback_label(selected))
+    };
+    let mut changed = false;
+    egui::ComboBox::from_label(label)
+        .selected_text(selected_text)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_value(selected, String::new(), "All")
+                .changed()
+            {
+                changed = true;
+            }
+            for option in options {
+                if ui
+                    .selectable_value(selected, option.value.clone(), &option.label)
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
 fn selected_record_summary_ui(ui: &mut egui::Ui, record: &Record) {
     ui.group(|ui| {
         ui.horizontal(|ui| {
@@ -8458,6 +8579,315 @@ mod tests {
             req["params"],
             json!({"run_id":"run-1","observation_id":"obs-refused-2"})
         );
+    }
+
+    #[test]
+    fn rapid_refusal_clicks_preserve_frame_and_coalesce_via_request_frame() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.frame.get".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.run = Some(snapshot());
+        app.total_records = 3;
+        app.matched_records = 3;
+        app.records = serde_json::from_value(json!([
+            {
+                "kind": "control_refused",
+                "stage": "before",
+                "action_id": "act-1",
+                "actor": "operator",
+                "epoch": 3,
+                "reason": "stale 1",
+                "observation": {
+                    "observation_id": "obs-ref-1",
+                    "epoch": 3,
+                    "complete": true,
+                    "window": {"pid":1,"window_id":2,"title":"Bank","foreground":true},
+                    "nodes": [],
+                    "screenshot": {"mime_type":"image/png","base64":"","width":32,"height":32}
+                }
+            },
+            {
+                "kind": "control_refused",
+                "stage": "before",
+                "action_id": "act-2",
+                "actor": "operator",
+                "epoch": 3,
+                "reason": "stale 2",
+                "observation": {
+                    "observation_id": "obs-ref-2",
+                    "epoch": 3,
+                    "complete": true,
+                    "window": {"pid":1,"window_id":2,"title":"Bank","foreground":true},
+                    "nodes": [],
+                    "screenshot": {"mime_type":"image/png","base64":"","width":32,"height":32}
+                }
+            },
+            {
+                "kind": "control_refused",
+                "stage": "before",
+                "action_id": "act-3",
+                "actor": "operator",
+                "epoch": 3,
+                "reason": "stale 3",
+                "observation": {
+                    "observation_id": "obs-ref-3",
+                    "epoch": 3,
+                    "complete": true,
+                    "window": {"pid":1,"window_id":2,"title":"Bank","foreground":true},
+                    "nodes": [],
+                    "screenshot": {"mime_type":"image/png","base64":"","width":32,"height":32}
+                }
+            }
+        ]))
+        .unwrap();
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1600.0))
+            .build_ui_state(|ui, app| app.draw(ui), app);
+        harness.run_steps(2);
+        harness
+            .get_by_label("Refusals and unresolved outcomes")
+            .click();
+        harness.run_steps(2);
+
+        // Select first refusal and load its frame so an active capture is displayed.
+        harness
+            .get_by_label("1 · Control refused · act-1 · epoch 3 · stale 1")
+            .click();
+        harness.run_steps(2);
+        let first: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(first["op"], "jarvis.frame.get");
+        assert_eq!(first["params"]["observation_id"], "obs-ref-1");
+        output
+            .send(frame_reply(first["id"].as_str().unwrap(), "obs-ref-1"))
+            .unwrap();
+        harness.run_steps(2);
+        assert_eq!(
+            harness
+                .state()
+                .displayed_observation
+                .as_ref()
+                .map(|o| o.observation_id.as_str()),
+            Some("obs-ref-1")
+        );
+        assert_eq!(
+            harness.state().texture.as_ref().map(|(id, _)| id.as_str()),
+            Some("obs-ref-1")
+        );
+
+        // Click refusal 2 (starts load), then immediately click refusal 3 (coalesces via desired_frame).
+        harness
+            .get_by_label("2 · Control refused · act-2 · epoch 3 · stale 2")
+            .click();
+        harness.run_steps(2);
+        let second: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(second["op"], "jarvis.frame.get");
+        assert_eq!(second["params"]["observation_id"], "obs-ref-2");
+
+        // Active capture must be preserved while loading.
+        assert_eq!(
+            harness
+                .state()
+                .displayed_observation
+                .as_ref()
+                .map(|o| o.observation_id.as_str()),
+            Some("obs-ref-1")
+        );
+        assert_eq!(
+            harness.state().texture.as_ref().map(|(id, _)| id.as_str()),
+            Some("obs-ref-1")
+        );
+
+        harness
+            .get_by_label("3 · Control refused · act-3 · epoch 3 · stale 3")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().error.is_empty());
+        assert!(
+            input.try_recv().is_err(),
+            "rapid refusal clicks must coalesce instead of sending concurrent frame requests"
+        );
+        assert_eq!(
+            harness.state().desired_frame,
+            Some(("run-1".into(), "obs-ref-3".into()))
+        );
+        assert_eq!(
+            harness
+                .state()
+                .displayed_observation
+                .as_ref()
+                .map(|o| o.observation_id.as_str()),
+            Some("obs-ref-1")
+        );
+
+        // Second reply arrives superseded: discarded silently and obs-ref-3 is flushed.
+        output
+            .send(frame_reply(second["id"].as_str().unwrap(), "obs-ref-2"))
+            .unwrap();
+        harness.run_steps(2);
+        let third: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(third["op"], "jarvis.frame.get");
+        assert_eq!(third["params"]["observation_id"], "obs-ref-3");
+
+        output
+            .send(frame_reply(third["id"].as_str().unwrap(), "obs-ref-3"))
+            .unwrap();
+        harness.run_steps(2);
+        assert_eq!(
+            harness
+                .state()
+                .displayed_observation
+                .as_ref()
+                .map(|o| o.observation_id.as_str()),
+            Some("obs-ref-3")
+        );
+        assert_eq!(
+            harness.state().texture.as_ref().map(|(id, _)| id.as_str()),
+            Some("obs-ref-3")
+        );
+        assert!(harness.state().desired_frame.is_none());
+        assert!(harness.state().error.is_empty());
+    }
+
+    #[test]
+    fn timeline_filter_combos_populate_from_backend_facets_and_dispatch_canonical_values() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.run.get".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-facets".into();
+        let reply = json!({
+            "run_id": "run-facets",
+            "state": {"run_id":"run-facets","session_id":"desktop-1","epoch":2,"sequence":4,"phase":"completed"},
+            "finished": true,
+            "total_records": 2,
+            "filter_facets": {
+                "kinds": [
+                    {"value": "control_refused", "label": "Control refused"},
+                    {"value": "observation", "label": "Observation"}
+                ],
+                "stages": [
+                    {"value": "before", "label": "Before"},
+                    {"value": "custom_audit_stage", "label": "Custom audit stage"}
+                ],
+                "actors": [
+                    {"value": "model_recovery", "label": "Assisted recovery"},
+                    {"value": "system", "label": "System"}
+                ]
+            },
+            "records": [
+                {"kind":"observation","stage":"observe","action_id":"act-1","actor":"","epoch":2},
+                {"kind":"control_refused","stage":"custom_audit_stage","action_id":"act-2","actor":"model_recovery","epoch":2,"reason":"stale"}
+            ]
+        });
+        app.apply_result(&pending("jarvis.run.get", "run-facets"), reply.clone())
+            .unwrap();
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        // Open Stage ComboBox and choose backend-provided new stage token.
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Stage")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("All").is_some());
+        assert!(harness.query_by_label("Before").is_some());
+        harness.get_by_label("Custom audit stage").click();
+        harness.run_steps(3);
+
+        assert_eq!(harness.state().timeline_filter.stage, "custom_audit_stage");
+        let stage_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(stage_req["op"], "jarvis.run.get");
+        assert_eq!(stage_req["params"]["stage"], "custom_audit_stage");
+
+        // Complete the in-flight jarvis.run.get before selecting another facet.
+        output
+            .send(Message::Reply {
+                response: Response {
+                    id: stage_req["id"].as_str().unwrap().into(),
+                    ok: true,
+                    result: Some(reply),
+                    error: None,
+                },
+                frame: None,
+                image_error: None,
+            })
+            .unwrap();
+        harness.run_steps(2);
+
+        // Open Actor ComboBox and choose System.
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Actor")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Assisted recovery").is_some());
+        harness.get_by_label("System").click();
+        harness.run_steps(3);
+
+        assert_eq!(harness.state().timeline_filter.actor, "system");
+        let actor_req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(actor_req["op"], "jarvis.run.get");
+        assert_eq!(actor_req["params"]["stage"], "custom_audit_stage");
+        assert_eq!(actor_req["params"]["actor"], "system");
+
+        // Reset Stage back to All.
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Stage")
+            .click();
+        harness.run_steps(3);
+        harness.get_by_label("All").click();
+        harness.run_steps(3);
+        assert!(harness.state().timeline_filter.stage.is_empty());
+    }
+
+    #[test]
+    fn timeline_filter_combos_fall_back_to_present_labels_when_facets_absent() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Run;
+        app.run_id = "run-legacy".into();
+        app.run = Some(snapshot());
+        app.timeline_facets = None;
+        app.total_records = 1;
+        app.records = serde_json::from_value(json!([
+            {
+                "kind": "control_refused",
+                "stage": "observe_after",
+                "action_id": "act-1",
+                "actor": "",
+                "epoch": 1,
+                "reason": "stale"
+            }
+        ]))
+        .unwrap();
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Kind")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("All").is_some());
+        assert!(harness.query_by_label("Control refused").is_some());
+        harness.get_by_label("Control refused").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().timeline_filter.kind, "control_refused");
+
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Stage")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("After").is_some());
+        harness.get_by_label("After").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().timeline_filter.stage, "observe_after");
+
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Actor")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("System").is_some());
     }
 
     #[test]

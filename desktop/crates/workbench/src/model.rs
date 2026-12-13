@@ -209,6 +209,23 @@ pub struct AssistanceReadiness {
     pub blocking_reasons: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct FilterFacetOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TimelineFacets {
+    #[serde(default, deserialize_with = "null_vec")]
+    pub kinds: Vec<FilterFacetOption>,
+    #[serde(default, deserialize_with = "null_vec")]
+    pub stages: Vec<FilterFacetOption>,
+    #[serde(default, deserialize_with = "null_vec")]
+    pub actors: Vec<FilterFacetOption>,
+}
+
 #[derive(Clone, Deserialize)]
 pub struct RunSnapshot {
     pub run_id: String,
@@ -228,6 +245,8 @@ pub struct RunSnapshot {
     pub matched_records: Option<usize>,
     #[serde(default)]
     pub offset: Option<usize>,
+    #[serde(default)]
+    pub filter_facets: Option<TimelineFacets>,
     #[serde(default)]
     pub pending_action_id: String,
     pub capability: Option<Capability>,

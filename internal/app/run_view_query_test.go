@@ -143,3 +143,226 @@ func TestQueryRunFiltersAndPaginatesBeyond4096Records(t *testing.T) {
 			filteredView.TotalRecords, filteredView.MatchedRecords, len(filteredView.Records))
 	}
 }
+
+func TestQueryRunMatchesPlainLabelsAndLegacyTokens(t *testing.T) {
+	a, err := New(context.Background(), Config{Root: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := []computer.Record{
+		{
+			Kind:     "observation",
+			Stage:    "observe",
+			ActionID: "act-before-obs",
+			Actor:    "",
+			Epoch:    1,
+		},
+		{
+			Kind:     "observation",
+			Stage:    "observe_after",
+			ActionID: "act-after-obs",
+			Actor:    "automation",
+			Epoch:    1,
+		},
+		{
+			Kind:     "control_refused",
+			Stage:    "before",
+			ActionID: "act-refused",
+			Actor:    "model_recovery",
+			Epoch:    2,
+			Reason:   "stale target",
+		},
+		{
+			Kind:     "recovery",
+			Stage:    "outcome_reconciliation",
+			ActionID: "act-reconcile",
+			Actor:    "custom_reviewer",
+			Epoch:    2,
+		},
+		{
+			Kind:     "action",
+			Stage:    "custom_stage_step",
+			ActionID: "act-custom",
+			Actor:    "",
+			Epoch:    3,
+		},
+	}
+	a.runs["labels-run"] = &runEntry{
+		view: RunView{
+			RunID:    "labels-run",
+			Finished: true,
+			Records:  records,
+		},
+	}
+
+	cases := []struct {
+		name    string
+		query   RunQuery
+		wantIDs []string
+	}{
+		{
+			name:    "plain stage Before matches observe and before",
+			query:   RunQuery{RunID: "labels-run", Stage: "Before"},
+			wantIDs: []string{"act-before-obs", "act-refused"},
+		},
+		{
+			name:    "plain stage After matches observe_after",
+			query:   RunQuery{RunID: "labels-run", Stage: "After"},
+			wantIDs: []string{"act-after-obs"},
+		},
+		{
+			name:    "plain kind Control refused matches control_refused",
+			query:   RunQuery{RunID: "labels-run", Kind: "Control refused"},
+			wantIDs: []string{"act-refused"},
+		},
+		{
+			name:    "plain actor Assisted recovery matches model_recovery",
+			query:   RunQuery{RunID: "labels-run", Actor: "Assisted recovery"},
+			wantIDs: []string{"act-refused"},
+		},
+		{
+			name:    "plain actor System matches empty actor records",
+			query:   RunQuery{RunID: "labels-run", Actor: "System"},
+			wantIDs: []string{"act-before-obs", "act-custom"},
+		},
+		{
+			name:    "free-text Query System matches empty actor records",
+			query:   RunQuery{RunID: "labels-run", Query: "System"},
+			wantIDs: []string{"act-before-obs", "act-custom"},
+		},
+		{
+			name:    "free-text Query Assisted recovery matches model_recovery",
+			query:   RunQuery{RunID: "labels-run", Query: "Assisted recovery"},
+			wantIDs: []string{"act-refused"},
+		},
+		{
+			name:    "free-text Query Control refused matches control_refused",
+			query:   RunQuery{RunID: "labels-run", Query: "Control refused"},
+			wantIDs: []string{"act-refused"},
+		},
+		{
+			name:    "free-text Query Reconciliation matches outcome_reconciliation",
+			query:   RunQuery{RunID: "labels-run", Query: "Reconciliation"},
+			wantIDs: []string{"act-reconcile"},
+		},
+		{
+			name:    "legacy raw token observe still matches observe and observe_after",
+			query:   RunQuery{RunID: "labels-run", Stage: "observe"},
+			wantIDs: []string{"act-before-obs", "act-after-obs"},
+		},
+		{
+			name:    "legacy raw token observe_after matches observe_after",
+			query:   RunQuery{RunID: "labels-run", Stage: "observe_after"},
+			wantIDs: []string{"act-after-obs"},
+		},
+		{
+			name:    "legacy raw token control_refused matches control_refused",
+			query:   RunQuery{RunID: "labels-run", Kind: "control_refused"},
+			wantIDs: []string{"act-refused"},
+		},
+		{
+			name:    "legacy raw token model_recovery matches model_recovery",
+			query:   RunQuery{RunID: "labels-run", Actor: "model_recovery"},
+			wantIDs: []string{"act-refused"},
+		},
+		{
+			name:    "combined plain filters Before and System",
+			query:   RunQuery{RunID: "labels-run", Stage: "Before", Actor: "System"},
+			wantIDs: []string{"act-before-obs"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			view, err := a.QueryRun(tc.query)
+			if err != nil {
+				t.Fatalf("QueryRun(%+v) error: %v", tc.query, err)
+			}
+			gotIDs := make([]string, len(view.Records))
+			for i, rec := range view.Records {
+				gotIDs[i] = rec.ActionID
+			}
+			if len(gotIDs) != len(tc.wantIDs) {
+				t.Fatalf("got records %v (matched=%d), want %v", gotIDs, view.MatchedRecords, tc.wantIDs)
+			}
+			for i := range tc.wantIDs {
+				if gotIDs[i] != tc.wantIDs[i] {
+					t.Fatalf("got records %v, want %v", gotIDs, tc.wantIDs)
+				}
+			}
+		})
+	}
+}
+
+func TestRunViewBuildsCanonicalFilterFacetsAcrossFullRun(t *testing.T) {
+	a, err := New(context.Background(), Config{Root: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.runs["facets-run"] = &runEntry{
+		view: RunView{
+			RunID:    "facets-run",
+			Finished: true,
+			Records: []computer.Record{
+				{Kind: "observation", Stage: "observe", ActionID: "a1", Actor: ""},
+				{Kind: "observation", Stage: "before", ActionID: "a2", Actor: "automation"},
+				{Kind: "control_refused", Stage: "observe_after", ActionID: "a3", Actor: "model_recovery"},
+				{Kind: "custom_audit", Stage: "custom_stage", ActionID: "a4", Actor: "custom_actor"},
+			},
+		},
+	}
+
+	// Filtering down to a single record still returns facets for the full run.
+	filtered, err := a.QueryRun(RunQuery{RunID: "facets-run", Kind: "Control refused"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(filtered.Records) != 1 || filtered.Records[0].ActionID != "a3" {
+		t.Fatalf("filtered records = %+v, want single a3 record", filtered.Records)
+	}
+	if filtered.FilterFacets == nil {
+		t.Fatal("FilterFacets is nil, want populated facets")
+	}
+
+	wantKinds := []FilterFacetOption{
+		{Value: "control_refused", Label: "Control refused"},
+		{Value: "custom_audit", Label: "Custom audit"},
+		{Value: "observation", Label: "Observation"},
+	}
+	if fmt.Sprint(filtered.FilterFacets.Kinds) != fmt.Sprint(wantKinds) {
+		t.Fatalf("Kinds = %+v, want %+v", filtered.FilterFacets.Kinds, wantKinds)
+	}
+
+	// "observe" and "before" deduplicate into one canonical "before" / "Before" facet.
+	wantStages := []FilterFacetOption{
+		{Value: "after", Label: "After"},
+		{Value: "before", Label: "Before"},
+		{Value: "custom_stage", Label: "Custom stage"},
+	}
+	if fmt.Sprint(filtered.FilterFacets.Stages) != fmt.Sprint(wantStages) {
+		t.Fatalf("Stages = %+v, want %+v", filtered.FilterFacets.Stages, wantStages)
+	}
+
+	// Empty actor is emitted with canonical value "system" and label "System".
+	wantActors := []FilterFacetOption{
+		{Value: "model_recovery", Label: "Assisted recovery"},
+		{Value: "automation", Label: "Automation"},
+		{Value: "custom_actor", Label: "Custom actor"},
+		{Value: "system", Label: "System"},
+	}
+	if fmt.Sprint(filtered.FilterFacets.Actors) != fmt.Sprint(wantActors) {
+		t.Fatalf("Actors = %+v, want %+v", filtered.FilterFacets.Actors, wantActors)
+	}
+
+	// Empty run omits filter_facets cleanly.
+	a.runs["empty-run"] = &runEntry{
+		view: RunView{RunID: "empty-run", Finished: true},
+	}
+	emptyView, err := a.Get("empty-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyView.FilterFacets != nil {
+		t.Fatalf("empty run FilterFacets = %+v, want nil", emptyView.FilterFacets)
+	}
+}

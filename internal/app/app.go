@@ -78,6 +78,7 @@ type RunView struct {
 	TotalRecords        int                            `json:"total_records"`
 	MatchedRecords      int                            `json:"matched_records,omitempty"`
 	Offset              int                            `json:"offset,omitempty"`
+	FilterFacets        *TimelineFacets                `json:"filter_facets,omitempty"`
 	Assistance          string                         `json:"assistance,omitempty"`
 	Assisted            bool                           `json:"assisted"`
 	AssistanceReadiness AssistanceReadiness            `json:"assistance_readiness"`
@@ -659,6 +660,7 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 	}
 	total := len(e.view.Records)
 	v := e.view
+	v.FilterFacets = buildTimelineFacets(e.view.Records)
 	v.Records = v.Records[cursor:]
 	if sel != nil {
 		v.Records, v.MatchedRecords, v.Offset = sel(v.Records)
@@ -770,18 +772,21 @@ func (a *App) QueryRun(q RunQuery) (RunView, error) {
 }
 
 func recordMatches(r computer.Record, q RunQuery) bool {
+	kindLabel := recordKindLabel(r.Kind)
+	stageLabel := recordStageLabel(r.Stage)
+	actorDisp := actorLabel(r.Actor)
 	if kind := strings.TrimSpace(q.Kind); kind != "" {
-		if !strings.Contains(strings.ToLower(r.Kind), strings.ToLower(kind)) {
+		if !tokenOrLabelMatches(r.Kind, kindLabel, strings.ToLower(kind)) {
 			return false
 		}
 	}
 	if stage := strings.TrimSpace(q.Stage); stage != "" {
-		if !strings.Contains(strings.ToLower(r.Stage), strings.ToLower(stage)) {
+		if !tokenOrLabelMatches(r.Stage, stageLabel, strings.ToLower(stage)) {
 			return false
 		}
 	}
 	if actor := strings.TrimSpace(q.Actor); actor != "" {
-		if !strings.Contains(strings.ToLower(r.Actor), strings.ToLower(actor)) {
+		if !tokenOrLabelMatches(r.Actor, actorDisp, strings.ToLower(actor)) {
 			return false
 		}
 	}
@@ -794,10 +799,10 @@ func recordMatches(r computer.Record, q RunQuery) bool {
 		}
 	}
 	if query := strings.ToLower(strings.TrimSpace(q.Query)); query != "" {
-		matched := strings.Contains(strings.ToLower(r.Kind), query) ||
-			strings.Contains(strings.ToLower(r.Stage), query) ||
+		matched := tokenOrLabelMatches(r.Kind, kindLabel, query) ||
+			tokenOrLabelMatches(r.Stage, stageLabel, query) ||
 			strings.Contains(strings.ToLower(r.ActionID), query) ||
-			strings.Contains(strings.ToLower(r.Actor), query) ||
+			tokenOrLabelMatches(r.Actor, actorDisp, query) ||
 			strings.Contains(strings.ToLower(r.Reason), query) ||
 			strings.Contains(strings.ToLower(r.StepKind), query) ||
 			strings.Contains(strings.ToLower(r.RecoveryID), query)
