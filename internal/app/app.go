@@ -776,12 +776,12 @@ func recordMatches(r computer.Record, q RunQuery) bool {
 		}
 	}
 	if stage := strings.TrimSpace(q.Stage); stage != "" {
-		if !strings.Contains(strings.ToLower(r.Stage), strings.ToLower(stage)) {
+		if !stageFilterMatches(r.Stage, stage) {
 			return false
 		}
 	}
 	if actor := strings.TrimSpace(q.Actor); actor != "" {
-		if !strings.Contains(strings.ToLower(r.Actor), strings.ToLower(actor)) {
+		if !actorFilterMatches(r.Actor, actor) {
 			return false
 		}
 	}
@@ -810,6 +810,30 @@ func recordMatches(r computer.Record, q RunQuery) bool {
 		}
 	}
 	return true
+}
+
+func stageFilterMatches(recordStage, filterStage string) bool {
+	rStage := strings.ToLower(strings.TrimSpace(recordStage))
+	fStage := strings.ToLower(strings.TrimSpace(filterStage))
+	switch fStage {
+	case "before":
+		return rStage == "before" || rStage == "observe" || strings.Contains(rStage, "before")
+	case "after":
+		return rStage == "after" || rStage == "observe_after" || strings.Contains(rStage, "after")
+	case "action":
+		return rStage == "action" || rStage == "dispatch" || strings.Contains(rStage, "action")
+	default:
+		return strings.Contains(rStage, fStage)
+	}
+}
+
+func actorFilterMatches(recordActor, filterActor string) bool {
+	rActor := strings.ToLower(strings.TrimSpace(recordActor))
+	fActor := strings.ToLower(strings.TrimSpace(filterActor))
+	if fActor == "system" {
+		return rActor == "" || strings.Contains(rActor, "system")
+	}
+	return strings.Contains(rActor, fActor)
 }
 
 // liveSource is what the view reads from a running run. *computer.Run is the

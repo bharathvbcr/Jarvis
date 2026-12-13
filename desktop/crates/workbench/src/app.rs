@@ -16,8 +16,10 @@ use crate::picker::{
     tree_contains_node_id,
 };
 use crate::present::{
-    actor_label, job_status_label, op_label, phase_label, platform_label, qualification_label,
-    record_kind_label, record_stage_label, short_sha, typed_value_summary, verdict_label,
+    KNOWN_RECORD_ACTORS, KNOWN_RECORD_KINDS, KNOWN_RECORD_STAGES, actor_label,
+    canonical_actor_filter, canonical_stage_filter, job_status_label, op_label, phase_label,
+    platform_label, qualification_label, record_kind_label, record_stage_label, short_sha,
+    typed_value_summary, verdict_label,
 };
 use crate::session::EditorSession;
 use crate::transport::{
@@ -74,7 +76,7 @@ fn classify_op(op: &str) -> OpClass {
 
 const TIMELINE_PAGE_SIZE: usize = 200;
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
 struct TimelineFilter {
     query: String,
     kind: String,
@@ -105,6 +107,33 @@ impl TimelineFilter {
                 .map(Some)
                 .map_err(|_| "Epoch filter must be a non-negative integer.".into())
         }
+    }
+}
+
+fn kind_filter_label(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        "All".into()
+    } else {
+        record_kind_label(trimmed)
+    }
+}
+
+fn stage_filter_label(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        "All".into()
+    } else {
+        record_stage_label(trimmed)
+    }
+}
+
+fn actor_filter_label(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        "All".into()
+    } else {
+        actor_label(trimmed)
     }
 }
 
@@ -3836,30 +3865,42 @@ impl Workbench {
                     128,
                     false,
                 );
-                editable_text(
-                    ui,
-                    "Kind",
-                    "timeline-kind",
-                    &mut self.timeline_filter.kind,
-                    64,
-                    false,
-                );
-                editable_text(
-                    ui,
-                    "Stage",
-                    "timeline-stage",
-                    &mut self.timeline_filter.stage,
-                    64,
-                    false,
-                );
-                editable_text(
-                    ui,
-                    "Actor",
-                    "timeline-actor",
-                    &mut self.timeline_filter.actor,
-                    64,
-                    false,
-                );
+                let kind_options = self.kind_filter_options();
+                egui::ComboBox::from_label("Kind")
+                    .selected_text(kind_filter_label(&self.timeline_filter.kind))
+                    .show_ui(ui, |ui| {
+                        for (token, label) in &kind_options {
+                            ui.selectable_value(
+                                &mut self.timeline_filter.kind,
+                                token.clone(),
+                                label,
+                            );
+                        }
+                    });
+                let stage_options = self.stage_filter_options();
+                egui::ComboBox::from_label("Stage")
+                    .selected_text(stage_filter_label(&self.timeline_filter.stage))
+                    .show_ui(ui, |ui| {
+                        for (token, label) in &stage_options {
+                            ui.selectable_value(
+                                &mut self.timeline_filter.stage,
+                                token.clone(),
+                                label,
+                            );
+                        }
+                    });
+                let actor_options = self.actor_filter_options();
+                egui::ComboBox::from_label("Actor")
+                    .selected_text(actor_filter_label(&self.timeline_filter.actor))
+                    .show_ui(ui, |ui| {
+                        for (token, label) in &actor_options {
+                            ui.selectable_value(
+                                &mut self.timeline_filter.actor,
+                                token.clone(),
+                                label,
+                            );
+                        }
+                    });
                 editable_text(
                     ui,
                     "Epoch",
@@ -3930,6 +3971,7 @@ impl Workbench {
         if ui.button("Show latest captured frame").clicked() {
             self.show_latest_frame();
         }
+        let mut selected_timeline_index = None;
         egui::ScrollArea::vertical()
             .id_salt("timeline")
             .max_height(260.0)
@@ -3963,20 +4005,14 @@ impl Workbench {
                             .selectable_label(self.selected_record == Some(index), label)
                             .clicked()
                         {
-                            self.selected_record = Some(index);
-                            self.picked_node_id = None;
-                            self.hovered_node_id = None;
-                            if let Some(o) = &record.observation {
-                                frame_id = Some(o.observation_id.clone());
-                            } else {
-                                self.displayed_observation = None;
-                                self.texture = None;
-                                self.desired_frame = None;
-                            }
+                            selected_timeline_index = Some(index);
                         }
                     }
                 },
             );
+        if let Some(index) = selected_timeline_index {
+            self.select_timeline_record(index);
+        }
         if let Some(index) = self.selected_record
             && let Some(record) = self.records.get(index)
         {
@@ -4021,7 +4057,7 @@ impl Workbench {
         }
         self.frame_ui(ui);
         self.anchor_ui(ui);
-        let mut refusal_frame_id = None;
+        let mut selected_refusal_index = None;
         egui::CollapsingHeader::new("Refusals and unresolved outcomes").show(ui, |ui| {
             let mut any = false;
             for (index, record) in self.records.iter().enumerate() {
@@ -4039,14 +4075,7 @@ impl Workbench {
                         .selectable_label(self.selected_record == Some(index), label)
                         .clicked()
                     {
-                        self.selected_record = Some(index);
-                        self.displayed_observation = None;
-                        self.texture = None;
-                        self.picked_node_id = None;
-                        self.hovered_node_id = None;
-                        if let Some(o) = &record.observation {
-                            refusal_frame_id = Some(o.observation_id.clone());
-                        }
+                        selected_refusal_index = Some(index);
                     }
                 }
             }
@@ -4054,13 +4083,118 @@ impl Workbench {
                 ui.label("No refusals or unresolved outcomes in the loaded timeline page.");
             }
         });
-        if let Some(id) = refusal_frame_id {
-            self.request(
-                "jarvis.frame.get",
-                json!({"run_id":self.run_id,"observation_id":id}),
-                &id,
-            );
+        if let Some(index) = selected_refusal_index {
+            self.select_timeline_record(index);
         }
+    }
+
+    fn select_timeline_record(&mut self, index: usize) {
+        let Some(record) = self.records.get(index) else {
+            return;
+        };
+        let observation_id = record
+            .observation
+            .as_ref()
+            .map(|o| o.observation_id.clone());
+        self.selected_record = Some(index);
+        self.picked_node_id = None;
+        self.hovered_node_id = None;
+        if let Some(id) = observation_id {
+            self.request_frame(id);
+        } else {
+            self.displayed_observation = None;
+            self.texture = None;
+            self.desired_frame = None;
+        }
+    }
+
+    fn kind_filter_options(&self) -> Vec<(String, String)> {
+        let mut options = Vec::with_capacity(KNOWN_RECORD_KINDS.len() + 1);
+        options.push((String::new(), "All".into()));
+        let mut seen = BTreeSet::new();
+        for &(token, label) in KNOWN_RECORD_KINDS {
+            seen.insert(token.to_string());
+            options.push((token.into(), label.into()));
+        }
+        let mut extras = BTreeSet::new();
+        for record in &self.records {
+            let trimmed = record.kind.trim();
+            if !trimmed.is_empty() && !seen.contains(trimmed) {
+                extras.insert(trimmed.to_string());
+            }
+        }
+        let active = self.timeline_filter.kind.trim();
+        if !active.is_empty() && !seen.contains(active) {
+            extras.insert(active.to_string());
+        }
+        for token in extras {
+            let label = record_kind_label(&token);
+            options.push((token, label));
+        }
+        options
+    }
+
+    fn stage_filter_options(&self) -> Vec<(String, String)> {
+        let mut options = Vec::with_capacity(KNOWN_RECORD_STAGES.len() + 1);
+        options.push((String::new(), "All".into()));
+        let mut seen = BTreeSet::new();
+        for &(token, label) in KNOWN_RECORD_STAGES {
+            seen.insert(token.to_string());
+            options.push((token.into(), label.into()));
+        }
+        let mut extras = BTreeSet::new();
+        for record in &self.records {
+            let trimmed = record.stage.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let canonical = canonical_stage_filter(trimmed);
+            if !seen.contains(canonical) {
+                extras.insert(canonical.to_string());
+            }
+        }
+        let active = self.timeline_filter.stage.trim();
+        if !active.is_empty() {
+            let canonical = canonical_stage_filter(active);
+            if !seen.contains(canonical) {
+                extras.insert(canonical.to_string());
+            }
+        }
+        for token in extras {
+            let label = record_stage_label(&token);
+            options.push((token, label));
+        }
+        options
+    }
+
+    fn actor_filter_options(&self) -> Vec<(String, String)> {
+        let mut options = Vec::with_capacity(KNOWN_RECORD_ACTORS.len() + 1);
+        options.push((String::new(), "All".into()));
+        let mut seen = BTreeSet::new();
+        for &(token, label) in KNOWN_RECORD_ACTORS {
+            seen.insert(token.to_string());
+            options.push((token.into(), label.into()));
+        }
+        let mut extras = BTreeSet::new();
+        for record in &self.records {
+            let trimmed = record.actor.trim();
+            let canonical = canonical_actor_filter(trimmed);
+            if !seen.contains(canonical) {
+                extras.insert(canonical.to_string());
+            }
+        }
+        let active = self.timeline_filter.actor.trim();
+        if !active.is_empty() {
+            let canonical = canonical_actor_filter(active);
+            if !seen.contains(canonical) {
+                extras.insert(canonical.to_string());
+            }
+        }
+        for token in extras {
+            let label = actor_label(&token);
+            options.push((token, label));
+        }
+        options
     }
 
     fn run_get_params(&self) -> Result<Value, String> {
@@ -6509,7 +6643,8 @@ impl eframe::App for Workbench {
 mod tests {
     use super::{
         AsyncResult, BackendLifecycle, EditorMode, InterruptedRun, LogSource, Pending,
-        TIMELINE_PAGE_SIZE, Tab, TimelineFilter, Workbench,
+        TIMELINE_PAGE_SIZE, Tab, TimelineFilter, Workbench, actor_filter_label, kind_filter_label,
+        stage_filter_label,
     };
     use crate::editor::Document;
     use crate::model::{Capability, Entry, Input, Observation, Parameter, Payload, RunSnapshot};
@@ -11261,5 +11396,343 @@ mod tests {
         assert!(pretty.contains("disc-obs-2"));
         assert!(pretty.contains("act-0"));
         assert!(pretty.contains("act-2"));
+    }
+
+    #[test]
+    fn plain_label_filter_dropdowns_translate_labels_include_custom_tokens_and_clear() {
+        let (mut app, input, output) = app();
+        app.tab = Tab::Run;
+        app.run_id = "run-filter".into();
+        app.run = Some(snapshot());
+        app.records = serde_json::from_value(json!([
+            {
+                "kind": "control_refused",
+                "stage": "observe",
+                "action_id": "act-1",
+                "actor": "",
+                "epoch": 1,
+                "reason": "blocked"
+            },
+            {
+                "kind": "human_action",
+                "stage": "observe_after",
+                "action_id": "act-2",
+                "actor": "model_recovery",
+                "epoch": 1,
+                "reason": ""
+            },
+            {
+                "kind": "custom_check",
+                "stage": "custom_phase",
+                "action_id": "act-3",
+                "actor": "custom_worker",
+                "epoch": 2,
+                "reason": ""
+            }
+        ]))
+        .unwrap();
+        app.total_records = 3;
+        app.matched_records = 3;
+
+        // Verify custom tokens are included and multi-token aliases / empty actor are not duplicated.
+        let kind_opts = app.kind_filter_options();
+        assert_eq!(kind_opts[0], (String::new(), "All".into()));
+        assert!(kind_opts.contains(&("control_refused".into(), "Control refused".into())));
+        assert!(kind_opts.contains(&("human_action".into(), "Human action".into())));
+        assert!(kind_opts.contains(&("custom_check".into(), "Custom check".into())));
+
+        let stage_opts = app.stage_filter_options();
+        assert_eq!(stage_opts[0], (String::new(), "All".into()));
+        assert_eq!(
+            stage_opts.iter().filter(|(_, l)| l == "Before").count(),
+            1,
+            "observe must collapse into single Before option"
+        );
+        assert_eq!(
+            stage_opts.iter().filter(|(_, l)| l == "After").count(),
+            1,
+            "observe_after must collapse into single After option"
+        );
+        assert!(stage_opts.contains(&("outcome_reconciliation".into(), "Reconciliation".into())));
+        assert!(stage_opts.contains(&("custom_phase".into(), "Custom phase".into())));
+
+        let actor_opts = app.actor_filter_options();
+        assert_eq!(actor_opts[0], (String::new(), "All".into()));
+        assert_eq!(
+            actor_opts.iter().filter(|(_, l)| l == "System").count(),
+            1,
+            "empty actor must collapse into single System option"
+        );
+        assert!(actor_opts.contains(&("model_recovery".into(), "Assisted recovery".into())));
+        assert!(actor_opts.contains(&("custom_worker".into(), "Custom worker".into())));
+
+        let run_reply = |id: &str| Message::Reply {
+            response: Response {
+                id: id.into(),
+                ok: true,
+                result: Some(json!({
+                    "run_id": "run-filter",
+                    "state": {"run_id":"run-filter","session_id":"desktop-1","epoch":2,"sequence":3,"phase":"completed"},
+                    "finished": true,
+                    "total_records": 3,
+                    "matched_records": 1,
+                    "offset": 0,
+                    "records": []
+                })),
+                error: None,
+            },
+            frame: None,
+            image_error: None,
+        };
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        // Select plain labels Control refused, Reconciliation, System and click Apply filters.
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Kind")
+            .click();
+        harness.run_steps(2);
+        harness.get_by_label("Control refused").click();
+        harness.run_steps(2);
+
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Stage")
+            .click();
+        harness.run_steps(2);
+        harness.get_by_label("Reconciliation").click();
+        harness.run_steps(2);
+
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Actor")
+            .click();
+        harness.run_steps(2);
+        harness.get_by_label("System").click();
+        harness.run_steps(2);
+
+        harness
+            .get_by_role_and_label(Role::Button, "Apply filters")
+            .click();
+        harness.run_steps(2);
+
+        let req1: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req1["op"], "jarvis.run.get");
+        assert_eq!(req1["params"]["kind"], "control_refused");
+        assert_eq!(req1["params"]["stage"], "outcome_reconciliation");
+        assert_eq!(req1["params"]["actor"], "system");
+        output
+            .send(run_reply(req1["id"].as_str().unwrap()))
+            .unwrap();
+        harness.run_steps(2);
+
+        // Switch to Human action, Before, Assisted recovery and re-apply.
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Kind")
+            .click();
+        harness.run_steps(2);
+        harness.get_by_label("Human action").click();
+        harness.run_steps(2);
+
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Stage")
+            .click();
+        harness.run_steps(2);
+        harness.get_by_label("Before").click();
+        harness.run_steps(2);
+
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Actor")
+            .click();
+        harness.run_steps(2);
+        harness.get_by_label("Assisted recovery").click();
+        harness.run_steps(2);
+
+        harness
+            .get_by_role_and_label(Role::Button, "Apply filters")
+            .click();
+        harness.run_steps(2);
+
+        let req2: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req2["op"], "jarvis.run.get");
+        assert_eq!(req2["params"]["kind"], "human_action");
+        assert_eq!(req2["params"]["stage"], "before");
+        assert_eq!(req2["params"]["actor"], "model_recovery");
+        output
+            .send(run_reply(req2["id"].as_str().unwrap()))
+            .unwrap();
+        harness.run_steps(2);
+
+        // Clear filters resets all three dropdowns to All and reloads unfiltered timeline.
+        harness
+            .get_by_role_and_label(Role::Button, "Clear filters")
+            .click();
+        harness.run_steps(2);
+
+        assert_eq!(harness.state().timeline_filter, TimelineFilter::default());
+        assert_eq!(
+            kind_filter_label(&harness.state().timeline_filter.kind),
+            "All"
+        );
+        assert_eq!(
+            stage_filter_label(&harness.state().timeline_filter.stage),
+            "All"
+        );
+        assert_eq!(
+            actor_filter_label(&harness.state().timeline_filter.actor),
+            "All"
+        );
+        let req3: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req3["op"], "jarvis.run.get");
+        assert!(req3["params"].get("kind").is_none());
+        assert!(req3["params"].get("stage").is_none());
+        assert!(req3["params"].get("actor").is_none());
+    }
+
+    #[test]
+    fn refusal_clicks_coalesce_preserve_previous_frame_and_clear_when_observation_missing() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.frame.get".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-1".into();
+        app.run = Some(snapshot());
+
+        let refusal_record = |action_id: &str, reason: &str, obs_id: Option<&str>| {
+            let mut rec = record_with_observation(action_id, obs_id);
+            rec.kind = "control_refused".into();
+            rec.reason = reason.into();
+            rec
+        };
+        app.records = vec![
+            refusal_record("ref-1", "stale approval 1", Some("obs-ref-1")),
+            refusal_record("ref-2", "stale approval 2", Some("obs-ref-2")),
+            refusal_record("ref-3", "stale approval 3", Some("obs-ref-3")),
+            refusal_record("ref-4", "no capture refusal", None),
+        ];
+        app.total_records = 4;
+        app.matched_records = 4;
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 2200.0))
+            .build_ui_state(|ui, app| app.draw(ui), app);
+        harness.run_steps(2);
+        harness
+            .get_by_label("Refusals and unresolved outcomes")
+            .click();
+        harness.run_steps(2);
+
+        // Click first refusal and complete its frame load.
+        harness
+            .get_by_label("1 · Control refused · ref-1 · epoch 3 · stale approval 1")
+            .click();
+        harness.run_steps(2);
+        let req1: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req1["op"], "jarvis.frame.get");
+        assert_eq!(req1["params"]["observation_id"], "obs-ref-1");
+
+        output
+            .send(frame_reply(req1["id"].as_str().unwrap(), "obs-ref-1"))
+            .unwrap();
+        harness.run_steps(2);
+        assert_eq!(
+            harness
+                .state()
+                .displayed_observation
+                .as_ref()
+                .map(|o| o.observation_id.as_str()),
+            Some("obs-ref-1")
+        );
+        assert_eq!(
+            harness.state().texture.as_ref().map(|(id, _)| id.as_str()),
+            Some("obs-ref-1")
+        );
+
+        // Click refusal 2: previous frame (obs-ref-1) stays visible while obs-ref-2 loads.
+        harness
+            .get_by_label("2 · Control refused · ref-2 · epoch 3 · stale approval 2")
+            .click();
+        harness.run_steps(2);
+        let req2: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req2["op"], "jarvis.frame.get");
+        assert_eq!(req2["params"]["observation_id"], "obs-ref-2");
+        assert_eq!(harness.state().loading_frame_id(), Some("obs-ref-2"));
+        assert_eq!(
+            harness
+                .state()
+                .displayed_observation
+                .as_ref()
+                .map(|o| o.observation_id.as_str()),
+            Some("obs-ref-1"),
+            "previous refusal observation must stay visible while next frame loads"
+        );
+        assert_eq!(
+            harness.state().texture.as_ref().map(|(id, _)| id.as_str()),
+            Some("obs-ref-1"),
+            "previous refusal texture must stay visible while next frame loads"
+        );
+
+        // Rapidly click refusal 3 while refusal 2 is still in flight: must coalesce via desired_frame.
+        harness
+            .get_by_label("3 · Control refused · ref-3 · epoch 3 · stale approval 3")
+            .click();
+        harness.run_steps(2);
+        assert!(
+            input.try_recv().is_err(),
+            "refusal click must coalesce while jarvis.frame.get is busy"
+        );
+        assert_eq!(
+            harness.state().desired_frame,
+            Some(("run-1".into(), "obs-ref-3".into()))
+        );
+        assert_eq!(harness.state().loading_frame_id(), Some("obs-ref-3"));
+        assert_eq!(
+            harness
+                .state()
+                .displayed_observation
+                .as_ref()
+                .map(|o| o.observation_id.as_str()),
+            Some("obs-ref-1")
+        );
+        assert_eq!(
+            harness.state().texture.as_ref().map(|(id, _)| id.as_str()),
+            Some("obs-ref-1")
+        );
+
+        // Completing obs-ref-2 discards stale frame and flushes obs-ref-3.
+        output
+            .send(frame_reply(req2["id"].as_str().unwrap(), "obs-ref-2"))
+            .unwrap();
+        harness.run_steps(2);
+        let req3: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req3["op"], "jarvis.frame.get");
+        assert_eq!(req3["params"]["observation_id"], "obs-ref-3");
+
+        output
+            .send(frame_reply(req3["id"].as_str().unwrap(), "obs-ref-3"))
+            .unwrap();
+        harness.run_steps(2);
+        assert_eq!(
+            harness
+                .state()
+                .displayed_observation
+                .as_ref()
+                .map(|o| o.observation_id.as_str()),
+            Some("obs-ref-3")
+        );
+        assert_eq!(
+            harness.state().texture.as_ref().map(|(id, _)| id.as_str()),
+            Some("obs-ref-3")
+        );
+        assert!(harness.state().desired_frame.is_none());
+
+        // Clicking a refusal row without an observation clears capture and cancels any queued frame.
+        harness.state_mut().desired_frame = Some(("run-1".into(), "obs-ref-2".into()));
+        harness
+            .get_by_label("4 · Control refused · ref-4 · epoch 3 · no capture refusal")
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().selected_record, Some(3));
+        assert!(harness.state().displayed_observation.is_none());
+        assert!(harness.state().texture.is_none());
+        assert!(harness.state().desired_frame.is_none());
     }
 }

@@ -73,6 +73,57 @@ pub fn job_status_label(status: &str) -> String {
     }
 }
 
+/// Canonical `(backend_token, plain_label)` pairs for timeline record kinds.
+pub const KNOWN_RECORD_KINDS: &[(&str, &str)] = &[
+    ("observation", "Observation"),
+    ("event", "Event"),
+    ("control_refused", "Control refused"),
+    ("action", "Action"),
+    ("receipt", "Receipt"),
+    ("intervention", "Intervention"),
+    ("human_action", "Human action"),
+    ("recovery", "Recovery"),
+];
+
+/// Canonical `(backend_token, plain_label)` pairs for timeline record stages.
+pub const KNOWN_RECORD_STAGES: &[(&str, &str)] = &[
+    ("before", "Before"),
+    ("after", "After"),
+    ("action", "Action"),
+    ("discovery_capture", "Discovery capture"),
+    ("outcome_reconciliation", "Reconciliation"),
+    ("human_capture", "Human capture"),
+];
+
+/// Canonical `(backend_token, plain_label)` pairs for timeline record actors.
+pub const KNOWN_RECORD_ACTORS: &[(&str, &str)] = &[
+    ("system", "System"),
+    ("automation", "Automation"),
+    ("human", "Human"),
+    ("coordinator", "Coordinator"),
+    ("discovery", "Discovery"),
+    ("model_recovery", "Assisted recovery"),
+    ("agent", "Agent"),
+];
+
+/// Maps a raw stage token to its canonical backend filter token.
+pub fn canonical_stage_filter(stage: &str) -> &str {
+    match stage {
+        "observe" | "before" => "before",
+        "observe_after" | "after" => "after",
+        "action" | "dispatch" => "action",
+        other => other,
+    }
+}
+
+/// Maps a raw actor token to its canonical backend filter token.
+pub fn canonical_actor_filter(actor: &str) -> &str {
+    match actor {
+        "" | "system" => "system",
+        other => other,
+    }
+}
+
 /// Translates timeline record kinds into plain-language labels.
 pub fn record_kind_label(kind: &str) -> String {
     match kind {
@@ -285,6 +336,26 @@ mod tests {
         );
         assert_eq!(actor_label("model_recovery"), "Assisted recovery");
         assert_eq!(actor_label(""), "System");
+
+        for &(token, label) in KNOWN_RECORD_KINDS {
+            assert_eq!(record_kind_label(token), label);
+        }
+        for &(token, label) in KNOWN_RECORD_STAGES {
+            assert_eq!(record_stage_label(token), label);
+        }
+        for &(token, label) in KNOWN_RECORD_ACTORS {
+            assert_eq!(actor_label(token), label);
+        }
+        assert_eq!(canonical_stage_filter("observe"), "before");
+        assert_eq!(canonical_stage_filter("before"), "before");
+        assert_eq!(canonical_stage_filter("observe_after"), "after");
+        assert_eq!(canonical_stage_filter("after"), "after");
+        assert_eq!(canonical_stage_filter("dispatch"), "action");
+        assert_eq!(canonical_stage_filter("action"), "action");
+        assert_eq!(canonical_stage_filter("custom_stage"), "custom_stage");
+        assert_eq!(canonical_actor_filter(""), "system");
+        assert_eq!(canonical_actor_filter("system"), "system");
+        assert_eq!(canonical_actor_filter("operator"), "operator");
     }
 
     #[test]

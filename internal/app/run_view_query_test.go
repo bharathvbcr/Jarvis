@@ -143,3 +143,116 @@ func TestQueryRunFiltersAndPaginatesBeyond4096Records(t *testing.T) {
 			filteredView.TotalRecords, filteredView.MatchedRecords, len(filteredView.Records))
 	}
 }
+
+func TestQueryRunPlainLabelAliasesAndRawTokenCompatibility(t *testing.T) {
+	a, err := New(context.Background(), Config{Root: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.runs["alias-run"] = &runEntry{
+		view: RunView{
+			RunID:    "alias-run",
+			Finished: true,
+			Records: []computer.Record{
+				{Kind: "observation", Stage: "observe", ActionID: "act-obs-before", Actor: ""},
+				{Kind: "observation", Stage: "before", ActionID: "act-before", Actor: "automation"},
+				{Kind: "observation", Stage: "observe_after", ActionID: "act-obs-after", Actor: "coordinator"},
+				{Kind: "observation", Stage: "after", ActionID: "act-after", Actor: "human"},
+				{Kind: "action", Stage: "action", ActionID: "act-action", Actor: "agent"},
+				{Kind: "action", Stage: "dispatch", ActionID: "act-dispatch", Actor: "model_recovery"},
+				{Kind: "control_refused", Stage: "outcome_reconciliation", ActionID: "act-reconcile", Actor: ""},
+				{Kind: "human_action", Stage: "human_capture", ActionID: "act-human", Actor: "human"},
+			},
+		},
+	}
+
+	// System matches empty actor records.
+	for _, actorQuery := range []string{"system", "System"} {
+		view, err := a.QueryRun(RunQuery{RunID: "alias-run", Actor: actorQuery})
+		if err != nil {
+			t.Fatalf("Actor=%q: %v", actorQuery, err)
+		}
+		if view.MatchedRecords != 2 {
+			t.Fatalf("Actor=%q matched %d records, want 2", actorQuery, view.MatchedRecords)
+		}
+		if view.Records[0].ActionID != "act-obs-before" || view.Records[1].ActionID != "act-reconcile" {
+			t.Fatalf("Actor=%q got %q, %q", actorQuery, view.Records[0].ActionID, view.Records[1].ActionID)
+		}
+	}
+
+	// Multi-token stage Before matches both observe and before, not observe_after.
+	for _, stageQuery := range []string{"before", "Before"} {
+		view, err := a.QueryRun(RunQuery{RunID: "alias-run", Stage: stageQuery})
+		if err != nil {
+			t.Fatalf("Stage=%q: %v", stageQuery, err)
+		}
+		if view.MatchedRecords != 2 {
+			t.Fatalf("Stage=%q matched %d records, want 2", stageQuery, view.MatchedRecords)
+		}
+		if view.Records[0].ActionID != "act-obs-before" || view.Records[1].ActionID != "act-before" {
+			t.Fatalf("Stage=%q got %q, %q", stageQuery, view.Records[0].ActionID, view.Records[1].ActionID)
+		}
+	}
+
+	// Multi-token stage After matches both observe_after and after.
+	for _, stageQuery := range []string{"after", "After"} {
+		view, err := a.QueryRun(RunQuery{RunID: "alias-run", Stage: stageQuery})
+		if err != nil {
+			t.Fatalf("Stage=%q: %v", stageQuery, err)
+		}
+		if view.MatchedRecords != 2 {
+			t.Fatalf("Stage=%q matched %d records, want 2", stageQuery, view.MatchedRecords)
+		}
+		if view.Records[0].ActionID != "act-obs-after" || view.Records[1].ActionID != "act-after" {
+			t.Fatalf("Stage=%q got %q, %q", stageQuery, view.Records[0].ActionID, view.Records[1].ActionID)
+		}
+	}
+
+	// Multi-token stage Action matches both action and dispatch.
+	for _, stageQuery := range []string{"action", "Action"} {
+		view, err := a.QueryRun(RunQuery{RunID: "alias-run", Stage: stageQuery})
+		if err != nil {
+			t.Fatalf("Stage=%q: %v", stageQuery, err)
+		}
+		if view.MatchedRecords != 2 {
+			t.Fatalf("Stage=%q matched %d records, want 2", stageQuery, view.MatchedRecords)
+		}
+		if view.Records[0].ActionID != "act-action" || view.Records[1].ActionID != "act-dispatch" {
+			t.Fatalf("Stage=%q got %q, %q", stageQuery, view.Records[0].ActionID, view.Records[1].ActionID)
+		}
+	}
+
+	// Raw tokens continue to work for existing CLI/agent callers.
+	rawObserve, err := a.QueryRun(RunQuery{RunID: "alias-run", Stage: "observe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rawObserve.MatchedRecords != 2 {
+		// "observe" is a substring of both "observe" and "observe_after" as before.
+		t.Fatalf("Stage=observe matched %d records, want 2", rawObserve.MatchedRecords)
+	}
+
+	rawDispatch, err := a.QueryRun(RunQuery{RunID: "alias-run", Stage: "dispatch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rawDispatch.MatchedRecords != 1 || rawDispatch.Records[0].ActionID != "act-dispatch" {
+		t.Fatalf("Stage=dispatch matched %d (%+v), want 1 (act-dispatch)", rawDispatch.MatchedRecords, rawDispatch.Records)
+	}
+
+	rawRecovery, err := a.QueryRun(RunQuery{RunID: "alias-run", Actor: "model_recovery"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rawRecovery.MatchedRecords != 1 || rawRecovery.Records[0].ActionID != "act-dispatch" {
+		t.Fatalf("Actor=model_recovery matched %d, want 1 (act-dispatch)", rawRecovery.MatchedRecords)
+	}
+
+	rawReconcile, err := a.QueryRun(RunQuery{RunID: "alias-run", Kind: "control_refused", Stage: "outcome_reconciliation"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rawReconcile.MatchedRecords != 1 || rawReconcile.Records[0].ActionID != "act-reconcile" {
+		t.Fatalf("Kind=control_refused Stage=outcome_reconciliation matched %d, want 1", rawReconcile.MatchedRecords)
+	}
+}
