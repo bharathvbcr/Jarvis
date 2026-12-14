@@ -520,6 +520,79 @@ func TestFrameLookupUnknownAndCanceledContext(t *testing.T) {
 	}
 }
 
+// A frame written after a directory scan has marked the index as scanned must
+// still be found: the live write path has to keep recording into the index,
+// otherwise a.frame would answer "not found" for it.
+func TestFrameLookupFrameWrittenAfterScanIsFound(t *testing.T) {
+	const priorFrames = 5
+	scanThenWrite := func(t *testing.T, a *App, runID string, e *runEntry, write func(i int) error) {
+		t.Helper()
+		for i := range priorFrames {
+			if err := write(i); err != nil {
+				t.Fatalf("write frame %d: %v", i, err)
+			}
+		}
+		if _, err := a.frame(context.Background(), runID, "unknown-observation"); err == nil || err.Error() != "observation frame not found" {
+			t.Fatalf("unknown observation error = %v, want observation frame not found", err)
+		}
+		e.mu.Lock()
+		scanned := e.frameIndexScanned
+		e.mu.Unlock()
+		if !scanned {
+			t.Fatal("expected frameIndexScanned=true after unknown-id lookup")
+		}
+		if err := write(priorFrames); err != nil {
+			t.Fatalf("write frame %d after scan: %v", priorFrames, err)
+		}
+		wantID := fmt.Sprintf("late-%04d", priorFrames)
+		got, err := a.frame(context.Background(), runID, wantID)
+		if err != nil {
+			t.Fatalf("a.frame(%q) after scan: %v", wantID, err)
+		}
+		wantB64 := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("late-png-%04d", priorFrames)))
+		if got.ID != wantID || got.Screenshot.Base64 != wantB64 {
+			t.Fatalf("got (%q, %q), want (%q, %q)", got.ID, got.Screenshot.Base64, wantID, wantB64)
+		}
+	}
+	rec := func(i int) computer.Record {
+		return computer.Record{
+			Kind:        "observation",
+			Stage:       "observe",
+			Epoch:       1,
+			Observation: testFrameObservation(fmt.Sprintf("late-%04d", i), fmt.Sprintf("Late %d", i), []byte(fmt.Sprintf("late-png-%04d", i))),
+		}
+	}
+
+	t.Run("replay_sink", func(t *testing.T) {
+		a, err := New(context.Background(), Config{Root: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.Close()
+		recorder := testRecorder(t)
+		recorder.sync = func(*os.File) error { return nil }
+		e := &runEntry{view: RunView{RunID: "replay-late", EvidenceDir: recorder.dir}}
+		a.runs["replay-late"] = e
+		sink := a.replaySink(recorder, e)
+		scanThenWrite(t, a, "replay-late", e, func(i int) error { return sink(rec(i)) })
+	})
+
+	t.Run("discovery_writer", func(t *testing.T) {
+		dir := t.TempDir()
+		journal := openTestJournal(t, dir)
+		journal.sync = func(*os.File) error { return nil }
+		a, err := New(context.Background(), Config{Root: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.Close()
+		w := &discoveryWriter{journal: journal}
+		e := &runEntry{view: RunView{RunID: "disc-late", EvidenceDir: dir}}
+		a.runs["disc-late"] = e
+		scanThenWrite(t, a, "disc-late", e, func(i int) error { return w.record(e, rec(i)) })
+	})
+}
+
 func BenchmarkFrameLookup(b *testing.B) {
 	const totalFrames = 500
 	dir := b.TempDir()
