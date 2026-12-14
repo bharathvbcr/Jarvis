@@ -333,6 +333,7 @@ packages:
   - libxrandr-dev
   - libxinerama-dev
   - libxkbcommon-dev
+  - libwayland-dev
   - libegl1-mesa-dev
   - git
   - curl

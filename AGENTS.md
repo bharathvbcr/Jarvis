@@ -56,6 +56,7 @@ sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
   libxrandr-dev \
   libxinerama-dev \
   libxkbcommon-dev \
+  libwayland-dev \
   libegl1-mesa-dev
 ```
 
