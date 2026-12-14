@@ -186,6 +186,34 @@ fn break_parent_cycles(parent_of: &mut [Option<usize>]) {
     }
 }
 
+/// Resolves each node's parent: the nearest `native_path` ancestor prefix first, then the
+/// `Node.parent` id fallback. Maps hold the first index for each path / non-empty id.
+/// Cycles are not broken here; callers run `break_parent_cycles`.
+fn compute_parent_of(
+    nodes: &[Node],
+    by_path: &HashMap<Vec<u32>, usize>,
+    by_non_empty_id: &HashMap<String, usize>,
+) -> Vec<Option<usize>> {
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| {
+            let by_prefix = (1..node.native_path.len()).rev().find_map(|prefix_len| {
+                by_path
+                    .get(&node.native_path[..prefix_len])
+                    .copied()
+                    .filter(|&p| p != idx)
+            });
+            by_prefix.or_else(|| {
+                node.parent
+                    .as_deref()
+                    .and_then(|parent_id| by_non_empty_id.get(parent_id).copied())
+                    .filter(|&p| p != idx)
+            })
+        })
+        .collect()
+}
+
 fn assemble_tree(parent_of: &[Option<usize>]) -> Vec<TreeItem> {
     let mut children_map: Vec<Vec<usize>> = vec![Vec::new(); parent_of.len()];
     let mut roots = Vec::new();
@@ -216,39 +244,18 @@ fn assemble_tree(parent_of: &[Option<usize>]) -> Vec<TreeItem> {
 /// Builds a hierarchical accessibility tree from `Node.native_path` (with `Node.parent`
 /// fallback when `native_path` has no matching ancestor prefix).
 pub fn build_tree(nodes: &[Node]) -> Vec<TreeItem> {
-    let mut by_path: BTreeMap<&[u32], usize> = BTreeMap::new();
-    let mut by_id: HashMap<&str, usize> = HashMap::new();
+    let mut by_path: HashMap<Vec<u32>, usize> = HashMap::with_capacity(nodes.len());
+    let mut by_id: HashMap<String, usize> = HashMap::with_capacity(nodes.len());
     for (idx, node) in nodes.iter().enumerate() {
         if !node.native_path.is_empty() {
-            by_path.entry(node.native_path.as_slice()).or_insert(idx);
+            by_path.entry(node.native_path.clone()).or_insert(idx);
         }
         if !node.id.is_empty() {
-            by_id.entry(node.id.as_str()).or_insert(idx);
+            by_id.entry(node.id.clone()).or_insert(idx);
         }
     }
 
-    let mut parent_of: Vec<Option<usize>> = vec![None; nodes.len()];
-    for (idx, node) in nodes.iter().enumerate() {
-        let mut found = None;
-        if node.native_path.len() > 1 {
-            for prefix_len in (1..node.native_path.len()).rev() {
-                if let Some(&p) = by_path.get(&node.native_path[..prefix_len])
-                    && p != idx
-                {
-                    found = Some(p);
-                    break;
-                }
-            }
-        }
-        if found.is_none()
-            && let Some(parent_id) = node.parent.as_deref()
-            && let Some(&p) = by_id.get(parent_id)
-            && p != idx
-        {
-            found = Some(p);
-        }
-        parent_of[idx] = found;
-    }
+    let mut parent_of = compute_parent_of(nodes, &by_path, &by_id);
 
     // Break any accidental cycles (e.g. malformed parent IDs) so recursion terminates.
     break_parent_cycles(&mut parent_of);
@@ -442,8 +449,7 @@ impl ObservedFrameEntry {
             if !node.id.is_empty() && !by_non_empty_id.contains_key(node.id.as_str()) {
                 by_non_empty_id.insert(node.id.clone(), idx);
             }
-            if let Some(&first_idx) = node_index_by_id.get(node.id.as_str()) {
-                let _ = first_idx;
+            if node_index_by_id.contains_key(node.id.as_str()) {
                 duplicate_node_indices
                     .entry(node.id.clone())
                     .or_default()
@@ -453,29 +459,7 @@ impl ObservedFrameEntry {
             }
         }
 
-        let mut parent_of: Vec<Option<usize>> = vec![None; nodes.len()];
-        for (idx, node) in nodes.iter().enumerate() {
-            let mut found = None;
-            if node.native_path.len() > 1 {
-                for prefix_len in (1..node.native_path.len()).rev() {
-                    if let Some(&p) = by_path.get(&node.native_path[..prefix_len])
-                        && p != idx
-                    {
-                        found = Some(p);
-                        break;
-                    }
-                }
-            }
-            if found.is_none()
-                && let Some(parent_id) = node.parent.as_deref()
-                && let Some(&p) = by_non_empty_id.get(parent_id)
-                && p != idx
-            {
-                found = Some(p);
-            }
-            parent_of[idx] = found;
-        }
-
+        let mut parent_of = compute_parent_of(nodes, &by_path, &by_non_empty_id);
         break_parent_cycles(&mut parent_of);
         let full_tree = assemble_tree(&parent_of);
         let overlay_ready = has_overlay_geometry(&observation);
@@ -608,60 +592,6 @@ impl ObservedFrameCache {
             Some(entry) => entry.parent_ancestor_name(nodes, node_index),
             None => parent_ancestor_name(nodes, node_index),
         }
-    }
-
-    pub fn visible_tree(&mut self, observation: &Arc<Observation>, query: &str) -> &[TreeItem] {
-        self.ensure(observation);
-        let entry = self.entry.as_mut().expect("cache entry ensured");
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return &entry.full_tree;
-        }
-        let query_lower = trimmed.to_lowercase();
-        let needs_rebuild = entry.filtered_cache.as_ref().is_none_or(|cached| {
-            cached.observation_id != entry.observation_id || cached.query_lower != query_lower
-        });
-        if needs_rebuild {
-            let items = filter_tree_normalized(&entry.full_tree, &observation.nodes, &query_lower);
-            entry.filtered_cache = Some(FilteredTreeCache {
-                observation_id: entry.observation_id.clone(),
-                query_lower,
-                items,
-            });
-            self.filter_builds += 1;
-        }
-        entry
-            .filtered_cache
-            .as_ref()
-            .map_or(entry.full_tree.as_slice(), |cached| cached.items.as_slice())
-    }
-
-    pub fn picked_ancestors(
-        &mut self,
-        observation: &Arc<Observation>,
-        picked_node_id: Option<&str>,
-    ) -> &HashSet<usize> {
-        self.ensure(observation);
-        let Some(picked_id) = picked_node_id else {
-            return &self.empty_ancestors;
-        };
-        let entry = self.entry.as_mut().expect("cache entry ensured");
-        let needs_rebuild = entry.picked_ancestors_cache.as_ref().is_none_or(|cached| {
-            cached.observation_id != entry.observation_id || cached.picked_node_id != picked_id
-        });
-        if needs_rebuild {
-            let ancestors = entry.compute_picked_ancestors(picked_id);
-            entry.picked_ancestors_cache = Some(PickedAncestorsCache {
-                observation_id: entry.observation_id.clone(),
-                picked_node_id: picked_id.to_owned(),
-                ancestors,
-            });
-            self.picked_ancestor_builds += 1;
-        }
-        entry
-            .picked_ancestors_cache
-            .as_ref()
-            .map_or(&self.empty_ancestors, |cached| &cached.ancestors)
     }
 
     pub fn tree_view(
@@ -1157,6 +1087,60 @@ mod tests {
         assert!(ancestors_snapshot.contains(&4));
         assert!(!ancestors_snapshot.contains(&5));
         assert!(!ancestors_snapshot.contains(&6));
+    }
+
+    #[test]
+    fn frame_cache_matches_uncached_tree_and_ancestors_with_duplicates_cycles_and_fallback() {
+        let mut nodes = vec![
+            sample_node("root", "window", "Main", vec![0], None),
+            sample_node("dup", "button", "First", vec![0, 0], None),
+            sample_node("dup", "button", "Second", vec![0, 1], None),
+            sample_node("fallback-child", "button", "Via Parent", vec![], None),
+            sample_node("cycle-a", "group", "", vec![], None),
+            sample_node("cycle-b", "group", "", vec![], None),
+            sample_node("self-parent", "group", "Self", vec![], None),
+            sample_node("dup-child", "button", "Child", vec![], None),
+        ];
+        nodes[3].parent = Some("dup".into());
+        nodes[4].parent = Some("cycle-b".into());
+        nodes[5].parent = Some("cycle-a".into());
+        nodes[6].parent = Some("self-parent".into());
+        nodes[7].parent = Some("dup".into());
+
+        let obs = sample_observation("obs-parity", nodes);
+        let mut cache = ObservedFrameCache::new();
+        let expected_tree = build_tree(&obs.nodes);
+        for target in [
+            "root",
+            "dup",
+            "cycle-a",
+            "cycle-b",
+            "self-parent",
+            "missing",
+        ] {
+            let (tree, ancestors) = cache.tree_view(&obs, "", Some(target));
+            assert_eq!(tree, expected_tree.as_slice(), "tree mismatch for {target}");
+            let ancestors = ancestors.clone();
+            fn walk(items: &[TreeItem], nodes: &[Node], target: &str, got: &HashSet<usize>) {
+                for item in items {
+                    assert_eq!(
+                        got.contains(&item.node_index),
+                        tree_contains_node_id(item, nodes, target),
+                        "ancestor mismatch at {} for {target}",
+                        item.node_index
+                    );
+                    walk(&item.children, nodes, target, got);
+                }
+            }
+            walk(&expected_tree, &obs.nodes, target, &ancestors);
+        }
+        for idx in 0..=obs.nodes.len() {
+            assert_eq!(
+                cache.parent_ancestor_name(&obs.nodes, idx),
+                parent_ancestor_name(&obs.nodes, idx),
+                "parent_ancestor_name mismatch at {idx}"
+            );
+        }
     }
 
     fn build_2000_node_observation() -> Arc<Observation> {
