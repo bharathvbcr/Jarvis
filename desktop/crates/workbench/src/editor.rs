@@ -1446,6 +1446,11 @@ mod tests {
             .with_size(egui::vec2(1280.0, 2400.0))
             .build_ui_state(
                 |ui, state| {
+                    // Combo popups scroll past `combo_height` (200 px by default). Options such as
+                    // "branch" and "conclude" in the 10-entry "Step kind" list then sit outside the
+                    // popup's clip rect, so a pointer click on them dismisses the popup without
+                    // selecting. Keep the whole list visible so the helper clicks what it targets.
+                    ui.spacing_mut().combo_height = 600.0;
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         let changed = state.doc.ui(ui, &mut state.open_anchor_studio);
                         state.last_changed = changed;
@@ -2125,6 +2130,7 @@ mod tests {
         assert!(take_changed(&mut harness));
 
         select_combo_option(&mut harness, "Step kind", "branch");
+        assert_eq!(harness.state().doc.steps[1].kind, "branch");
         assert!(take_changed(&mut harness));
 
         set_tracked_text(&mut harness, "Next step (empty = sequential)", "type_in");
