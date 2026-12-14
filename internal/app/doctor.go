@@ -3,6 +3,7 @@ package app
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -183,109 +184,161 @@ func brokerProbeRemediation(d Diagnostic) string {
 	}
 }
 
-func checkAccessibility(platform string, probe brokerProbePayload, probeOK bool) DiagnosticCheck {
+type permissionPlatformRule struct {
+	readyStates      []string
+	passDetail       string
+	passFormat       string
+	warnState        string
+	warnDetail       string
+	failDefault      string
+	failDefaultState string
+	failFormat       string
+}
+
+type permissionCheckSpec struct {
+	id              string
+	label           string
+	probeFailDetail string
+	remediation     func(platform string) string
+	platforms       map[string]permissionPlatformRule
+	fallback        permissionPlatformRule
+}
+
+var (
+	macOSReadyStates   = []string{"granted"}
+	defaultReadyStates = []string{"granted", "enabled", "available"}
+
+	accessibilityCheckSpec = permissionCheckSpec{
+		id:              "accessibility",
+		label:           "Accessibility",
+		probeFailDetail: "Accessibility status could not be checked because the broker probe failed.",
+		remediation:     accessibilityRemediation,
+		platforms: map[string]permissionPlatformRule{
+			"darwin": {
+				readyStates:      macOSReadyStates,
+				passDetail:       "macOS Accessibility permission is granted.",
+				failDefault:      "macOS Accessibility permission is denied.",
+				failDefaultState: "denied",
+				failFormat:       "macOS Accessibility permission state is %q.",
+			},
+			"linux": {
+				readyStates: defaultReadyStates,
+				passDetail:  "AT-SPI desktop accessibility is enabled.",
+				failDefault: "AT-SPI desktop accessibility is unavailable.",
+				failFormat:  "AT-SPI desktop accessibility is %s.",
+			},
+			"windows": {
+				readyStates: defaultReadyStates,
+				passDetail:  "Windows UI Automation accessibility is available.",
+				failDefault: "Windows UI Automation accessibility is unavailable.",
+				failFormat:  "Windows UI Automation state is %s.",
+			},
+		},
+		fallback: permissionPlatformRule{
+			readyStates: defaultReadyStates,
+			passFormat:  "Accessibility is %s.",
+			failDefault: "Accessibility permission or service is unavailable.",
+			failFormat:  "Accessibility state is %s.",
+		},
+	}
+
+	screenCaptureCheckSpec = permissionCheckSpec{
+		id:              "screen_capture",
+		label:           "Screen capture",
+		probeFailDetail: "Screen capture status could not be checked because the broker probe failed.",
+		remediation:     screenCaptureRemediation,
+		platforms: map[string]permissionPlatformRule{
+			"darwin": {
+				readyStates:      macOSReadyStates,
+				passDetail:       "macOS Screen Recording permission is granted.",
+				failDefault:      "macOS Screen Recording permission is denied.",
+				failDefaultState: "denied",
+				failFormat:       "macOS Screen Recording permission state is %q.",
+			},
+			"linux": {
+				readyStates: defaultReadyStates,
+				passDetail:  "X11 window capture is available.",
+				failDefault: "X11 window capture is unavailable.",
+				failFormat:  "X11 window capture state is %s.",
+			},
+			"windows": {
+				readyStates: defaultReadyStates,
+				passDetail:  "Windows screen capture is available.",
+				warnState:   "not_tested",
+				warnDetail:  "Windows GDI window capture is present but not yet qualified.",
+				failDefault: "Windows screen capture is unavailable.",
+				failFormat:  "Windows screen capture state is %s.",
+			},
+		},
+		fallback: permissionPlatformRule{
+			readyStates: defaultReadyStates,
+			passFormat:  "Screen capture is %s.",
+			failDefault: "Screen capture is unavailable.",
+			failFormat:  "Screen capture state is %s.",
+		},
+	}
+)
+
+func evaluatePermissionCheck(spec permissionCheckSpec, platform, rawState string, probeOK bool) DiagnosticCheck {
 	plat := normalizedPlatform(platform)
 	if !probeOK {
 		return DiagnosticCheck{
-			ID:          "accessibility",
-			Label:       "Accessibility",
+			ID:          spec.id,
+			Label:       spec.label,
 			Scope:       DiagnosticScopeCore,
 			Status:      DiagnosticStatusFail,
-			Detail:      "Accessibility status could not be checked because the broker probe failed.",
-			Remediation: accessibilityRemediation(plat),
+			Detail:      spec.probeFailDetail,
+			Remediation: spec.remediation(plat),
 		}
 	}
-	state := strings.ToLower(strings.TrimSpace(probe.Accessibility.State))
-	switch plat {
-	case "darwin":
-		if state == "granted" {
-			return DiagnosticCheck{
-				ID:     "accessibility",
-				Label:  "Accessibility",
-				Scope:  DiagnosticScopeCore,
-				Status: DiagnosticStatusPass,
-				Detail: "macOS Accessibility permission is granted.",
-			}
-		}
-		detail := "macOS Accessibility permission is denied."
-		if state != "" && state != "denied" {
-			detail = fmt.Sprintf("macOS Accessibility permission state is %q.", state)
+
+	state := strings.ToLower(strings.TrimSpace(rawState))
+	rule, ok := spec.platforms[plat]
+	if !ok {
+		rule = spec.fallback
+	}
+
+	if slices.Contains(rule.readyStates, state) {
+		detail := rule.passDetail
+		if rule.passFormat != "" {
+			detail = fmt.Sprintf(rule.passFormat, state)
 		}
 		return DiagnosticCheck{
-			ID:          "accessibility",
-			Label:       "Accessibility",
-			Scope:       DiagnosticScopeCore,
-			Status:      DiagnosticStatusFail,
-			Detail:      detail,
-			Remediation: accessibilityRemediation(plat),
-		}
-	case "linux":
-		if state == "enabled" || state == "granted" || state == "available" {
-			return DiagnosticCheck{
-				ID:     "accessibility",
-				Label:  "Accessibility",
-				Scope:  DiagnosticScopeCore,
-				Status: DiagnosticStatusPass,
-				Detail: "AT-SPI desktop accessibility is enabled.",
-			}
-		}
-		detail := "AT-SPI desktop accessibility is unavailable."
-		if state != "" {
-			detail = fmt.Sprintf("AT-SPI desktop accessibility is %s.", state)
-		}
-		return DiagnosticCheck{
-			ID:          "accessibility",
-			Label:       "Accessibility",
-			Scope:       DiagnosticScopeCore,
-			Status:      DiagnosticStatusFail,
-			Detail:      detail,
-			Remediation: accessibilityRemediation(plat),
-		}
-	case "windows":
-		if state == "available" || state == "granted" || state == "enabled" {
-			return DiagnosticCheck{
-				ID:     "accessibility",
-				Label:  "Accessibility",
-				Scope:  DiagnosticScopeCore,
-				Status: DiagnosticStatusPass,
-				Detail: "Windows UI Automation accessibility is available.",
-			}
-		}
-		detail := "Windows UI Automation accessibility is unavailable."
-		if state != "" {
-			detail = fmt.Sprintf("Windows UI Automation state is %s.", state)
-		}
-		return DiagnosticCheck{
-			ID:          "accessibility",
-			Label:       "Accessibility",
-			Scope:       DiagnosticScopeCore,
-			Status:      DiagnosticStatusFail,
-			Detail:      detail,
-			Remediation: accessibilityRemediation(plat),
-		}
-	default:
-		if state == "granted" || state == "enabled" || state == "available" {
-			return DiagnosticCheck{
-				ID:     "accessibility",
-				Label:  "Accessibility",
-				Scope:  DiagnosticScopeCore,
-				Status: DiagnosticStatusPass,
-				Detail: fmt.Sprintf("Accessibility is %s.", state),
-			}
-		}
-		detail := "Accessibility permission or service is unavailable."
-		if state != "" {
-			detail = fmt.Sprintf("Accessibility state is %s.", state)
-		}
-		return DiagnosticCheck{
-			ID:          "accessibility",
-			Label:       "Accessibility",
-			Scope:       DiagnosticScopeCore,
-			Status:      DiagnosticStatusFail,
-			Detail:      detail,
-			Remediation: accessibilityRemediation(plat),
+			ID:     spec.id,
+			Label:  spec.label,
+			Scope:  DiagnosticScopeCore,
+			Status: DiagnosticStatusPass,
+			Detail: detail,
 		}
 	}
+
+	if rule.warnState != "" && state == rule.warnState {
+		return DiagnosticCheck{
+			ID:          spec.id,
+			Label:       spec.label,
+			Scope:       DiagnosticScopeCore,
+			Status:      DiagnosticStatusWarn,
+			Detail:      rule.warnDetail,
+			Remediation: spec.remediation(plat),
+		}
+	}
+
+	detail := rule.failDefault
+	if state != "" && state != rule.failDefaultState {
+		detail = fmt.Sprintf(rule.failFormat, state)
+	}
+	return DiagnosticCheck{
+		ID:          spec.id,
+		Label:       spec.label,
+		Scope:       DiagnosticScopeCore,
+		Status:      DiagnosticStatusFail,
+		Detail:      detail,
+		Remediation: spec.remediation(plat),
+	}
+}
+
+func checkAccessibility(platform string, probe brokerProbePayload, probeOK bool) DiagnosticCheck {
+	return evaluatePermissionCheck(accessibilityCheckSpec, platform, probe.Accessibility.State, probeOK)
 }
 
 func accessibilityRemediation(platform string) string {
@@ -302,118 +355,7 @@ func accessibilityRemediation(platform string) string {
 }
 
 func checkScreenCapture(platform string, probe brokerProbePayload, probeOK bool) DiagnosticCheck {
-	plat := normalizedPlatform(platform)
-	if !probeOK {
-		return DiagnosticCheck{
-			ID:          "screen_capture",
-			Label:       "Screen capture",
-			Scope:       DiagnosticScopeCore,
-			Status:      DiagnosticStatusFail,
-			Detail:      "Screen capture status could not be checked because the broker probe failed.",
-			Remediation: screenCaptureRemediation(plat),
-		}
-	}
-	state := strings.ToLower(strings.TrimSpace(probe.ScreenCapture.State))
-	switch plat {
-	case "darwin":
-		if state == "granted" {
-			return DiagnosticCheck{
-				ID:     "screen_capture",
-				Label:  "Screen capture",
-				Scope:  DiagnosticScopeCore,
-				Status: DiagnosticStatusPass,
-				Detail: "macOS Screen Recording permission is granted.",
-			}
-		}
-		detail := "macOS Screen Recording permission is denied."
-		if state != "" && state != "denied" {
-			detail = fmt.Sprintf("macOS Screen Recording permission state is %q.", state)
-		}
-		return DiagnosticCheck{
-			ID:          "screen_capture",
-			Label:       "Screen capture",
-			Scope:       DiagnosticScopeCore,
-			Status:      DiagnosticStatusFail,
-			Detail:      detail,
-			Remediation: screenCaptureRemediation(plat),
-		}
-	case "linux":
-		if state == "available" || state == "granted" || state == "enabled" {
-			return DiagnosticCheck{
-				ID:     "screen_capture",
-				Label:  "Screen capture",
-				Scope:  DiagnosticScopeCore,
-				Status: DiagnosticStatusPass,
-				Detail: "X11 window capture is available.",
-			}
-		}
-		detail := "X11 window capture is unavailable."
-		if state != "" {
-			detail = fmt.Sprintf("X11 window capture state is %s.", state)
-		}
-		return DiagnosticCheck{
-			ID:          "screen_capture",
-			Label:       "Screen capture",
-			Scope:       DiagnosticScopeCore,
-			Status:      DiagnosticStatusFail,
-			Detail:      detail,
-			Remediation: screenCaptureRemediation(plat),
-		}
-	case "windows":
-		if state == "available" || state == "granted" || state == "enabled" {
-			return DiagnosticCheck{
-				ID:     "screen_capture",
-				Label:  "Screen capture",
-				Scope:  DiagnosticScopeCore,
-				Status: DiagnosticStatusPass,
-				Detail: "Windows screen capture is available.",
-			}
-		}
-		if state == "not_tested" {
-			return DiagnosticCheck{
-				ID:          "screen_capture",
-				Label:       "Screen capture",
-				Scope:       DiagnosticScopeCore,
-				Status:      DiagnosticStatusWarn,
-				Detail:      "Windows GDI window capture is present but not yet qualified.",
-				Remediation: screenCaptureRemediation(plat),
-			}
-		}
-		detail := "Windows screen capture is unavailable."
-		if state != "" {
-			detail = fmt.Sprintf("Windows screen capture state is %s.", state)
-		}
-		return DiagnosticCheck{
-			ID:          "screen_capture",
-			Label:       "Screen capture",
-			Scope:       DiagnosticScopeCore,
-			Status:      DiagnosticStatusFail,
-			Detail:      detail,
-			Remediation: screenCaptureRemediation(plat),
-		}
-	default:
-		if state == "granted" || state == "available" || state == "enabled" {
-			return DiagnosticCheck{
-				ID:     "screen_capture",
-				Label:  "Screen capture",
-				Scope:  DiagnosticScopeCore,
-				Status: DiagnosticStatusPass,
-				Detail: fmt.Sprintf("Screen capture is %s.", state),
-			}
-		}
-		detail := "Screen capture is unavailable."
-		if state != "" {
-			detail = fmt.Sprintf("Screen capture state is %s.", state)
-		}
-		return DiagnosticCheck{
-			ID:          "screen_capture",
-			Label:       "Screen capture",
-			Scope:       DiagnosticScopeCore,
-			Status:      DiagnosticStatusFail,
-			Detail:      detail,
-			Remediation: screenCaptureRemediation(plat),
-		}
-	}
+	return evaluatePermissionCheck(screenCaptureCheckSpec, platform, probe.ScreenCapture.State, probeOK)
 }
 
 func screenCaptureRemediation(platform string) string {

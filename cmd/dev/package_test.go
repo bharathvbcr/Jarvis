@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -729,5 +731,46 @@ func TestWriteBuildVerificationRecordsPinsAndFileDigests(t *testing.T) {
 		if f.SHA256 != hex.EncodeToString(sum[:]) || f.Bytes != int64(len(data)) {
 			t.Errorf("digest mismatch for %s: got %+v", f.Path, f)
 		}
+	}
+
+	shaPath := outPath + ".sha256"
+	gotSHA, err := os.ReadFile(shaPath)
+	if err != nil {
+		t.Fatalf("detached manifest checksum missing: %v", err)
+	}
+	wantSum := sha256.Sum256(raw)
+	wantSHALine := fmt.Sprintf("%s  %s\n", hex.EncodeToString(wantSum[:]), filepath.Base(outPath))
+	if string(gotSHA) != wantSHALine {
+		t.Errorf("detached manifest checksum = %q, want %q", string(gotSHA), wantSHALine)
+	}
+
+	// Local reruns overwrite both the manifest and its detached checksum cleanly.
+	if err := writeBuildVerification(ctx, root, "build/upstream", "v0.3.1", ""); err != nil {
+		t.Fatalf("rerun writeBuildVerification failed: %v", err)
+	}
+	rerunRaw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("rerun manifest missing: %v", err)
+	}
+	rerunSHA, err := os.ReadFile(shaPath)
+	if err != nil {
+		t.Fatalf("rerun detached manifest checksum missing: %v", err)
+	}
+	rerunSum := sha256.Sum256(rerunRaw)
+	wantRerunSHALine := fmt.Sprintf("%s  %s\n", hex.EncodeToString(rerunSum[:]), filepath.Base(outPath))
+	if string(rerunSHA) != wantRerunSHALine {
+		t.Errorf("rerun detached manifest checksum = %q, want %q", string(rerunSHA), wantRerunSHALine)
+	}
+
+	// Unversioned invocations do not emit a detached .sha256 file.
+	unversionedOut := filepath.Join(root, "build", "unversioned-verification.json")
+	if err := writeBuildVerification(ctx, root, "build/upstream", "", unversionedOut); err != nil {
+		t.Fatalf("unversioned writeBuildVerification failed: %v", err)
+	}
+	if _, err := os.Stat(unversionedOut); err != nil {
+		t.Fatalf("unversioned manifest missing: %v", err)
+	}
+	if _, err := os.Stat(unversionedOut + ".sha256"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected no detached checksum when version is empty, stat err = %v", err)
 	}
 }
