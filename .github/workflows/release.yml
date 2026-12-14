@@ -134,6 +134,7 @@ jobs:
             build/jarvis-${{ env.RELEASE_VERSION }}-${{ env.BUILD_GOOS }}-${{ env.BUILD_GOARCH }}.zip
             build/jarvis-${{ env.RELEASE_VERSION }}-${{ env.BUILD_GOOS }}-${{ env.BUILD_GOARCH }}.zip.sha256
             build/build-verification-${{ env.BUILD_GOOS }}-${{ env.BUILD_GOARCH }}.json
+            build/build-verification-${{ env.BUILD_GOOS }}-${{ env.BUILD_GOARCH }}.json.sha256
           if-no-files-found: error
           retention-days: 5
 
@@ -168,12 +169,17 @@ jobs:
         working-directory: dist
         run: |
           shopt -s nullglob
-          sha_files=(*.zip.sha256)
-          if (( ${#sha_files[@]} == 0 )); then
+          zip_sha_files=(*.zip.sha256)
+          manifest_sha_files=(build-verification-*.json.sha256)
+          if (( ${#zip_sha_files[@]} == 0 )); then
             echo "No .zip.sha256 files found in dist/" >&2
             exit 1
           fi
-          LC_ALL=C sort -k2,2 "${sha_files[@]}" > SHA256SUMS
+          if (( ${#manifest_sha_files[@]} == 0 )); then
+            echo "No build-verification-*.json.sha256 files found in dist/" >&2
+            exit 1
+          fi
+          LC_ALL=C sort -k2,2 "${zip_sha_files[@]}" "${manifest_sha_files[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
@@ -183,6 +189,7 @@ jobs:
         with:
           subject-path: |
             dist/*.zip
+            dist/build-verification-*.json
             dist/SHA256SUMS
 
       - name: Publish GitHub Release
