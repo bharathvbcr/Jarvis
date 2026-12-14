@@ -163,3 +163,196 @@ func TestFinalizeDiagnosticBrokerFailureAndBackwardCompatJSON(t *testing.T) {
 		}
 	}
 }
+
+func TestPermissionChecksWindowsAndFallbackPlatforms(t *testing.T) {
+	tests := []struct {
+		name              string
+		platform          string
+		probeOK           bool
+		accessibility     string
+		screenCapture     string
+		wantAXStatus      string
+		wantAXDetail      string
+		wantAXRemediation string
+		wantSCStatus      string
+		wantSCDetail      string
+		wantSCRemediation string
+	}{
+		{
+			name:          "windows ready states",
+			platform:      "windows",
+			probeOK:       true,
+			accessibility: " available ",
+			screenCapture: "GRANTED",
+			wantAXStatus:  DiagnosticStatusPass,
+			wantAXDetail:  "Windows UI Automation accessibility is available.",
+			wantSCStatus:  DiagnosticStatusPass,
+			wantSCDetail:  "Windows screen capture is available.",
+		},
+		{
+			name:              "windows screen capture not_tested warns while accessibility fails",
+			platform:          "Windows",
+			probeOK:           true,
+			accessibility:     "not_tested",
+			screenCapture:     " not_tested ",
+			wantAXStatus:      DiagnosticStatusFail,
+			wantAXDetail:      "Windows UI Automation state is not_tested.",
+			wantAXRemediation: accessibilityRemediation("windows"),
+			wantSCStatus:      DiagnosticStatusWarn,
+			wantSCDetail:      "Windows GDI window capture is present but not yet qualified.",
+			wantSCRemediation: screenCaptureRemediation("windows"),
+		},
+		{
+			name:              "windows empty states use default unavailable detail",
+			platform:          "windows",
+			probeOK:           true,
+			accessibility:     "",
+			screenCapture:     "   ",
+			wantAXStatus:      DiagnosticStatusFail,
+			wantAXDetail:      "Windows UI Automation accessibility is unavailable.",
+			wantAXRemediation: accessibilityRemediation("windows"),
+			wantSCStatus:      DiagnosticStatusFail,
+			wantSCDetail:      "Windows screen capture is unavailable.",
+			wantSCRemediation: screenCaptureRemediation("windows"),
+		},
+		{
+			name:              "windows non-empty failure states format detail",
+			platform:          "windows",
+			probeOK:           true,
+			accessibility:     "blocked",
+			screenCapture:     "denied",
+			wantAXStatus:      DiagnosticStatusFail,
+			wantAXDetail:      "Windows UI Automation state is blocked.",
+			wantAXRemediation: accessibilityRemediation("windows"),
+			wantSCStatus:      DiagnosticStatusFail,
+			wantSCDetail:      "Windows screen capture state is denied.",
+			wantSCRemediation: screenCaptureRemediation("windows"),
+		},
+		{
+			name:              "windows broker probe failure",
+			platform:          "windows",
+			probeOK:           false,
+			accessibility:     "available",
+			screenCapture:     "available",
+			wantAXStatus:      DiagnosticStatusFail,
+			wantAXDetail:      "Accessibility status could not be checked because the broker probe failed.",
+			wantAXRemediation: accessibilityRemediation("windows"),
+			wantSCStatus:      DiagnosticStatusFail,
+			wantSCDetail:      "Screen capture status could not be checked because the broker probe failed.",
+			wantSCRemediation: screenCaptureRemediation("windows"),
+		},
+		{
+			name:          "unknown platform ready states format dynamic detail",
+			platform:      "freebsd",
+			probeOK:       true,
+			accessibility: "enabled",
+			screenCapture: "available",
+			wantAXStatus:  DiagnosticStatusPass,
+			wantAXDetail:  "Accessibility is enabled.",
+			wantSCStatus:  DiagnosticStatusPass,
+			wantSCDetail:  "Screen capture is available.",
+		},
+		{
+			name:              "unknown platform empty states use default unavailable detail",
+			platform:          "freebsd",
+			probeOK:           true,
+			accessibility:     "",
+			screenCapture:     "",
+			wantAXStatus:      DiagnosticStatusFail,
+			wantAXDetail:      "Accessibility permission or service is unavailable.",
+			wantAXRemediation: accessibilityRemediation("freebsd"),
+			wantSCStatus:      DiagnosticStatusFail,
+			wantSCDetail:      "Screen capture is unavailable.",
+			wantSCRemediation: screenCaptureRemediation("freebsd"),
+		},
+		{
+			name:              "unknown platform non-empty failure states format detail",
+			platform:          "plan9",
+			probeOK:           true,
+			accessibility:     "restricted",
+			screenCapture:     "unsupported",
+			wantAXStatus:      DiagnosticStatusFail,
+			wantAXDetail:      "Accessibility state is restricted.",
+			wantAXRemediation: accessibilityRemediation("plan9"),
+			wantSCStatus:      DiagnosticStatusFail,
+			wantSCDetail:      "Screen capture state is unsupported.",
+			wantSCRemediation: screenCaptureRemediation("plan9"),
+		},
+		{
+			name:              "macos accepts only granted and quotes other failure states",
+			platform:          "macos",
+			probeOK:           true,
+			accessibility:     "enabled",
+			screenCapture:     "available",
+			wantAXStatus:      DiagnosticStatusFail,
+			wantAXDetail:      `macOS Accessibility permission state is "enabled".`,
+			wantAXRemediation: accessibilityRemediation("darwin"),
+			wantSCStatus:      DiagnosticStatusFail,
+			wantSCDetail:      `macOS Screen Recording permission state is "available".`,
+			wantSCRemediation: screenCaptureRemediation("darwin"),
+		},
+		{
+			name:              "linux non-empty failure states preserve distinct detail formats",
+			platform:          "linux",
+			probeOK:           true,
+			accessibility:     "disabled",
+			screenCapture:     "wayland",
+			wantAXStatus:      DiagnosticStatusFail,
+			wantAXDetail:      "AT-SPI desktop accessibility is disabled.",
+			wantAXRemediation: accessibilityRemediation("linux"),
+			wantSCStatus:      DiagnosticStatusFail,
+			wantSCDetail:      "X11 window capture state is wayland.",
+			wantSCRemediation: screenCaptureRemediation("linux"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var probe brokerProbePayload
+			probe.Accessibility.State = tc.accessibility
+			probe.ScreenCapture.State = tc.screenCapture
+
+			ax := checkAccessibility(tc.platform, probe, tc.probeOK)
+			if ax.ID != "accessibility" || ax.Label != "Accessibility" || ax.Scope != DiagnosticScopeCore {
+				t.Fatalf("unexpected accessibility metadata: %+v", ax)
+			}
+			if ax.Status != tc.wantAXStatus || ax.Detail != tc.wantAXDetail || ax.Remediation != tc.wantAXRemediation {
+				t.Errorf("checkAccessibility(%q, %q, %v) = %+v, want status=%q detail=%q remediation=%q",
+					tc.platform, tc.accessibility, tc.probeOK, ax, tc.wantAXStatus, tc.wantAXDetail, tc.wantAXRemediation)
+			}
+
+			sc := checkScreenCapture(tc.platform, probe, tc.probeOK)
+			if sc.ID != "screen_capture" || sc.Label != "Screen capture" || sc.Scope != DiagnosticScopeCore {
+				t.Fatalf("unexpected screen_capture metadata: %+v", sc)
+			}
+			if sc.Status != tc.wantSCStatus || sc.Detail != tc.wantSCDetail || sc.Remediation != tc.wantSCRemediation {
+				t.Errorf("checkScreenCapture(%q, %q, %v) = %+v, want status=%q detail=%q remediation=%q",
+					tc.platform, tc.screenCapture, tc.probeOK, sc, tc.wantSCStatus, tc.wantSCDetail, tc.wantSCRemediation)
+			}
+		})
+	}
+}
+
+func TestFinalizeDiagnosticWindowsNotTestedScreenCaptureStaysReady(t *testing.T) {
+	d := finalizeDiagnostic(Diagnostic{
+		Platform:         "windows",
+		Architecture:     "amd64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "not_linked",
+		GeminiConfigured: false,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"windows","accessibility":{"state":"available"},"screen_capture":{"state":"not_tested"}}`),
+		Qualification:    "not_tested",
+	})
+
+	if !d.Ready {
+		t.Fatalf("expected Ready=true when Windows screen_capture is warn (not_tested), got checks=%+v", d.Checks)
+	}
+	ax := checkByID(t, d.Checks, "accessibility")
+	if ax.Status != DiagnosticStatusPass {
+		t.Fatalf("accessibility = %+v, want pass", ax)
+	}
+	sc := checkByID(t, d.Checks, "screen_capture")
+	if sc.Status != DiagnosticStatusWarn || sc.Detail != "Windows GDI window capture is present but not yet qualified." {
+		t.Fatalf("screen_capture = %+v, want warn with Windows GDI detail", sc)
+	}
+}
