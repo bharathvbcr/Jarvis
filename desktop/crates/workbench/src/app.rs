@@ -11,9 +11,8 @@ use crate::model::{
     revision_diff,
 };
 use crate::picker::{
-    TreeItem, build_tree, filter_tree, has_overlay_geometry, hit_test_pixel, node_pixel_box,
-    parent_ancestor_name, pixel_box_to_screen_rect, screen_pos_to_pixel, suggest_target_key,
-    tree_contains_node_id,
+    ObservedFrameCache, TreeItem, hit_test_pixel, node_pixel_box, pixel_box_to_screen_rect,
+    screen_pos_to_pixel, suggest_target_key,
 };
 use crate::present::{
     actor_label, job_status_label, op_label, phase_label, platform_label, qualification_label,
@@ -27,7 +26,7 @@ use eframe::egui;
 use jarvis_desktop_ui::editable_text;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -385,7 +384,8 @@ pub struct Workbench {
     tree_search: String,
     human_kind: String,
     human_text: String,
-    displayed_observation: Option<Observation>,
+    displayed_observation: Option<Arc<Observation>>,
+    frame_cache: ObservedFrameCache,
     desired_frame: Option<(String, String)>,
     texture: Option<(String, egui::TextureHandle)>,
     image_error: String,
@@ -493,6 +493,7 @@ impl Workbench {
             human_kind: "press".into(),
             human_text: String::new(),
             displayed_observation: None,
+            frame_cache: ObservedFrameCache::new(),
             desired_frame: None,
             texture: None,
             image_error: String::new(),
@@ -802,6 +803,7 @@ impl Workbench {
         self.selected_node.clear();
         self.human_text.clear();
         self.displayed_observation = None;
+        self.frame_cache.clear();
         self.texture = None;
         self.image_error.clear();
         self.doctor.reset();
@@ -1508,6 +1510,7 @@ impl Workbench {
     fn show_latest_frame(&mut self) {
         self.selected_record = None;
         self.displayed_observation = None;
+        self.frame_cache.clear();
         self.texture = None;
         self.desired_frame = None;
         self.picked_node_id = None;
@@ -1939,7 +1942,7 @@ impl Workbench {
                     self.control_pending = None;
                 }
                 if let Some(o) = &mut snapshot.observation {
-                    o.screenshot.base64.clear();
+                    Arc::make_mut(o).screenshot.base64.clear();
                 }
                 if self
                     .control_pending
@@ -2010,7 +2013,7 @@ impl Workbench {
                     return Ok(());
                 }
                 captured.observation.screenshot.base64.clear();
-                self.displayed_observation = Some(captured.observation);
+                self.displayed_observation = Some(Arc::new(captured.observation));
             }
             "jarvis.doctor" => {
                 self.doctor.set_loaded(Payload::from_value(value));
@@ -4136,6 +4139,7 @@ impl Workbench {
         self.selected_record = None;
         self.texture = None;
         self.displayed_observation = None;
+        self.frame_cache.clear();
         self.desired_frame = None;
         self.evidence.reset();
         self.control_pending = None;
@@ -4622,7 +4626,7 @@ impl Workbench {
                     None
                 }
             })
-            .cloned();
+            .map(Arc::clone);
         if observation.is_none() && loading.is_none() {
             return;
         }
@@ -4654,7 +4658,8 @@ impl Workbench {
             scale_note
         ));
 
-        let overlay_ready = has_overlay_geometry(&observation);
+        self.frame_cache.ensure(&observation);
+        let overlay_ready = self.frame_cache.overlay_ready();
         let mut clicked_node_idx: Option<usize> = None;
         let mut hovered_node_idx: Option<usize> = None;
 
@@ -4699,7 +4704,8 @@ impl Workbench {
 
                 let painter = ui.painter_at(image_rect);
                 if let Some(selected_id) = self.picked_node_id.as_deref()
-                    && let Some(node) = observation.nodes.iter().find(|n| n.id == selected_id)
+                    && let Some(idx) = self.frame_cache.node_index_by_id(selected_id)
+                    && let Some(node) = observation.nodes.get(idx)
                     && let Some(pbox) =
                         node_pixel_box(node, &observation.window, &observation.screenshot)
                     && let Some(rect) =
@@ -4771,10 +4777,12 @@ impl Workbench {
         let picked_index = self
             .picked_node_id
             .as_deref()
-            .and_then(|id| observation.nodes.iter().position(|n| n.id == id));
+            .and_then(|id| self.frame_cache.node_index_by_id(id));
         if let Some(idx) = picked_index {
             let node = &observation.nodes[idx];
-            let ancestor = parent_ancestor_name(&observation.nodes, idx);
+            let ancestor = self
+                .frame_cache
+                .parent_ancestor_name(&observation.nodes, idx);
             ui.group(|ui| {
                 ui.label(format!(
                     "Picked element: {} · role={} · name={}{}{}",
@@ -4834,24 +4842,28 @@ impl Workbench {
                     128,
                     false,
                 );
-                let full_tree = build_tree(&observation.nodes);
-                let visible_tree = filter_tree(&full_tree, &observation.nodes, &self.tree_search);
+                let search_active = !self.tree_search.trim().is_empty();
+                let picked_id = self.picked_node_id.clone();
+                let (visible_tree, picked_ancestors) = self.frame_cache.tree_view(
+                    &observation,
+                    &self.tree_search,
+                    picked_id.as_deref(),
+                );
                 if visible_tree.is_empty() {
                     ui.label("No accessibility nodes match the current filter.");
                 } else {
                     let mut tree_clicked: Option<usize> = None;
-                    let search_active = !self.tree_search.trim().is_empty();
-                    let picked_id = self.picked_node_id.clone();
                     egui::ScrollArea::vertical()
                         .id_salt("a11y-tree")
                         .max_height(260.0)
                         .show(ui, |ui| {
-                            for item in &visible_tree {
+                            for item in visible_tree {
                                 render_tree_item(
                                     ui,
                                     item,
                                     &observation.nodes,
                                     picked_id.as_deref(),
+                                    picked_ancestors,
                                     search_active,
                                     &mut tree_clicked,
                                 );
@@ -5501,6 +5513,7 @@ fn render_tree_item(
     item: &TreeItem,
     nodes: &[Node],
     picked_id: Option<&str>,
+    picked_ancestors: &HashSet<usize>,
     force_open: bool,
     clicked: &mut Option<usize>,
 ) {
@@ -5520,7 +5533,7 @@ fn render_tree_item(
             *clicked = Some(item.node_index);
         }
     } else {
-        let contains_picked = picked_id.is_some_and(|id| tree_contains_node_id(item, nodes, id));
+        let contains_picked = picked_ancestors.contains(&item.node_index);
         let header_id = ui.make_persistent_id(("a11y-node", &node.id, item.node_index));
         let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
             ui.ctx(),
@@ -5538,7 +5551,15 @@ fn render_tree_item(
             })
             .body(|ui| {
                 for child in &item.children {
-                    render_tree_item(ui, child, nodes, picked_id, force_open, clicked);
+                    render_tree_item(
+                        ui,
+                        child,
+                        nodes,
+                        picked_id,
+                        picked_ancestors,
+                        force_open,
+                        clicked,
+                    );
                 }
             });
     }
@@ -6522,6 +6543,7 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::mpsc::{Receiver, SyncSender};
     use std::time::{Duration, Instant};
 
@@ -7027,7 +7049,7 @@ mod tests {
         app.run_id = "run-1".into();
         let mut run = snapshot();
         run.state.phase = "paused".into();
-        run.observation = Some(
+        run.observation = Some(Arc::new(
             serde_json::from_value(json!({
                 "observation_id": "obs-14",
                 "epoch": 3,
@@ -7037,7 +7059,7 @@ mod tests {
                 "screenshot": {"mime_type": "image/png", "base64": "", "width": 320, "height": 240}
             }))
             .unwrap(),
-        );
+        ));
         app.run = Some(run);
         app.anchor_studio = Some(crate::anchor_studio::AnchorStudio::create_new(
             "run-1".into(),
@@ -7263,8 +7285,14 @@ mod tests {
                     .frame_sha256
                     .clear(),
                 4 => run.state.observation.visual.as_mut().unwrap().matched.x = u32::MAX,
-                5 => run.observation.as_mut().unwrap().observation_id = "stale".into(),
-                _ => run.observation.as_mut().unwrap().screenshot.width += 1,
+                5 => {
+                    Arc::make_mut(run.observation.as_mut().unwrap()).observation_id = "stale".into()
+                }
+                _ => {
+                    Arc::make_mut(run.observation.as_mut().unwrap())
+                        .screenshot
+                        .width += 1
+                }
             }
             assert!(run.approval("approve").is_err(), "case {case}");
         }
@@ -8524,7 +8552,7 @@ mod tests {
         app.tab = Tab::Run;
         app.run_id = "run-1".into();
         let mut run = snapshot();
-        run.observation = Some(obs);
+        run.observation = Some(Arc::new(obs));
         app.run = Some(run);
 
         let mut harness = harness(app);
@@ -10836,9 +10864,7 @@ mod tests {
         assert!(harness.query_by_label_contains("lbl-readonly").is_none());
 
         // When no editable controls exist in the capture, Apply stays disabled with a specific explanation.
-        run.observation
-            .as_mut()
-            .unwrap()
+        Arc::make_mut(run.observation.as_mut().unwrap())
             .nodes
             .retain(|n| n.id == "btn-submit");
         harness.state_mut().run = Some(run);
@@ -11267,5 +11293,89 @@ mod tests {
         assert!(pretty.contains("disc-obs-2"));
         assert!(pretty.contains("act-0"));
         assert!(pretty.contains("act-2"));
+    }
+
+    #[test]
+    fn frame_ui_reuses_frame_cache_across_repaints_and_clears_on_resets() {
+        let (mut app, _input, _output) = app();
+        let obs: Observation = serde_json::from_value(json!({
+            "observation_id": "obs-cache-1",
+            "epoch": 2,
+            "complete": true,
+            "window": {
+                "pid": 1,
+                "window_id": 1,
+                "title": "Bank",
+                "foreground": true,
+                "bounds": {"x": 0.0, "y": 0.0, "width": 400.0, "height": 300.0},
+                "scale": 1.0
+            },
+            "nodes": [
+                {
+                    "id": "n-root",
+                    "role": "window",
+                    "name": "Bank Window",
+                    "enabled": true,
+                    "editable": false,
+                    "actions": [],
+                    "native_path": [0],
+                    "bounds": {"x": 0.0, "y": 0.0, "width": 400.0, "height": 300.0}
+                },
+                {
+                    "id": "n-form",
+                    "role": "group",
+                    "name": "Lookup Form",
+                    "enabled": true,
+                    "editable": false,
+                    "actions": [],
+                    "native_path": [0, 0],
+                    "bounds": {"x": 10.0, "y": 10.0, "width": 380.0, "height": 200.0}
+                },
+                {
+                    "id": "n-btn",
+                    "role": "button",
+                    "name": "Export CSV",
+                    "enabled": true,
+                    "editable": false,
+                    "actions": ["press"],
+                    "identifier": "btn-export",
+                    "native_path": [0, 0, 1],
+                    "bounds": {"x": 40.0, "y": 40.0, "width": 120.0, "height": 32.0}
+                }
+            ],
+            "screenshot": {"mime_type": "image/png", "base64": "", "width": 400, "height": 300}
+        }))
+        .unwrap();
+
+        app.tab = Tab::Run;
+        app.run_id = "run-cache".into();
+        let mut run = snapshot();
+        run.observation = Some(Arc::new(obs));
+        app.run = Some(run);
+        app.picked_node_id = Some("n-btn".into());
+
+        let mut harness = harness(app);
+        // Repaint several times with unchanged observation, empty query, and picked node.
+        harness.run_steps(5);
+        assert_eq!(harness.state().frame_cache.tree_build_count(), 1);
+        assert_eq!(harness.state().frame_cache.filter_build_count(), 0);
+        assert_eq!(harness.state().frame_cache.picked_ancestor_build_count(), 1);
+
+        // Changing tree_search rebuilds only the filtered slice, not the base tree or picked ancestors.
+        harness.state_mut().tree_search = "export".into();
+        harness.run_steps(4);
+        assert_eq!(harness.state().frame_cache.tree_build_count(), 1);
+        assert_eq!(harness.state().frame_cache.filter_build_count(), 1);
+        assert_eq!(harness.state().frame_cache.picked_ancestor_build_count(), 1);
+
+        // show_latest_frame clears the frame cache.
+        harness.state_mut().show_latest_frame();
+        assert!(harness.state().frame_cache.is_empty());
+
+        // Repainting repopulates the cache, and select_run_in_place clears it again.
+        harness.run_steps(2);
+        assert_eq!(harness.state().frame_cache.tree_build_count(), 2);
+        harness.state_mut().select_run_in_place("run-other".into());
+        assert!(harness.state().frame_cache.is_empty());
     }
 }
