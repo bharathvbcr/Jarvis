@@ -33,7 +33,7 @@ func gussetEnv(ctx context.Context, manvi, dc, gusset string) ([]string, error) 
 	if _, err := os.Stat(filepath.Join(gusset, "go.mod")); err != nil {
 		return nil, fmt.Errorf("gusset checkout missing (run `go run ./cmd/dev bootstrap`): %w", err)
 	}
-	script := filepath.Join(dc, "rust", "gusset-engine", "cgo-env.sh")
+	script := filepath.Join(shippedRustWorkspaces("", manvi, dc).gussetEngine, "cgo-env.sh")
 	if _, err := os.Stat(script); err != nil {
 		return nil, fmt.Errorf("DevCouncil checkout predates rust/gusset-engine/cgo-env.sh: %w", err)
 	}

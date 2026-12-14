@@ -39,6 +39,7 @@ go run ./cmd/dev bootstrap     # clone pinned upstreams, write go.work, and run 
 go run ./cmd/dev lint          # gofmt, go vet, desktop cargo fmt --check, and desktop cargo clippy -D warnings
 go run ./cmd/dev test          # lint checks, Go & Cargo suites, dc-verify, strict spec validation, boundary check, and cgo Gusset race/check steps on unix
 go run ./cmd/dev build         # compile native Cargo binaries, link build/jarvis with cgo, run gusset-check, and bundle JarvisWorkbench.app on macOS
+go run ./cmd/dev audit         # audit desktop and pinned upstream Rust Cargo.lock files with cargo audit
 go run ./cmd/dev check-specs   # standalone spec validation when devcouncil is already on PATH
 ```
 
@@ -72,7 +73,7 @@ sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
   - Tracked ignored files (must return zero lines): `git ls-files -i --exclude-standard -c`
   - Secret scan: `gitleaks git --log-opts="--full-history --diff-filter=tuxdb HEAD" --redact --verbose .` (staged diff: `gitleaks protect --staged --redact`)
   - Go vulnerability scan (after `go run ./cmd/dev bootstrap`): `govulncheck ./...`
-  - Rust advisory scan: `cargo audit --file desktop/Cargo.lock`
+  - Rust advisory scan (after `go run ./cmd/dev bootstrap`): `go run ./cmd/dev audit`
   - Workflow validation: `actionlint`
 
 If the map and source disagree, trust the source and re-run `devmap build --manifest`.

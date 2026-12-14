@@ -50,7 +50,7 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("commands: bootstrap, workspace, build, lint, test, gusset, qualify, check-pins, check-specs, bundle-sources, package, release-evidence")
+		return errors.New("commands: bootstrap, workspace, build, lint, test, audit, gusset, qualify, check-pins, check-specs, bundle-sources, package, release-evidence")
 	}
 	action := os.Args[1]
 	f := flag.NewFlagSet(action, flag.ContinueOnError)
@@ -141,21 +141,22 @@ func run() error {
 			flags = append(flags, "--release")
 			flavor = "release"
 		}
-		for _, dir := range []string{filepath.Join(*manvi, "native"), filepath.Join(root, "desktop")} {
+		ws := shippedRustWorkspaces(root, *manvi, *dc)
+		for _, dir := range []string{ws.manviNative, ws.desktop} {
 			args := append(append([]string(nil), flags...), "--target-dir", filepath.Join(dir, "target"))
 			if err := command(dir, "cargo", args...); err != nil {
 				return err
 			}
 		}
-		dcargs := append(append([]string(nil), flags...), "-p", "dc-verify", "--target-dir", filepath.Join(*dc, "rust", "target"))
-		if err := command(filepath.Join(*dc, "rust"), "cargo", dcargs...); err != nil {
+		dcargs := append(append([]string(nil), flags...), "-p", "dc-verify", "--target-dir", filepath.Join(ws.devCouncil, "target"))
+		if err := command(ws.devCouncil, "cargo", dcargs...); err != nil {
 			return err
 		}
 		suffix := ""
 		if runtime.GOOS == "windows" {
 			suffix = ".exe"
 		}
-		for name, path := range map[string]string{"manvi-desktop": filepath.Join(*manvi, "native", "target", flavor, "manvi-desktop"+suffix), "dcverify": filepath.Join(*dc, "rust", "target", flavor, "dcverify"+suffix), "jarvis-bank": filepath.Join(root, "desktop", "target", flavor, "jarvis-bank"+suffix), "jarvis-workbench": filepath.Join(root, "desktop", "target", flavor, "jarvis-workbench"+suffix)} {
+		for name, path := range map[string]string{"manvi-desktop": filepath.Join(ws.manviNative, "target", flavor, "manvi-desktop"+suffix), "dcverify": filepath.Join(ws.devCouncil, "target", flavor, "dcverify"+suffix), "jarvis-bank": filepath.Join(ws.desktop, "target", flavor, "jarvis-bank"+suffix), "jarvis-workbench": filepath.Join(ws.desktop, "target", flavor, "jarvis-workbench"+suffix)} {
 			if err := copyBinary(path, filepath.Join(root, "build", name+suffix)); err != nil {
 				return err
 			}
@@ -212,6 +213,8 @@ func run() error {
 			host += ".exe"
 		}
 		return runSteps(ctx, testSteps(root, *manvi, *dc, host, hostEnv), *serial, os.Stderr, execTestStep)
+	case "audit":
+		return runAudit(ctx, root, *manvi, *dc, command)
 	case "gusset":
 		// The engine's test leg: `dev build` links the engine into the host
 		// and runs its gusset-check; this runs the race detector over the

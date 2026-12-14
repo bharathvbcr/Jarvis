@@ -88,13 +88,21 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Pinned upstreams
+        run: go run ./cmd/dev bootstrap
+
       - name: Install cargo-audit
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-audit
 
-      - name: Audit desktop Cargo dependencies
-        run: cargo audit --file desktop/Cargo.lock
+      - name: Audit shipped Rust dependencies
+        run: go run ./cmd/dev audit
 
   actionlint:
     name: actionlint
