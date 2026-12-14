@@ -1,6 +1,7 @@
 mod anchor_studio;
 pub mod app;
 mod changes;
+mod dialog;
 mod editor;
 mod gates;
 pub mod model;
