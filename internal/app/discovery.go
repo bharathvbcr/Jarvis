@@ -27,9 +27,13 @@ const DiscoveryModel = "gemini-3.8-flash"
 const DiscoveryPromptRevision = "jarvis-desktop-v2"
 
 const (
-	discoveryMaxModelSteps = 40
-	discoveryMaxActions    = 40
-	discoveryBudgetTimeout = 250 * time.Millisecond
+	discoveryMaxModelSteps  = 40
+	discoveryMaxActions     = 40
+	discoveryBudgetTimeout  = 250 * time.Millisecond
+	defaultDiscoveryTimeout = 15 * time.Minute
+	// MaxDiscoveryTimeout is the former fixed discovery limit; a caller may
+	// shorten it but not extend it.
+	MaxDiscoveryTimeout = defaultDiscoveryTimeout
 )
 
 type DiscoveryRequest struct {
@@ -40,6 +44,7 @@ type DiscoveryRequest struct {
 	ResumeSession string                    `json:"resume_session,omitempty"`
 	Provider      string                    `json:"provider,omitempty"`
 	Fixture       string                    `json:"fixture,omitempty"`
+	TimeoutMS     int64                     `json:"timeout_ms,omitempty"`
 }
 
 type discoveryGetRequest struct {
@@ -66,6 +71,13 @@ func (a *App) configureDiscovery(r *serve.Router) error {
 func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if err := a.ctx.Err(); err != nil {
 		return "", err
+	}
+	timeout, err := validateTimeoutMS(req.TimeoutMS, MaxDiscoveryTimeout)
+	if err != nil {
+		return "", err
+	}
+	if timeout == 0 {
+		timeout = defaultDiscoveryTimeout
 	}
 	if req.Tenant != "north" && req.Tenant != "south" {
 		return "", errors.New("tenant must be north or south")
@@ -98,7 +110,7 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	}
 	ctx, e, inputs, err := a.admitRun(runAdmission{
 		phase:   "discovering",
-		timeout: 15 * time.Minute,
+		timeout: timeout,
 		inputs:  req.Inputs,
 	})
 	if err != nil {
@@ -119,8 +131,13 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	var failure error
 	defer func() {
+		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
 		a.finishRun(e, func(e *runEntry) {
 			e.run = nil
+			if timedOut {
+				e.view.TimedOut = true
+				failure = timeoutFailure(e.timeout, failure)
+			}
 			finishDiscoveryView(&e.view, failure)
 		})
 	}()

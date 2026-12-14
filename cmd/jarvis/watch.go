@@ -45,8 +45,11 @@ type watchOptions struct {
 	poll           time.Duration
 	// gateTimeout bounds how long a gate waits for an answer.
 	gateTimeout time.Duration
-	// cancelGrace bounds the wait for a run cancelled at a human gate.
+	// cancelGrace bounds the wait for a cancelled run to reach Finished.
 	cancelGrace time.Duration
+	// abort, when closed or signalled after ctx is cancelled, aborts the
+	// cancel drain immediately (e.g. on a second os.Interrupt).
+	abort <-chan struct{}
 }
 
 // runEvent is one --events line.
@@ -143,7 +146,10 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 	var lastProgress discoveryProgressKey
 	var gate *runEvent
 	var gateDeadline, cancelDeadline <-chan time.Time
+	ctxDone := ctx.Done()
 	answering, stdinClosed, cancelledAtGate := o.answers != nil, false, false
+	interrupted := false
+	var interruptErr error
 	// linesClosed: the operator's stdin reached EOF in the default (non-events)
 	// mode, so no answer can come and a gate is cancelled instead of waited on.
 	linesClosed := false
@@ -178,16 +184,47 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 		if err := h.Control(ctx, id, computer.Control{Kind: "cancel", Epoch: epoch}); err != nil {
 			return &exitError{code: exitNeedsHuman, err: fmt.Errorf("run %s reached a human gate and could not be cancelled: %w", id, err)}
 		}
-		cancelDeadline = time.After(o.cancelGrace)
+		if cancelDeadline == nil {
+			cancelDeadline = time.After(o.cancelGrace)
+		}
 		return nil
+	}
+	sendInterruptCancel := func(v app.RunView) {
+		if v.Finished {
+			return
+		}
+		if err := h.Control(context.Background(), id, computer.Control{Kind: "cancel", Epoch: v.State.Epoch}); err != nil {
+			if fresh, gerr := h.Get(id); gerr == nil && !fresh.Finished {
+				_ = h.Control(context.Background(), id, computer.Control{Kind: "cancel", Epoch: fresh.State.Epoch})
+			}
+		}
 	}
 	for {
 		select {
-		case <-ctx.Done():
+		case <-ctxDone:
+			ctxDone = nil
+			interrupted = true
+			interruptErr = ctx.Err()
+			gateDeadline = nil
+			o.answers = nil
+			o.lines = nil
 			v, _ := h.Get(id)
-			_ = h.Control(context.Background(), id, computer.Control{Kind: "cancel", Epoch: v.State.Epoch})
-			return ctx.Err()
+			if err := emit(runEvent{Event: "cancelled", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, Reason: "interrupted"}); err != nil {
+				return err
+			}
+			sendInterruptCancel(v)
+			if cancelDeadline == nil {
+				cancelDeadline = time.After(o.cancelGrace)
+			}
+		case <-o.abort:
+			if interruptErr != nil {
+				return interruptErr
+			}
+			return context.Canceled
 		case <-cancelDeadline:
+			if interrupted {
+				return fmt.Errorf("run %s did not finish within %s of being cancelled: %w", id, o.cancelGrace, interruptErr)
+			}
 			return &exitError{code: exitNeedsHuman, err: fmt.Errorf("run %s stopped at %s and did not finish within %s of being cancelled", id, gate.Phase, o.cancelGrace)}
 		case <-gateDeadline:
 			if err := emit(runEvent{Event: "gate_timeout", RunID: id, Phase: gate.Phase, Reason: fmt.Sprintf("no answer within %s", o.gateTimeout)}); err != nil {
@@ -250,6 +287,15 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 				if err := emitProgress(v.State.Phase, v.DiscoveryProgress); err != nil {
 					return err
 				}
+				if v.TimedOut {
+					reason := v.Error
+					if reason == "" {
+						reason = "run timed out"
+					}
+					if err := emit(runEvent{Event: "timeout", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, Reason: reason}); err != nil {
+						return err
+					}
+				}
 				if o.events {
 					err = writeLine(o.stdout, runEvent{Event: "finished", RunID: id, Phase: string(v.State.Phase), Run: &v})
 				} else {
@@ -257,6 +303,16 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 				}
 				if err != nil {
 					return err
+				}
+				if v.TimedOut {
+					msg := v.Error
+					if msg == "" {
+						msg = fmt.Sprintf("run %s timed out", id)
+					}
+					return &exitError{code: exitTimeout, err: errors.New(msg)}
+				}
+				if interrupted {
+					return interruptErr
 				}
 				if cancelledAtGate {
 					return &exitError{code: exitNeedsHuman, err: fmt.Errorf("run %s reached a human gate (%s, action %q) that no one answered and was cancelled; answer it on stdin with --events --yolo, at a terminal with jarvis replay, or in the workbench", id, gate.Phase, gate.ActionID)}
@@ -288,6 +344,9 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 				continue
 			}
 			prompted = key
+			if interrupted || cancelledAtGate {
+				continue
+			}
 			if !o.events {
 				if linesClosed {
 					gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID}
@@ -297,9 +356,6 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 					continue
 				}
 				fmt.Fprint(o.stderr, formatGatePrompt(v))
-				continue
-			}
-			if cancelledAtGate {
 				continue
 			}
 			gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID, Controller: v.Controller, Reason: v.State.Reason}

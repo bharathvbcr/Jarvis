@@ -496,6 +496,12 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 	return matched, nil
 }
 func (a *App) Export(id, destination string) (string, error) { return a.export(a.ctx, id, destination) }
+func (a *App) ExportContext(ctx context.Context, id, destination string) (string, error) {
+	if ctx == nil {
+		ctx = a.ctx
+	}
+	return a.export(ctx, id, destination)
+}
 func (a *App) export(ctx context.Context, id, destination string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
