@@ -337,6 +337,48 @@ func (a *App) history(id string) ([]promotion, error) {
 	err = json.Unmarshal(b, &out)
 	return out, err
 }
+func validFramePrefix(prefix string) bool {
+	if len(prefix) <= len("frame-") || !strings.HasPrefix(prefix, "frame-") {
+		return false
+	}
+	if strings.ContainsAny(prefix, "/\\\x00") || strings.Contains(prefix, "..") {
+		return false
+	}
+	return filepath.Base(prefix) == prefix
+}
+
+func readIndexedFrame(ctx context.Context, dir, prefix, observation string) (computer.Observation, bool, error) {
+	if !validFramePrefix(prefix) {
+		return computer.Observation{}, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return computer.Observation{}, false, err
+	}
+	raw, err := readBounded(filepath.Join(dir, prefix+".json"), 1<<20)
+	if err != nil {
+		return computer.Observation{}, false, nil
+	}
+	var o computer.Observation
+	if err := json.Unmarshal(raw, &o); err != nil {
+		return computer.Observation{}, false, nil
+	}
+	if o.ID != observation {
+		return computer.Observation{}, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return o, true, err
+	}
+	png, err := readBounded(filepath.Join(dir, prefix+".png"), 16<<20)
+	if err != nil {
+		return o, true, err
+	}
+	if err := ctx.Err(); err != nil {
+		return o, true, err
+	}
+	o.Screenshot.Base64 = encodeImage(png)
+	return o, true, nil
+}
+
 func (a *App) frame(ctx context.Context, id, observation string) (computer.Observation, error) {
 	if err := ctx.Err(); err != nil {
 		return computer.Observation{}, err
@@ -345,42 +387,97 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 	if err != nil {
 		return computer.Observation{}, err
 	}
+	if observation == "" {
+		return computer.Observation{}, errors.New("observation frame not found")
+	}
 	e.mu.Lock()
 	dir := e.view.EvidenceDir
+	prefix, indexed := e.frameIndex[observation]
+	scanned := e.frameIndexScanned
 	e.mu.Unlock()
+
+	if indexed {
+		o, ok, err := readIndexedFrame(ctx, dir, prefix, observation)
+		if err != nil {
+			return o, err
+		}
+		if ok {
+			return o, nil
+		}
+	} else if scanned {
+		return computer.Observation{}, errors.New("observation frame not found")
+	}
+
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		return computer.Observation{}, err
 	}
+	found := make(map[string]string)
+	var matched computer.Observation
+	var matchedPrefix string
 	for _, f := range files {
 		if err := ctx.Err(); err != nil {
 			return computer.Observation{}, err
 		}
-		if !strings.HasPrefix(f.Name(), "frame-") || !strings.HasSuffix(f.Name(), ".json") {
+		name := f.Name()
+		if !strings.HasPrefix(name, "frame-") || !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		raw, err := readBounded(filepath.Join(dir, f.Name()), 1<<20)
+		p := strings.TrimSuffix(name, ".json")
+		if !validFramePrefix(p) {
+			continue
+		}
+		raw, err := readBounded(filepath.Join(dir, name), 1<<20)
 		if err != nil {
-			return computer.Observation{}, err
+			continue
 		}
 		var o computer.Observation
-		if err = json.Unmarshal(raw, &o); err != nil {
-			return o, err
-		}
-		if o.ID != observation {
+		if err := json.Unmarshal(raw, &o); err != nil || o.ID == "" {
 			continue
 		}
-		png, err := readBounded(filepath.Join(dir, strings.TrimSuffix(f.Name(), ".json")+".png"), 16<<20)
-		if err != nil {
-			return o, err
+		if _, exists := found[o.ID]; !exists {
+			found[o.ID] = p
+			if o.ID == observation {
+				matched = o
+				matchedPrefix = p
+			}
 		}
-		if err := ctx.Err(); err != nil {
-			return o, err
-		}
-		o.Screenshot.Base64 = encodeImage(png)
-		return o, nil
 	}
-	return computer.Observation{}, errors.New("observation frame not found")
+
+	e.mu.Lock()
+	if e.frameIndex == nil {
+		e.frameIndex = make(map[string]string, len(found))
+	}
+	if indexed && e.frameIndex[observation] == prefix {
+		if matchedPrefix != "" {
+			e.frameIndex[observation] = matchedPrefix
+		} else {
+			delete(e.frameIndex, observation)
+		}
+	}
+	for obsID, p := range found {
+		if _, exists := e.frameIndex[obsID]; !exists {
+			e.frameIndex[obsID] = p
+		}
+	}
+	e.frameIndexScanned = true
+	e.mu.Unlock()
+
+	if matchedPrefix == "" {
+		return computer.Observation{}, errors.New("observation frame not found")
+	}
+	if err := ctx.Err(); err != nil {
+		return matched, err
+	}
+	png, err := readBounded(filepath.Join(dir, matchedPrefix+".png"), 16<<20)
+	if err != nil {
+		return matched, err
+	}
+	if err := ctx.Err(); err != nil {
+		return matched, err
+	}
+	matched.Screenshot.Base64 = encodeImage(png)
+	return matched, nil
 }
 func (a *App) Export(id, destination string) (string, error) { return a.export(a.ctx, id, destination) }
 func (a *App) ExportContext(ctx context.Context, id, destination string) (string, error) {
