@@ -101,6 +101,10 @@ func (r *Recorder) lastActionID() string {
 	return r.bundle.Actions[len(r.bundle.Actions)-1].ID
 }
 func (r *Recorder) Record(record computer.Record) error {
+	_, err := r.record(record)
+	return err
+}
+func (r *Recorder) record(record computer.Record) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if record.Kind == "action_started" {
@@ -131,7 +135,7 @@ func (r *Recorder) Record(record computer.Record) error {
 		}
 		i := r.actionIndex(record.ActionID)
 		if i < 0 {
-			return errors.New("receipt has no durable action admission")
+			return "", errors.New("receipt has no durable action admission")
 		}
 		r.bundle.Actions[i].Disposition = disposition
 	}
@@ -140,7 +144,7 @@ func (r *Recorder) Record(record computer.Record) error {
 			if record.ActionID == r.bundle.RunID+":"+step.ID && (step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait") {
 				i := r.actionIndex(record.ActionID)
 				if i < 0 {
-					return errors.New("read result has no durable admission")
+					return "", errors.New("read result has no durable admission")
 				}
 				r.bundle.Actions[i].Disposition = "succeeded"
 			}
@@ -161,7 +165,7 @@ func (r *Recorder) Record(record computer.Record) error {
 		}
 		i := r.actionIndex(record.ActionID)
 		if i < 0 {
-			return errors.New("human receipt has no durable action admission")
+			return "", errors.New("human receipt has no durable action admission")
 		}
 		r.bundle.Actions[i].Disposition = disposition
 		kind := record.StepKind
@@ -193,10 +197,14 @@ func (r *Recorder) Record(record computer.Record) error {
 	}
 	stored, artifacts, err := r.desktopJournal.append(record, r.sequence)
 	if err != nil {
-		return err
+		return "", err
 	}
 	r.bundle.Artifacts = append(r.bundle.Artifacts, artifacts...)
+	framePrefix := ""
 	if stored.Kind == "observation" && stored.Observation != nil {
+		if len(artifacts) > 0 {
+			framePrefix = artifacts[0].ID
+		}
 		o := *stored.Observation
 		isRead := record.StepKind == "extract" || record.StepKind == "assert" || record.StepKind == "branch" || record.StepKind == "wait"
 		if record.Stage == "observe_after" || record.Stage == "human_after" || record.Stage == "outcome_reconciliation" || isRead {
@@ -205,7 +213,7 @@ func (r *Recorder) Record(record computer.Record) error {
 			r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{Sequence: r.sequence, RunID: r.bundle.RunID, SessionID: r.bundle.SessionID, Epoch: record.Epoch, AfterActionID: record.ActionID, Facts: facts, ArtifactIDs: []string{artifacts[0].ID, artifacts[1].ID}})
 		}
 	}
-	return nil
+	return framePrefix, nil
 }
 func stepIDFromAction(actionID, runID string) string {
 	prefix := runID + ":"

@@ -50,7 +50,7 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("commands: bootstrap, workspace, build, lint, test, audit, gusset, qualify, check-pins, check-specs, bundle-sources, package, release-evidence")
+		return errors.New("commands: bootstrap, workspace, build, lint, test, audit, pre-commit, gusset, qualify, check-pins, check-specs, bundle-sources, package, release-evidence")
 	}
 	action := os.Args[1]
 	f := flag.NewFlagSet(action, flag.ContinueOnError)
@@ -128,6 +128,8 @@ func run() error {
 		return checkPins(ctx, *manvi, *dc, *gusset)
 	case "check-specs":
 		return command(root, "devcouncil", "spec", "validate", "--all", "--strict")
+	case "pre-commit":
+		return runPreCommit(ctx, root, os.Stderr)
 	case "build":
 		if err := workspace(); err != nil {
 			return err
@@ -272,9 +274,13 @@ func lintSteps(root string) []testStep {
 			id:   "go-fmt",
 			dir:  root,
 			name: "go",
-			args: []string{"gofmt", "-l", "cmd", "internal"},
+			args: []string{"gofmt", "-l"},
 			run: func(ctx context.Context, w io.Writer) error {
-				return checkGofmt(ctx, root, []string{"cmd", "internal"}, w)
+				paths, err := discoverGoFiles(ctx, root)
+				if err != nil {
+					return fmt.Errorf("gofmt: discover Go files: %w", err)
+				}
+				return checkGofmt(ctx, root, paths, w)
 			},
 		},
 		{id: "go-vet", dir: root, name: "go", args: []string{"vet", "./..."}},

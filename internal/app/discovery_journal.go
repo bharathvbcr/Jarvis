@@ -28,6 +28,9 @@ func (w *discoveryWriter) record(e *runEntry, r computer.Record) error {
 		return err
 	}
 	w.artifacts = append(w.artifacts, artifacts...)
+	if stored.Kind == "observation" && stored.Observation != nil && len(artifacts) > 0 {
+		e.recordFrame(stored.Observation.ID, artifacts[0].ID)
+	}
 	if r.Kind == "action_started" {
 		w.lastAction = r.ActionID
 	}

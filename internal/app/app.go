@@ -143,6 +143,8 @@ type runEntry struct {
 	assistanceRunning bool
 	assistanceUsed    bool
 	assistCancel      context.CancelFunc
+	frameIndex        map[string]string
+	frameIndexScanned bool
 }
 
 func New(ctx context.Context, cfg Config) (*App, error) {
@@ -585,6 +587,20 @@ func (a *App) entry(id string) (*runEntry, error) {
 		return nil, errors.New("unknown run")
 	}
 	return e, nil
+}
+
+func (e *runEntry) recordFrame(observationID, prefix string) {
+	if observationID == "" || !validFramePrefix(prefix) {
+		return
+	}
+	e.mu.Lock()
+	if e.frameIndex == nil {
+		e.frameIndex = map[string]string{}
+	}
+	if _, exists := e.frameIndex[observationID]; !exists {
+		e.frameIndex[observationID] = prefix
+	}
+	e.mu.Unlock()
 }
 
 // appendRecord stores a frame-free copy of record in the run view. Frames are
