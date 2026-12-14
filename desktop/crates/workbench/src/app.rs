@@ -1,4 +1,7 @@
 use crate::anchor_studio::{AnchorStudio, StudioAction, StudioMode};
+use crate::dialog::{
+    DialogFuture, DialogRequest, DialogRunner, FileFilter, RfdDialogRunner, repaint_waker,
+};
 use crate::editor::{PixelPoint, PixelRect, VisualAnchor, rect_ui};
 use crate::gates::{
     self, ActionGate, AssistedRecoveryGateInput, HumanActionGateInput, StartDiscoveryGateInput,
@@ -33,7 +36,36 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+
+const CAPABILITY_JSON_FILTERS: &[FileFilter] = &[FileFilter {
+    name: "Capability JSON",
+    extensions: &["json"],
+}];
+const CONTRACT_JSON_FILTERS: &[FileFilter] = &[FileFilter {
+    name: "Acceptance contract JSON",
+    extensions: &["json"],
+}];
+const ZIP_FILTERS: &[FileFilter] = &[FileFilter {
+    name: "ZIP archive",
+    extensions: &["zip"],
+}];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialogTarget {
+    BackendBinary,
+    WorkspaceRoot,
+    CapabilityPath,
+    ContractPath,
+    ExportPath,
+    TracePath,
+}
+
+struct ActiveDialog {
+    target: DialogTarget,
+    future: DialogFuture,
+}
 
 const MAX_RECORDS: usize = 4096;
 const MAX_EXPIRED_REQUESTS: usize = 64;
@@ -416,6 +448,8 @@ pub struct Workbench {
     selected_inputs_app: String,
     stored_input_keys: BTreeSet<String>,
     inputs_drafts: BTreeMap<String, String>,
+    dialog_runner: Box<dyn DialogRunner>,
+    active_dialog: Option<ActiveDialog>,
 }
 
 impl Workbench {
@@ -533,6 +567,8 @@ impl Workbench {
             selected_inputs_app: String::new(),
             stored_input_keys: BTreeSet::new(),
             inputs_drafts: BTreeMap::new(),
+            dialog_runner: Box::new(RfdDialogRunner),
+            active_dialog: None,
         }
     }
 
@@ -920,6 +956,7 @@ impl Workbench {
         let animating = !self.pending.is_empty()
             || self.desired_frame.is_some()
             || self.durable_log_rx.is_some()
+            || self.active_dialog.is_some()
             || self.session.has_pending_raw_edit()
             || matches!(self.lifecycle, BackendLifecycle::Connecting { .. })
             || matches!(
@@ -1106,7 +1143,172 @@ impl Workbench {
         }
     }
 
+    #[cfg(test)]
+    fn set_dialog_runner(&mut self, runner: Box<dyn DialogRunner>) {
+        self.dialog_runner = runner;
+    }
+
+    fn initial_dialog_dir(&self, current_input: &str) -> Option<PathBuf> {
+        let trimmed = current_input.trim();
+        if !trimmed.is_empty() {
+            let path = Path::new(trimmed);
+            if path.is_dir() {
+                return Some(path.to_path_buf());
+            }
+            if let Some(parent) = path.parent().filter(|parent| parent.is_dir()) {
+                return Some(parent.to_path_buf());
+            }
+        }
+        if self.root.is_dir() {
+            Some(self.root.clone())
+        } else {
+            None
+        }
+    }
+
+    fn open_dialog(&mut self, target: DialogTarget, ctx: &egui::Context) {
+        if self.active_dialog.is_some() {
+            return;
+        }
+        let future = match target {
+            DialogTarget::BackendBinary => self.dialog_runner.pick_file(DialogRequest {
+                title: "Select Jarvis backend binary",
+                directory: self.initial_dialog_dir(&self.backend_path_input),
+                file_name: None,
+                filters: &[],
+            }),
+            DialogTarget::WorkspaceRoot => self.dialog_runner.pick_folder(DialogRequest {
+                title: "Select workspace root",
+                directory: self.initial_dialog_dir(&self.root_path_input),
+                file_name: None,
+                filters: &[],
+            }),
+            DialogTarget::CapabilityPath => self.dialog_runner.pick_file(DialogRequest {
+                title: "Open capability JSON",
+                directory: self.initial_dialog_dir(&self.capability_path),
+                file_name: None,
+                filters: CAPABILITY_JSON_FILTERS,
+            }),
+            DialogTarget::ContractPath => self.dialog_runner.pick_file(DialogRequest {
+                title: "Select acceptance contract",
+                directory: self.initial_dialog_dir(&self.contract_path),
+                file_name: None,
+                filters: CONTRACT_JSON_FILTERS,
+            }),
+            DialogTarget::ExportPath => {
+                let default_name = Path::new(self.export_path.trim())
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        if self.run_id.is_empty() {
+                            Some("evidence.zip".to_owned())
+                        } else {
+                            Some(format!("{}-evidence.zip", self.run_id))
+                        }
+                    });
+                self.dialog_runner.save_file(DialogRequest {
+                    title: "Export evidence bundle",
+                    directory: self.initial_dialog_dir(&self.export_path),
+                    file_name: default_name,
+                    filters: ZIP_FILTERS,
+                })
+            }
+            DialogTarget::TracePath => self.dialog_runner.pick_file(DialogRequest {
+                title: "Select offline trace",
+                directory: self.initial_dialog_dir(&self.trace_path),
+                file_name: None,
+                filters: ZIP_FILTERS,
+            }),
+        };
+        self.active_dialog = Some(ActiveDialog { target, future });
+        self.poll_dialog(ctx);
+    }
+
+    fn poll_dialog(&mut self, ctx: &egui::Context) {
+        let Some(active) = self.active_dialog.as_mut() else {
+            return;
+        };
+        let waker = repaint_waker(ctx);
+        let mut task_ctx = Context::from_waker(&waker);
+        if let Poll::Ready(selected) = active.future.as_mut().poll(&mut task_ctx) {
+            let target = active.target;
+            self.active_dialog = None;
+            if let Some(path) = selected {
+                self.apply_dialog_path(target, path);
+            }
+        }
+    }
+
+    fn apply_dialog_path(&mut self, target: DialogTarget, path: PathBuf) {
+        let mut text = path.to_string_lossy().into_owned();
+        if target == DialogTarget::ExportPath && !text.is_empty() && !text.ends_with(".zip") {
+            text.push_str(".zip");
+        }
+        match target {
+            DialogTarget::BackendBinary => self.backend_path_input = text,
+            DialogTarget::WorkspaceRoot => self.root_path_input = text,
+            DialogTarget::CapabilityPath => self.capability_path = text,
+            DialogTarget::ContractPath => self.contract_path = text,
+            DialogTarget::ExportPath => self.export_path = text,
+            DialogTarget::TracePath => self.trace_path = text,
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        for path in dropped {
+            let ext = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(str::to_ascii_lowercase);
+            match ext.as_deref() {
+                Some("json") => {
+                    self.capability_path = path.to_string_lossy().into_owned();
+                    self.notice = format!("Dropped capability path: {}", self.capability_path);
+                }
+                Some("zip") => {
+                    self.trace_path = path.to_string_lossy().into_owned();
+                    self.notice = format!("Dropped trace path: {}", self.trace_path);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn path_input_row(
+        ui: &mut egui::Ui,
+        label: &str,
+        salt: &str,
+        value: &mut String,
+        button_label: &str,
+        dialog_busy: bool,
+    ) -> bool {
+        let mut clicked = false;
+        ui.push_id(salt, |ui| {
+            ui.horizontal(|ui| {
+                editable_text(ui, label, salt, value, 4096, false);
+                if ui
+                    .add_enabled(!dialog_busy, egui::Button::new(button_label))
+                    .clicked()
+                {
+                    clicked = true;
+                }
+            });
+        });
+        clicked
+    }
+
     fn poll(&mut self, context: &egui::Context) {
+        self.poll_dialog(context);
         self.poll_durable_logs();
         // If we already disconnected before the supervisor finished reaping the child,
         // pick up its exit code once available without blocking the UI thread.
@@ -2243,6 +2445,7 @@ impl Workbench {
 
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.poll(ui.ctx());
+        self.handle_dropped_files(ui.ctx());
         let pending_count = self.pending_approval_count();
         self.session.flush_raw_edit_if_idle(Instant::now());
         if ui.ctx().input(|i| i.viewport().close_requested())
@@ -2583,22 +2786,27 @@ impl Workbench {
                     ui.label(format!("Connected (generation {}).", self.generation));
                 }
             }
-            editable_text(
+            let dialog_busy = self.active_dialog.is_some();
+            if Self::path_input_row(
                 ui,
                 "Backend binary path",
                 "backend-binary-path",
                 &mut self.backend_path_input,
-                4096,
-                false,
-            );
-            editable_text(
+                "Browse…",
+                dialog_busy,
+            ) {
+                self.open_dialog(DialogTarget::BackendBinary, ui.ctx());
+            }
+            if Self::path_input_row(
                 ui,
                 "Workspace root",
                 "workspace-root-path",
                 &mut self.root_path_input,
-                4096,
-                false,
-            );
+                "Browse…",
+                dialog_busy,
+            ) {
+                self.open_dialog(DialogTarget::WorkspaceRoot, ui.ctx());
+            }
             ui.horizontal(|ui| {
                 ui.small("Process will launch in local-only mode on stdio.");
                 if ui.button("Launch backend").clicked() {
@@ -2844,6 +3052,20 @@ impl Workbench {
         if self.pending_transition.is_some() {
             return;
         }
+        let open_shortcuts = [
+            egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O),
+            egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::O),
+            egui::KeyboardShortcut::new(egui::Modifiers::MAC_CMD, egui::Key::O),
+        ];
+        let open = ctx.input_mut(|input| {
+            open_shortcuts
+                .iter()
+                .any(|shortcut| input.consume_shortcut(shortcut))
+        });
+        if open {
+            self.open_dialog(DialogTarget::CapabilityPath, ctx);
+            return;
+        }
         let redo_shortcuts = [
             egui::KeyboardShortcut::new(
                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -3046,14 +3268,16 @@ impl Workbench {
                 self.perform_revert();
             }
         });
-        editable_text(
+        if Self::path_input_row(
             ui,
             "Capability path",
             "capability-path",
             &mut self.capability_path,
-            4096,
-            false,
-        );
+            "Browse…",
+            self.active_dialog.is_some(),
+        ) {
+            self.open_dialog(DialogTarget::CapabilityPath, ui.ctx());
+        }
         if self.action_button(
             ui,
             "Load capability",
@@ -3490,14 +3714,16 @@ impl Workbench {
                     });
                 }
                 self.target_inputs_ui(ui);
-                editable_text(
+                if Self::path_input_row(
                     ui,
                     "Acceptance contract path",
                     "contract-path",
                     &mut self.contract_path,
-                    4096,
-                    false,
-                );
+                    "Browse…",
+                    self.active_dialog.is_some(),
+                ) {
+                    self.open_dialog(DialogTarget::ContractPath, ui.ctx());
+                }
                 self.parameters_ui(ui);
                 ui.checkbox(
                     &mut self.assisted,
@@ -5419,14 +5645,16 @@ impl Workbench {
         }
         async_status_ui(ui, &self.evidence);
         evidence_report_ui(ui, self.evidence.value());
-        editable_text(
+        if Self::path_input_row(
             ui,
             "Export ZIP path",
             "export-path",
             &mut self.export_path,
-            4096,
-            false,
-        );
+            "Save as…",
+            self.active_dialog.is_some(),
+        ) {
+            self.open_dialog(DialogTarget::ExportPath, ui.ctx());
+        }
         let export_gate = gates::export_evidence(
             run_selected,
             snapshot_loaded,
@@ -5452,14 +5680,16 @@ impl Workbench {
         ui.separator();
         ui.heading("Offline trace inspection & replay");
         ui.label("Replay inspects recorded data without issuing native input or requesting new model output.");
-        editable_text(
+        if Self::path_input_row(
             ui,
             "Trace path",
             "trace-path",
             &mut self.trace_path,
-            4096,
-            false,
-        );
+            "Browse…",
+            self.active_dialog.is_some(),
+        ) {
+            self.open_dialog(DialogTarget::TracePath, ui.ctx());
+        }
         if self.action_button(
             ui,
             "Load offline trace",
@@ -11261,5 +11491,336 @@ mod tests {
         assert!(pretty.contains("disc-obs-2"));
         assert!(pretty.contains("act-0"));
         assert!(pretty.contains("act-2"));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MockDialogKind {
+        PickFile,
+        PickFolder,
+        SaveFile,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedDialogCall {
+        kind: MockDialogKind,
+        title: &'static str,
+        filters: &'static [crate::dialog::FileFilter],
+    }
+
+    struct PendingDialogState {
+        result: Option<Option<PathBuf>>,
+        waker: Option<std::task::Waker>,
+    }
+
+    struct PendingDialogHandle {
+        state: std::sync::Arc<std::sync::Mutex<PendingDialogState>>,
+    }
+
+    impl PendingDialogHandle {
+        fn new() -> (Self, crate::dialog::DialogFuture) {
+            let state = std::sync::Arc::new(std::sync::Mutex::new(PendingDialogState {
+                result: None,
+                waker: None,
+            }));
+            let future_state = std::sync::Arc::clone(&state);
+            let future = Box::pin(std::future::poll_fn(move |cx| {
+                let mut guard = future_state.lock().unwrap();
+                if let Some(value) = guard.result.take() {
+                    std::task::Poll::Ready(value)
+                } else {
+                    guard.waker = Some(cx.waker().clone());
+                    std::task::Poll::Pending
+                }
+            }));
+            (Self { state }, future)
+        }
+
+        fn resolve(&self, path: Option<PathBuf>) {
+            let waker = {
+                let mut guard = self.state.lock().unwrap();
+                guard.result = Some(path);
+                guard.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+
+    struct MockDialogRunner {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedDialogCall>>>,
+        responses: std::cell::RefCell<std::collections::VecDeque<crate::dialog::DialogFuture>>,
+    }
+
+    impl MockDialogRunner {
+        fn new(
+            responses: Vec<crate::dialog::DialogFuture>,
+        ) -> (
+            Self,
+            std::sync::Arc<std::sync::Mutex<Vec<RecordedDialogCall>>>,
+        ) {
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let runner = Self {
+                calls: std::sync::Arc::clone(&calls),
+                responses: std::cell::RefCell::new(responses.into()),
+            };
+            (runner, calls)
+        }
+
+        fn ready(path: Option<&str>) -> crate::dialog::DialogFuture {
+            let value = path.map(PathBuf::from);
+            Box::pin(async move { value })
+        }
+
+        fn record(
+            &self,
+            kind: MockDialogKind,
+            request: crate::dialog::DialogRequest,
+        ) -> crate::dialog::DialogFuture {
+            self.calls.lock().unwrap().push(RecordedDialogCall {
+                kind,
+                title: request.title,
+                filters: request.filters,
+            });
+            self.responses
+                .borrow_mut()
+                .pop_front()
+                .expect("mock dialog response queued")
+        }
+    }
+
+    impl crate::dialog::DialogRunner for MockDialogRunner {
+        fn pick_file(&self, request: crate::dialog::DialogRequest) -> crate::dialog::DialogFuture {
+            self.record(MockDialogKind::PickFile, request)
+        }
+
+        fn pick_folder(
+            &self,
+            request: crate::dialog::DialogRequest,
+        ) -> crate::dialog::DialogFuture {
+            self.record(MockDialogKind::PickFolder, request)
+        }
+
+        fn save_file(&self, request: crate::dialog::DialogRequest) -> crate::dialog::DialogFuture {
+            self.record(MockDialogKind::SaveFile, request)
+        }
+    }
+
+    #[test]
+    fn launch_paths_browse_buttons_populate_backend_binary_and_workspace_root() {
+        let (mut app, _input, _output) = app();
+        app.lifecycle = BackendLifecycle::Unconfigured {
+            reason: "configure paths".into(),
+        };
+        app.tab = Tab::Diagnostics;
+        let (runner, calls) = MockDialogRunner::new(vec![
+            MockDialogRunner::ready(Some("/opt/jarvis/bin/jarvis")),
+            MockDialogRunner::ready(Some("/srv/jarvis-workspace")),
+        ]);
+        app.set_dialog_runner(Box::new(runner));
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        let browse_buttons: Vec<_> = harness.get_all_by_label("Browse…").collect();
+        assert_eq!(browse_buttons.len(), 2);
+        browse_buttons[0].click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().backend_path_input, "/opt/jarvis/bin/jarvis");
+
+        let browse_buttons: Vec<_> = harness.get_all_by_label("Browse…").collect();
+        browse_buttons[1].click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().root_path_input, "/srv/jarvis-workspace");
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].kind, MockDialogKind::PickFile);
+        assert_eq!(recorded[1].kind, MockDialogKind::PickFolder);
+    }
+
+    #[test]
+    fn editor_and_run_browse_buttons_populate_capability_and_contract_paths() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Editor;
+        let (runner, calls) = MockDialogRunner::new(vec![
+            MockDialogRunner::ready(Some("/tmp/capabilities/balance.json")),
+            MockDialogRunner::ready(Some("/tmp/contracts/acceptance.json")),
+        ]);
+        app.set_dialog_runner(Box::new(runner));
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        harness.get_by_label("Browse…").click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().capability_path,
+            "/tmp/capabilities/balance.json"
+        );
+
+        harness.state_mut().tab = Tab::Run;
+        harness.run_steps(2);
+        harness.get_by_label("Browse…").click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().contract_path,
+            "/tmp/contracts/acceptance.json"
+        );
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].kind, MockDialogKind::PickFile);
+        assert_eq!(recorded[0].filters, super::CAPABILITY_JSON_FILTERS);
+        assert_eq!(recorded[1].kind, MockDialogKind::PickFile);
+        assert_eq!(recorded[1].filters, super::CONTRACT_JSON_FILTERS);
+    }
+
+    #[test]
+    fn evidence_save_as_appends_zip_suffix_and_trace_browse_populates_trace_path() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Evidence;
+        let (runner, calls) = MockDialogRunner::new(vec![
+            MockDialogRunner::ready(Some("/tmp/evidence-bundle")),
+            MockDialogRunner::ready(Some("/tmp/already.zip")),
+            MockDialogRunner::ready(Some("/tmp/recorded-trace.zip")),
+        ]);
+        app.set_dialog_runner(Box::new(runner));
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        harness.get_by_label("Save as…").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().export_path, "/tmp/evidence-bundle.zip");
+        assert!(
+            crate::gates::export_evidence(true, true, true, &harness.state().export_path)
+                .blockers
+                .is_empty()
+        );
+
+        harness.get_by_label("Save as…").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().export_path, "/tmp/already.zip");
+
+        harness.get_by_label("Browse…").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().trace_path, "/tmp/recorded-trace.zip");
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].kind, MockDialogKind::SaveFile);
+        assert_eq!(recorded[0].filters, super::ZIP_FILTERS);
+        assert_eq!(recorded[1].kind, MockDialogKind::SaveFile);
+        assert_eq!(recorded[2].kind, MockDialogKind::PickFile);
+        assert_eq!(recorded[2].filters, super::ZIP_FILTERS);
+    }
+
+    #[test]
+    fn dialog_cancel_leaves_existing_path_and_pending_dialog_blocks_duplicates() {
+        let (mut app, _input, _output) = app();
+        let ctx = egui::Context::default();
+        app.capability_path = "/existing/cap.json".into();
+        let (handle, pending_future) = PendingDialogHandle::new();
+        let (runner, calls) =
+            MockDialogRunner::new(vec![pending_future, MockDialogRunner::ready(None)]);
+        app.set_dialog_runner(Box::new(runner));
+
+        // Opening a pending dialog schedules repaints and ignores duplicate requests.
+        app.open_dialog(super::DialogTarget::CapabilityPath, &ctx);
+        assert!(app.active_dialog.is_some());
+        assert_eq!(
+            app.next_repaint_delay(Instant::now()),
+            Some(Duration::from_millis(100))
+        );
+        app.open_dialog(super::DialogTarget::ContractPath, &ctx);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        // Resolving the pending future wakes repaint and applies the path on next poll.
+        handle.resolve(Some(PathBuf::from("/picked/new-cap.json")));
+        app.poll(&ctx);
+        assert!(app.active_dialog.is_none());
+        assert_eq!(app.capability_path, "/picked/new-cap.json");
+
+        // Cancelling (None) leaves the existing value unchanged.
+        app.open_dialog(super::DialogTarget::CapabilityPath, &ctx);
+        assert!(app.active_dialog.is_none());
+        assert_eq!(app.capability_path, "/picked/new-cap.json");
+        assert_eq!(calls.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn ctrl_o_shortcut_in_editor_opens_capability_picker() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Editor;
+        let (runner, calls) = MockDialogRunner::new(vec![MockDialogRunner::ready(Some(
+            "/tmp/shortcut-capability.json",
+        ))]);
+        app.set_dialog_runner(Box::new(runner));
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::O);
+        harness.run_steps(2);
+
+        assert_eq!(
+            harness.state().capability_path,
+            "/tmp/shortcut-capability.json"
+        );
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].kind, MockDialogKind::PickFile);
+        assert_eq!(recorded[0].filters, super::CAPABILITY_JSON_FILTERS);
+    }
+
+    #[derive(Debug)]
+    struct TestDroppedFile(PathBuf);
+
+    impl egui::DroppedFile for TestDroppedFile {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn dropped_files_populate_capability_and_trace_paths_and_ignore_other_extensions() {
+        let (mut app, _input, _output) = app();
+        app.capability_path = "/initial/cap.json".into();
+        app.trace_path = "/initial/trace.zip".into();
+
+        let mut harness = harness(app);
+        harness.run_steps(1);
+
+        // Dropping an unrelated file does not overwrite existing paths.
+        harness
+            .input_mut()
+            .dropped_files
+            .push(std::sync::Arc::new(TestDroppedFile(PathBuf::from(
+                "/tmp/readme.txt",
+            ))));
+        harness.step();
+        assert_eq!(harness.state().capability_path, "/initial/cap.json");
+        assert_eq!(harness.state().trace_path, "/initial/trace.zip");
+
+        // Dropping .json and .zip files populates capability_path and trace_path.
+        harness
+            .input_mut()
+            .dropped_files
+            .push(std::sync::Arc::new(TestDroppedFile(PathBuf::from(
+                "/tmp/dropped-capability.json",
+            ))));
+        harness
+            .input_mut()
+            .dropped_files
+            .push(std::sync::Arc::new(TestDroppedFile(PathBuf::from(
+                "/tmp/dropped-trace.ZIP",
+            ))));
+        harness.step();
+        assert_eq!(
+            harness.state().capability_path,
+            "/tmp/dropped-capability.json"
+        );
+        assert_eq!(harness.state().trace_path, "/tmp/dropped-trace.ZIP");
     }
 }
