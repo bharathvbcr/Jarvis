@@ -1310,7 +1310,7 @@ mod tests {
             .unwrap();
         let b64 = STANDARD.encode(encoded.into_inner());
         let img = decode_template_png(&b64, 8, 8).unwrap();
-        assert_eq!(img.size, [8, 8]);
+        assert_eq!(img.resolution(), [8, 8]);
         assert!(decode_template_png(&b64, 16, 8).is_err());
         assert!(decode_template_png("not-valid-base64", 8, 8).is_err());
         assert_eq!(format_u64(18400), "18,400");
