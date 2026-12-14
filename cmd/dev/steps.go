@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -52,9 +55,56 @@ func execTestStep(ctx context.Context, s testStep, w io.Writer) error {
 	return err
 }
 
+// discoverGoFiles walks dir and returns sorted relative paths of all .go files
+// while skipping ignored/build directories (.local/, .git/, build/, and
+// desktop/target/).
+func discoverGoFiles(dir string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == dir {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		slash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			switch slash {
+			case ".local", ".git", "build", "desktop/target":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".go") {
+			files = append(files, rel)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(files)
+	return files, nil
+}
+
 // checkGofmt runs `gofmt -l` on paths in dir and fails if any file needs
-// formatting, because gofmt -l exits 0 even when diffs exist.
+// formatting, because gofmt -l exits 0 even when diffs exist. When paths is
+// empty, it discovers all workspace .go files under dir via discoverGoFiles.
 func checkGofmt(ctx context.Context, dir string, paths []string, w io.Writer) error {
+	if len(paths) == 0 {
+		var err error
+		paths, err = discoverGoFiles(dir)
+		if err != nil {
+			return fmt.Errorf("gofmt: discover Go files: %w", err)
+		}
+		if len(paths) == 0 {
+			return nil
+		}
+	}
 	args := append([]string{"-l"}, paths...)
 	cmd := newCommand(ctx, nil, dir, "gofmt", args...)
 	var stdout, stderr bytes.Buffer
