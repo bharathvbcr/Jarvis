@@ -2,6 +2,7 @@ use crate::editor::{PixelRect, VisualAnchor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Deserialize)]
 pub struct Entry {
@@ -149,6 +150,14 @@ where
     Ok(Option::<BTreeMap<String, T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn option_arc<'de, D, T>(deserializer: D) -> Result<Option<Arc<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.map(Arc::new))
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Screenshot {
     pub mime_type: String,
@@ -244,7 +253,8 @@ pub struct RunSnapshot {
     #[serde(default)]
     pub error: String,
     pub report: Option<Value>,
-    pub observation: Option<Observation>,
+    #[serde(default, deserialize_with = "option_arc")]
+    pub observation: Option<Arc<Observation>>,
     #[serde(default)]
     pub records: Vec<Record>,
     #[serde(default)]

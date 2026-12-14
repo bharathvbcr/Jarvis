@@ -63,8 +63,12 @@ func attributeRecord(record computer.Record, operator string) computer.Record {
 func (a *App) replaySink(recorder *Recorder, e *runEntry) func(computer.Record) error {
 	return func(record computer.Record) error {
 		record = attributeRecord(record, a.cfg.Operator)
-		if err := recorder.Record(record); err != nil {
+		prefix, err := recorder.record(record)
+		if err != nil {
 			return err
+		}
+		if prefix != "" && record.Observation != nil {
+			e.recordFrame(record.Observation.ID, prefix)
 		}
 		return e.appendRecord(record)
 	}
