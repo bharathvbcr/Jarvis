@@ -3,6 +3,7 @@ package trace
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -15,34 +16,71 @@ type Journal struct {
 	Error   string           `json:"error,omitempty"`
 }
 
+// ReplayStep captures a single replayed event along with the reconstructed
+// workflow.State immediately before and after reducing that event.
+type ReplayStep struct {
+	Index  int            `json:"index"`
+	Event  workflow.Event `json:"event"`
+	Before workflow.State `json:"before"`
+	After  workflow.State `json:"after"`
+}
+
+// ReplayResult holds the initial admission state, terminal reconstructed state,
+// and per-event stepped snapshots bounded by the 4096-event replay limit.
+type ReplayResult struct {
+	Initial workflow.State `json:"initial"`
+	State   workflow.State `json:"state"`
+	Steps   []ReplayStep   `json:"steps"`
+}
+
 func Replay(capability, raw []byte, inputs map[string]workflow.Value) (workflow.State, error) {
+	res, err := ReplaySteps(capability, raw, inputs)
+	return res.State, err
+}
+
+func ReplaySteps(capability, raw []byte, inputs map[string]workflow.Value) (ReplayResult, error) {
 	p, err := workflow.Compile(capability)
 	if err != nil {
-		return workflow.State{}, err
+		return ReplayResult{}, err
 	}
 	if len(raw) > 16<<20 {
-		return workflow.State{}, errors.New("trace exceeds16 MiB")
+		return ReplayResult{}, errors.New("trace exceeds16 MiB")
 	}
 	var j Journal
 	if err = workflow.DecodeStrict(raw, &j); err != nil {
-		return workflow.State{}, err
+		return ReplayResult{}, err
 	}
 	initial, err := workflow.NewState(p, j.Initial.RunID, j.Initial.SessionID, j.Initial.Epoch)
 	if err != nil {
-		return workflow.State{}, err
+		return ReplayResult{}, err
 	}
 	if !reflect.DeepEqual(initial, j.Initial) {
-		return workflow.State{}, errors.New("trace initial state is not canonical admission")
+		return ReplayResult{}, errors.New("trace initial state is not canonical admission")
 	}
 	if len(j.Events) > 4096 {
-		return workflow.State{}, errors.New("trace event limit exceeded")
+		return ReplayResult{}, errors.New("trace event limit exceeded")
 	}
-	state, err := workflow.Replay(p, j.Initial, j.Events, inputs)
-	if err != nil {
-		return state, err
+	steps := make([]ReplayStep, 0, len(j.Events))
+	s := j.Initial
+	for i, e := range j.Events {
+		next, _, err := workflow.Reduce(p, s, e, inputs)
+		if err != nil {
+			return ReplayResult{Initial: j.Initial, State: s, Steps: steps}, fmt.Errorf("event %d: %w", e.Sequence, err)
+		}
+		steps = append(steps, ReplayStep{
+			Index:  i,
+			Event:  e,
+			Before: s,
+			After:  next,
+		})
+		s = next
 	}
-	if !reflect.DeepEqual(state, j.State) {
-		return state, errors.New("reconstructed state disagrees with recorded terminal state")
+	if !reflect.DeepEqual(s, j.State) {
+		return ReplayResult{Initial: j.Initial, State: s, Steps: steps}, errors.New("reconstructed state disagrees with recorded terminal state")
 	}
-	return state, nil
+	return ReplayResult{
+		Initial: j.Initial,
+		State:   s,
+		Steps:   steps,
+	}, nil
 }
