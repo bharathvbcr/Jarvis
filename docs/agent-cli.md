@@ -203,11 +203,69 @@ nor unlisted files. That conclusion comes from reading the `dc-evidence` and
 | 0 | ok, or help (`-h`, `--help`, `help`) |
 | 1 | The operation ran and failed, the run failed, or verification did not pass |
 | 2 | Usage error (unknown command, invalid flag, bad arguments), or `E_BAD_REQUEST` / `E_TOO_LARGE` |
-| 3 | Refused by the agent gate (`E_AGENT_REFUSED`, `E_PROCESS_SCOPED`) |
+| 3 | Refused by the agent gate (`E_AGENT_REFUSED`, `E_PROCESS_SCOPED`) or promotion approval verification (`E_APPROVAL_REFUSED`) |
 | 4 | A run reached a human gate under `--events` that no one answered, and was cancelled |
 | 5 | `--timeout` passed (`E_TIMEOUT`) |
 
 All `jarvis` commands exit 0 on help (`-h`, `--help`, `help [command]`) and exit 2 on usage or flag errors, writing help and usage diagnostics to stderr. Non-agent commands exit 1 on runtime failures.
+
+## Signed human promotion tokens
+
+For headless CLI and CI/CD pipelines, `jarvis catalog` provides an offline
+Ed25519 approval workflow so a human reviewer can authorize a specific
+capability digest without giving the pipeline or any agent process a signing
+key:
+
+```sh
+# 1. On a human workstation holding the private Ed25519 key (0600, outside .local/):
+jarvis catalog sign --capability examples/balance.json \
+  --key "$HOME/.keys/jarvis-approver.pem" \
+  --key-id reviewer-1 \
+  --ttl 24h \
+  --out approval.json
+
+# 2. In a headless CI/CD pipeline (no TTY required when --approval-token verifies):
+jarvis catalog promote --id bank.balance --revision 1 --approval-token approval.json
+
+# 3. Inspect promotion audit records (including approver_key_id and token_sha256):
+jarvis catalog history --id bank.balance
+```
+
+### Trust store and verification rules
+
+- **Trusted approver keys:** By default, `jarvis catalog promote` loads trusted
+  Ed25519 public keys from `<root>/.local/approvers.json`, or from an explicit
+  read-only path passed via `--approvers PATH` (recommended in CI/CD so same-user
+  agent processes cannot write the trust store):
+
+  ```json
+  {
+    "schema_version": 1,
+    "keys": {
+      "reviewer-1": "<base64-ed25519-public-key-or-PEM>"
+    }
+  }
+  ```
+
+- **Strict decoding and binding:** Approval tokens are decoded with
+  `workflow.DecodeStrict` (rejecting unknown, duplicate, or case-variant fields)
+  and bind `schema_version`, `capability_id`, `revision`, `sha256`, `issued_at`,
+  `expires_at`, and `key_id` under a domain-separated Ed25519 signature.
+- **Refusal behaviour:** Any missing token without a TTY, expired timestamp,
+  untrusted `key_id`, invalid signature, or digest/revision mismatch exits `3`
+  with a structured JSON error on stderr and leaves the catalog and
+  `.local/promotions/<id>.json` untouched.
+- **Interactive fallback:** When `--approval-token` is omitted at an interactive
+  terminal, `jarvis catalog promote` prompts for confirmation before promoting.
+  Piped/non-TTY stdin without `--approval-token` is refused with exit `3`.
+- **Unattended replay:** Verified human-signed promotions leave `promoted_by`
+  empty and record `approver_key_id` and `token_sha256` in
+  `.local/promotions/<id>.json`, so `jarvis replay --unattended` admits them
+  while continuing to refuse agent `--yolo` promotions (`promoted_by: "agent"`).
+- **Private key storage rules:** Never pass private keys or raw secrets on the
+  command line in argv. `jarvis catalog sign --key` reads keys only from a
+  regular file with strict permissions (`0600` or stricter on Unix) and refuses
+  any key path stored inside `<root>/.local/`.
 
 ## Security
 

@@ -182,6 +182,28 @@ type catalogFlags struct {
 	rootFlags
 }
 
+type catalogSignFlags struct {
+	rootFlags
+	capability string
+	key        string
+	keyID      string
+	ttl        time.Duration
+	out        string
+}
+
+type catalogPromoteFlags struct {
+	rootFlags
+	id            string
+	revision      string
+	approvalToken string
+	approvers     string
+}
+
+type catalogHistoryFlags struct {
+	rootFlags
+	id string
+}
+
 type codegenFlags struct {
 	rootFlags
 	capability string
@@ -371,6 +393,55 @@ var commandRegistry = []*commandSpec{
 		run: runCatalog,
 	},
 	{
+		name:    "catalog sign",
+		tokens:  []string{"catalog", "sign"},
+		group:   groupWorkflow,
+		summary: "Sign an offline human promotion approval token for a capability",
+		usage:   "jarvis catalog sign --capability PATH --key KEY_PATH [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &catalogSignFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			fs.StringVar(&o.capability, "capability", "", "capability artifact to compile and sign")
+			fs.StringVar(&o.key, "key", "", "path to Ed25519 private signing key file (0600, outside .local/)")
+			fs.StringVar(&o.keyID, "key-id", "", "approver key ID (defaults to key fingerprint)")
+			fs.DurationVar(&o.ttl, "ttl", 24*time.Hour, "approval token validity duration")
+			fs.StringVar(&o.out, "out", "", "write signed approval token JSON to this file")
+			return o
+		},
+		run: runCatalogSign,
+	},
+	{
+		name:    "catalog promote",
+		tokens:  []string{"catalog", "promote"},
+		group:   groupWorkflow,
+		summary: "Promote a registered capability revision for unattended replay",
+		usage:   "jarvis catalog promote --id ID --revision REV [--approval-token FILE] [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &catalogPromoteFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			fs.StringVar(&o.id, "id", "", "registered capability ID")
+			fs.StringVar(&o.revision, "revision", "", "registered capability revision")
+			fs.StringVar(&o.approvalToken, "approval-token", "", "path to signed human approval token JSON (required without a TTY)")
+			fs.StringVar(&o.approvers, "approvers", "", "path to trusted approvers JSON (defaults to .local/approvers.json)")
+			return o
+		},
+		run: runCatalogPromote,
+	},
+	{
+		name:    "catalog history",
+		tokens:  []string{"catalog", "history"},
+		group:   groupWorkflow,
+		summary: "Show promotion audit history for a catalog capability",
+		usage:   "jarvis catalog history --id ID [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &catalogHistoryFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			fs.StringVar(&o.id, "id", "", "registered capability ID")
+			return o
+		},
+		run: runCatalogHistory,
+	},
+	{
 		name:    "codegen",
 		tokens:  []string{"codegen"},
 		group:   groupWorkflow,
@@ -483,6 +554,13 @@ func lookupCommand(args []string) (*commandSpec, []string, error) {
 		}
 		return findCommandByName("trace replay"), args[2:], nil
 	}
+	if len(args) >= 2 {
+		for _, spec := range commandRegistry {
+			if len(spec.tokens) == 2 && spec.tokens[0] == args[0] && spec.tokens[1] == args[1] {
+				return spec, args[2:], nil
+			}
+		}
+	}
 	for _, spec := range commandRegistry {
 		if len(spec.tokens) == 1 && spec.tokens[0] == args[0] {
 			return spec, args[1:], nil
@@ -542,7 +620,7 @@ func writeTopLevelHelp(w io.Writer) error {
 			if spec.group != group {
 				continue
 			}
-			fmt.Fprintf(&b, "  %-14s%s\n", spec.name, spec.summary)
+			fmt.Fprintf(&b, "  %-18s%s\n", spec.name, spec.summary)
 		}
 	}
 	b.WriteString("\nRun 'jarvis help <command>' or 'jarvis <command> --help' for command-specific flags.\n")

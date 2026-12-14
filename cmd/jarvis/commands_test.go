@@ -13,7 +13,7 @@ import (
 func TestTopLevelHelpListsAllCommandsAndExitsZero(t *testing.T) {
 	allCommands := []string{
 		"doctor", "discover", "budget", "compile", "replay", "drift",
-		"trace replay", "verify", "catalog", "codegen",
+		"trace replay", "verify", "catalog", "catalog sign", "catalog promote", "catalog history", "codegen",
 		"serve", "gusset-check", "ops", "call", "logs",
 	}
 	if len(commandRegistry) != len(allCommands) {
@@ -42,21 +42,24 @@ func TestTopLevelHelpListsAllCommandsAndExitsZero(t *testing.T) {
 
 func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 	expectedFlags := map[string][]string{
-		"doctor":       {"root", "broker", "verifier", "bank", "require-gemini"},
-		"budget":       {"root"},
-		"discover":     {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "fixture", "resume-session", "events", "yolo", "gate-timeout", "export"},
-		"compile":      {"root", "capability", "register"},
-		"replay":       {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "unattended", "events", "yolo", "gate-timeout", "export"},
-		"drift":        {"root", "broker", "verifier", "bank", "capability", "tenant", "pid"},
-		"trace replay": {"root", "capability", "inputs", "trace"},
-		"verify":       {"root", "verifier", "contract", "bundle", "run-id", "session-id", "epoch", "contract-sha256", "capability-sha256", "verifier-sha256", "policy-sha256", "artifacts-root"},
-		"catalog":      {"root"},
-		"codegen":      {"root", "capability", "out"},
-		"serve":        {"root", "broker", "verifier", "bank"},
-		"gusset-check": nil,
-		"ops":          {"root", "timeout", "yolo"},
-		"call":         {"root", "timeout", "yolo", "params"},
-		"logs":         {"path", "tail", "json"},
+		"doctor":          {"root", "broker", "verifier", "bank", "require-gemini"},
+		"budget":          {"root"},
+		"discover":        {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "fixture", "resume-session", "events", "yolo", "gate-timeout", "export"},
+		"compile":         {"root", "capability", "register"},
+		"replay":          {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "unattended", "events", "yolo", "gate-timeout", "export"},
+		"drift":           {"root", "broker", "verifier", "bank", "capability", "tenant", "pid"},
+		"trace replay":    {"root", "capability", "inputs", "trace"},
+		"verify":          {"root", "verifier", "contract", "bundle", "run-id", "session-id", "epoch", "contract-sha256", "capability-sha256", "verifier-sha256", "policy-sha256", "artifacts-root"},
+		"catalog":         {"root"},
+		"catalog sign":    {"root", "capability", "key", "key-id", "ttl", "out"},
+		"catalog promote": {"root", "id", "revision", "approval-token", "approvers"},
+		"catalog history": {"root", "id"},
+		"codegen":         {"root", "capability", "out"},
+		"serve":           {"root", "broker", "verifier", "bank"},
+		"gusset-check":    nil,
+		"ops":             {"root", "timeout", "yolo"},
+		"call":            {"root", "timeout", "yolo", "params"},
+		"logs":            {"path", "tail", "json"},
 	}
 
 	for _, spec := range commandRegistry {
@@ -127,6 +130,9 @@ func TestCommandFlagIsolationExitsUsage(t *testing.T) {
 		{"trace_replay_bundle", []string{"trace", "replay", "--bundle", "x"}},
 		{"verify_yolo", []string{"verify", "--yolo"}},
 		{"catalog_yolo", []string{"catalog", "--yolo"}},
+		{"catalog_sign_yolo", []string{"catalog", "sign", "--yolo"}},
+		{"catalog_promote_yolo", []string{"catalog", "promote", "--yolo"}},
+		{"catalog_history_yolo", []string{"catalog", "history", "--yolo"}},
 		{"codegen_register", []string{"codegen", "--register"}},
 		{"serve_yolo", []string{"serve", "--yolo"}},
 		{"gusset_check_root", []string{"gusset-check", "--root", "."}},

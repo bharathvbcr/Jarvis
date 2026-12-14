@@ -60,13 +60,19 @@ type promoteRequest struct {
 	ID       string `json:"id"`
 	Revision string `json:"revision"`
 }
-type promotion struct {
+
+// Promotion records one catalog promotion event in .local/promotions/<id>.json.
+type Promotion struct {
 	ID         string `json:"id"`
 	Revision   string `json:"revision"`
 	SHA256     string `json:"sha256"`
 	PromotedAt string `json:"promoted_at"`
 	// PromotedBy is "agent" for a yolo-mode promotion; empty for a person.
 	PromotedBy string `json:"promoted_by,omitempty"`
+	// ApproverKeyID and TokenSHA256 are populated for promotions verified
+	// against a signed human approval token.
+	ApproverKeyID string `json:"approver_key_id,omitempty"`
+	TokenSHA256   string `json:"token_sha256,omitempty"`
 }
 
 func (a *App) Configure(r *serve.Router) error {
@@ -118,7 +124,13 @@ func (a *App) Configure(r *serve.Router) error {
 					if err != nil {
 						return empty{}, err
 					}
-					history = append(history, promotion{e.ID, e.Revision, e.SHA256, time.Now().UTC().Format(time.RFC3339Nano), a.cfg.Operator})
+					history = append(history, Promotion{
+						ID:         e.ID,
+						Revision:   e.Revision,
+						SHA256:     e.SHA256,
+						PromotedAt: time.Now().UTC().Format(time.RFC3339Nano),
+						PromotedBy: a.cfg.Operator,
+					})
 					return empty{}, writeJSON(filepath.Join(a.cfg.Root, ".local", "promotions", e.ID+".json"), history)
 				}
 			}
@@ -127,11 +139,11 @@ func (a *App) Configure(r *serve.Router) error {
 		"jarvis.catalog.history": handler(func(_ context.Context, p struct {
 			ID string `json:"id"`
 		}) (struct {
-			History []promotion `json:"history"`
+			History []Promotion `json:"history"`
 		}, error) {
 			h, err := a.history(p.ID)
 			return struct {
-				History []promotion `json:"history"`
+				History []Promotion `json:"history"`
 			}{h}, err
 		}),
 		"jarvis.run.start":     handler(func(_ context.Context, p StartRequest) (runID, error) { id, err := a.Start(p); return runID{id}, err }),
@@ -322,18 +334,24 @@ func (a *App) Configure(r *serve.Router) error {
 	}
 	return a.configureDiscovery(r)
 }
-func (a *App) history(id string) ([]promotion, error) {
+
+// CatalogHistory returns the recorded promotion history for catalog ID.
+func (a *App) CatalogHistory(id string) ([]Promotion, error) {
+	return a.history(id)
+}
+
+func (a *App) history(id string) ([]Promotion, error) {
 	if id == "" || strings.ContainsAny(id, "/\\") || id == ".." {
 		return nil, errors.New("invalid catalog ID")
 	}
 	b, err := readBounded(filepath.Join(a.cfg.Root, ".local", "promotions", id+".json"), 1<<20)
 	if errors.Is(err, os.ErrNotExist) {
-		return []promotion{}, nil
+		return []Promotion{}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var out []promotion
+	var out []Promotion
 	err = json.Unmarshal(b, &out)
 	return out, err
 }
