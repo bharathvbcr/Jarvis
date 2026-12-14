@@ -1243,7 +1243,10 @@ impl Workbench {
 
     fn apply_dialog_path(&mut self, target: DialogTarget, path: PathBuf) {
         let mut text = path.to_string_lossy().into_owned();
-        if target == DialogTarget::ExportPath && !text.is_empty() && !text.ends_with(".zip") {
+        if target == DialogTarget::ExportPath
+            && !text.is_empty()
+            && !text.to_lowercase().ends_with(".zip")
+        {
             text.push_str(".zip");
         }
         match target {
@@ -11678,6 +11681,21 @@ mod tests {
         assert_eq!(recorded[0].filters, super::CAPABILITY_JSON_FILTERS);
         assert_eq!(recorded[1].kind, MockDialogKind::PickFile);
         assert_eq!(recorded[1].filters, super::CONTRACT_JSON_FILTERS);
+    }
+
+    #[test]
+    fn evidence_save_as_keeps_uppercase_zip_extension() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Evidence;
+        let (runner, _calls) =
+            MockDialogRunner::new(vec![MockDialogRunner::ready(Some("/tmp/FOO.ZIP"))]);
+        app.set_dialog_runner(Box::new(runner));
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        harness.get_by_label("Save as…").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().export_path, "/tmp/FOO.ZIP");
     }
 
     #[test]
