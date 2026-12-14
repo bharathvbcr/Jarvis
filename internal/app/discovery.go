@@ -31,6 +31,9 @@ const (
 	discoveryMaxActions     = 40
 	discoveryBudgetTimeout  = 250 * time.Millisecond
 	defaultDiscoveryTimeout = 15 * time.Minute
+	// MaxDiscoveryTimeout is the former fixed discovery limit; a caller may
+	// shorten it but not extend it.
+	MaxDiscoveryTimeout = defaultDiscoveryTimeout
 )
 
 type DiscoveryRequest struct {
@@ -69,7 +72,7 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if err := a.ctx.Err(); err != nil {
 		return "", err
 	}
-	timeout, err := validateTimeoutMS(req.TimeoutMS)
+	timeout, err := validateTimeoutMS(req.TimeoutMS, MaxDiscoveryTimeout)
 	if err != nil {
 		return "", err
 	}

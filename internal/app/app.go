@@ -372,12 +372,17 @@ func (a *App) finishRun(e *runEntry, finalize func(*runEntry)) {
 	close(e.done)
 }
 
-func validateTimeoutMS(ms int64) (time.Duration, error) {
+// MaxRunTimeout is the longest timeout_ms / --timeout a replay run may request.
+const MaxRunTimeout = 24 * time.Hour
+
+// validateTimeoutMS converts a requested timeout to a duration. 0 means "use
+// the default" and is always accepted; anything above max is rejected.
+func validateTimeoutMS(ms int64, max time.Duration) (time.Duration, error) {
 	if ms < 0 {
 		return 0, errors.New("timeout_ms must be non-negative")
 	}
-	if ms > math.MaxInt64/int64(time.Millisecond) {
-		return 0, errors.New("timeout_ms exceeds maximum duration")
+	if ms > math.MaxInt64/int64(time.Millisecond) || time.Duration(ms)*time.Millisecond > max {
+		return 0, fmt.Errorf("timeout_ms exceeds maximum of %s", max)
 	}
 	return time.Duration(ms) * time.Millisecond, nil
 }
@@ -402,7 +407,7 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if err := a.ctx.Err(); err != nil {
 		return "", err
 	}
-	timeout, err := validateTimeoutMS(req.TimeoutMS)
+	timeout, err := validateTimeoutMS(req.TimeoutMS, MaxRunTimeout)
 	if err != nil {
 		return "", err
 	}

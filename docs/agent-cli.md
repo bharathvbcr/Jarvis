@@ -91,7 +91,10 @@ cancelled at the gate's epoch, the run finishes, and the command exits 4. If
 the cancelled run has not finished within 30 seconds, the command still exits
 4. To approve, rerun at a terminal without `--events`, or use the workbench.
 `--timeout` bounds the overall run (`replay` defaults to unbounded; `discover`
-defaults to 15m), exports evidence if `--export` was requested, and exits 5.
+defaults to 15m). It is capped: `replay` accepts at most 24h and `discover` at
+most 15m (the former fixed discovery limit), and a larger value is a usage error
+(exit 2). `jarvis serve` clients' `timeout_ms` is held to the same ceilings and
+is rejected with an error naming the maximum. On expiry the command exports evidence if `--export` was requested, and exits 5.
 A first SIGINT cancels the run, waits up to 30 seconds for evidence
 finalization, writes `--export` if requested, and exits non-zero; a second
 SIGINT aborts immediately without waiting.

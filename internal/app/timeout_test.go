@@ -15,16 +15,16 @@ import (
 )
 
 func TestValidateTimeoutMS(t *testing.T) {
-	if d, err := validateTimeoutMS(0); err != nil || d != 0 {
-		t.Fatalf("validateTimeoutMS(0) = %v, %v; want 0, nil", d, err)
+	if d, err := validateTimeoutMS(0, MaxRunTimeout); err != nil || d != 0 {
+		t.Fatalf("validateTimeoutMS(0, MaxRunTimeout) = %v, %v; want 0, nil", d, err)
 	}
-	if d, err := validateTimeoutMS(2500); err != nil || d != 2500*time.Millisecond {
-		t.Fatalf("validateTimeoutMS(2500) = %v, %v; want 2.5s, nil", d, err)
+	if d, err := validateTimeoutMS(2500, MaxRunTimeout); err != nil || d != 2500*time.Millisecond {
+		t.Fatalf("validateTimeoutMS(2500, MaxRunTimeout) = %v, %v; want 2.5s, nil", d, err)
 	}
-	if _, err := validateTimeoutMS(-1); err == nil {
-		t.Fatal("validateTimeoutMS(-1) unexpectedly succeeded")
+	if _, err := validateTimeoutMS(-1, MaxRunTimeout); err == nil {
+		t.Fatal("validateTimeoutMS(-1, MaxRunTimeout) unexpectedly succeeded")
 	}
-	if _, err := validateTimeoutMS(math.MaxInt64/int64(time.Millisecond) + 1); err == nil {
+	if _, err := validateTimeoutMS(math.MaxInt64/int64(time.Millisecond)+1, MaxRunTimeout); err == nil {
 		t.Fatal("validateTimeoutMS(overflow) unexpectedly succeeded")
 	}
 }
@@ -218,7 +218,7 @@ func TestServeStartAndDiscoveryBackwardCompatibility(t *testing.T) {
 		{"jarvis.run.start", `{"tenant":"west","timeout_ms":5000}`, "tenant must be north or south"},
 		{"jarvis.run.start", `{"tenant":"north","timeout_ms":-1}`, "timeout_ms must be non-negative"},
 		{"jarvis.discovery.start", `{"tenant":"west","task":"hi"}`, "tenant must be north or south"},
-		{"jarvis.discovery.start", `{"tenant":"west","task":"hi","timeout_ms":1200000}`, "tenant must be north or south"},
+		{"jarvis.discovery.start", `{"tenant":"west","task":"hi","timeout_ms":900000}`, "tenant must be north or south"},
 		{"jarvis.discovery.start", `{"tenant":"north","task":"hi","timeout_ms":-1}`, "timeout_ms must be non-negative"},
 	}
 	for _, tc := range cases {
@@ -237,5 +237,42 @@ func TestServeStartAndDiscoveryBackwardCompatibility(t *testing.T) {
 				t.Fatalf("error = %q, want substring %q", serr.Message, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestTimeoutMSUpperBounds(t *testing.T) {
+	root := t.TempDir()
+	a, err := New(context.Background(), Config{
+		Root:   root,
+		Broker: filepath.Join(root, "missing-broker"),
+		Bank:   filepath.Join(root, "missing-bank"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	const runMax, discoveryMax = 24 * time.Hour, 15 * time.Minute // documented ceilings
+	if MaxRunTimeout != runMax || MaxDiscoveryTimeout != discoveryMax {
+		t.Fatalf("ceilings = %s / %s, want %s / %s", MaxRunTimeout, MaxDiscoveryTimeout, runMax, discoveryMax)
+	}
+	ms := func(d time.Duration) int64 { return int64(d / time.Millisecond) }
+	over := func(err error) bool { return err != nil && strings.Contains(err.Error(), "exceeds maximum") }
+
+	_, err = a.Start(StartRequest{Tenant: "north", TimeoutMS: ms(runMax) + 1})
+	if !over(err) {
+		t.Fatalf("Start at max+1ms: got %v, want exceeds-maximum error", err)
+	}
+	_, err = a.Start(StartRequest{Tenant: "north", TimeoutMS: ms(runMax)})
+	if over(err) {
+		t.Fatalf("Start at max rejected: %v", err)
+	}
+	_, err = a.Discover(DiscoveryRequest{Tenant: "north", Task: "check", TimeoutMS: ms(discoveryMax) + 1})
+	if !over(err) {
+		t.Fatalf("Discover at max+1ms: got %v, want exceeds-maximum error", err)
+	}
+	_, err = a.Discover(DiscoveryRequest{Tenant: "north", Task: "check", TimeoutMS: ms(discoveryMax)})
+	if over(err) {
+		t.Fatalf("Discover at max rejected: %v", err)
 	}
 }

@@ -305,13 +305,16 @@ func runCodegen(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdou
 	return err
 }
 
-func validateWatchFlags(w runWatchFlags) (app.AgentMode, error) {
+func validateWatchFlags(w runWatchFlags, maxTimeout time.Duration) (app.AgentMode, error) {
 	mode, err := resolveAgentMode(w.yolo)
 	if err != nil {
 		return "", &exitError{code: exitUsage, err: err}
 	}
 	if w.timeout < 0 || (w.timeoutSet && w.timeout == 0) {
 		return "", &exitError{code: exitUsage, err: errors.New("--timeout must be positive")}
+	}
+	if w.timeout > maxTimeout {
+		return "", &exitError{code: exitUsage, err: fmt.Errorf("--timeout must be at most %s", maxTimeout)}
 	}
 	if w.gateTimeout <= 0 || w.gateTimeout > time.Hour {
 		return "", &exitError{code: exitUsage, err: errors.New("--gate-timeout must be within (0, 1h]")}
@@ -335,7 +338,7 @@ func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, st
 	if err := validatePID(opts.pid); err != nil {
 		return err
 	}
-	mode, err := validateWatchFlags(opts.runWatchFlags)
+	mode, err := validateWatchFlags(opts.runWatchFlags, app.MaxRunTimeout)
 	if err != nil {
 		return err
 	}
@@ -384,7 +387,7 @@ func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, 
 	if err := validatePID(opts.pid); err != nil {
 		return err
 	}
-	mode, err := validateWatchFlags(opts.runWatchFlags)
+	mode, err := validateWatchFlags(opts.runWatchFlags, app.MaxDiscoveryTimeout)
 	if err != nil {
 		return err
 	}

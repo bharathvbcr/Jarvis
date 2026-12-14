@@ -366,3 +366,20 @@ func TestDurationToTimeoutMS(t *testing.T) {
 		t.Fatalf("2s -> %d, want 2000", got)
 	}
 }
+
+func TestTimeoutFlagUpperBounds(t *testing.T) {
+	for _, tc := range []struct {
+		cmd string
+		max time.Duration
+	}{{"replay", 24 * time.Hour}, {"discover", 15 * time.Minute}} {
+		var stdout, stderr bytes.Buffer
+		over := (tc.max + time.Millisecond).String()
+		err := runArgs([]string{tc.cmd, "--timeout", over}, strings.NewReader(""), &stdout, &stderr)
+		if exitCode(err) != exitUsage || err == nil || !strings.Contains(err.Error(), "--timeout must be at most") {
+			t.Fatalf("%s --timeout %s: exit %d (%v), want usage error", tc.cmd, over, exitCode(err), err)
+		}
+		if _, err := validateWatchFlags(runWatchFlags{timeout: tc.max, timeoutSet: true, gateTimeout: time.Minute}, tc.max); err != nil {
+			t.Fatalf("%s at max rejected: %v", tc.cmd, err)
+		}
+	}
+}
