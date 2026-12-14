@@ -244,7 +244,7 @@ go run ./cmd/dev build
 go run ./cmd/dev test
 ```
 
-To reproduce CI release packaging locally (versioned archive, detached `.sha256` checksum, macOS `Info.plist` version stamping, and fresh `build-verification-<os>-<arch>.json` manifest):
+To reproduce CI release packaging locally (versioned archive, macOS `Info.plist` version stamping, fresh `build-verification-<os>-<arch>.json` manifest, and detached `.sha256` checksums for both the archive and manifest — written by `package --version` and `release-evidence --version`):
 
 ```sh
 go run ./cmd/dev build --release --version v0.3.0
@@ -253,7 +253,7 @@ go run ./cmd/dev release-evidence --version v0.3.0
 go run ./cmd/dev package --version v0.3.0
 ```
 
-Tagged `v*` releases are built and published by `.github/workflows/release.yml`. Verify downloaded release archives before extraction with `shasum -a 256 -c SHA256SUMS` (or `sha256sum -c SHA256SUMS`) and `gh attestation verify jarvis-vX.Y.Z-<os>-<arch>.zip --repo bharathvbcr/Jarvis`.
+Tagged `v*` releases are built and published by `.github/workflows/release.yml`. Verify downloaded release archives and build verification manifests before use with `shasum -a 256 -c SHA256SUMS` (or `sha256sum -c SHA256SUMS`) and `gh attestation verify jarvis-vX.Y.Z-<os>-<arch>.zip --repo bharathvbcr/Jarvis` / `gh attestation verify build-verification-<os>-<arch>.json --repo bharathvbcr/Jarvis`.
 
 Bootstrap creates `.local/upstream/` and the ignored Go workspace. An existing
 upstream checkout is moved forward to its pin when it is clean, detached and
