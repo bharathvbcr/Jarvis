@@ -261,7 +261,7 @@ impl BankApp {
             readonly(ui, "Status", &self.status);
         });
         if self.overlay_open {
-            egui::Modal::new(egui::Id::new("session-notice")).show(ui.ctx(), |ui| {
+            egui::Modal::new(egui::Id::unique("session-notice")).show(ui.ctx(), |ui| {
                 ui.heading("Session notice");
                 ui.label("Acknowledge this notice to continue with member services.");
                 if ui.button("Dismiss").clicked() {
@@ -270,7 +270,7 @@ impl BankApp {
             });
         }
         if self.session_expired_open {
-            egui::Modal::new(egui::Id::new("session-expired")).show(ui.ctx(), |ui| {
+            egui::Modal::new(egui::Id::unique("session-expired")).show(ui.ctx(), |ui| {
                 ui.heading("Session expired");
                 ui.label(
                     "Enter the branch passcode to continue. Automation does not know this value.",
