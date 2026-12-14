@@ -81,13 +81,20 @@ stdout carries one JSON object per line. stderr keeps its human-readable lines.
 | `started` | `run_id` |
 | `phase` | `phase`, `epoch`, `controller`, `reason`, on every phase change |
 | `needs_human` | `phase` (`awaiting_approval` or `paused`), `action_id`, `observation_id`, `epoch` |
+| `timeout` | `phase`, `epoch`, `reason`, emitted before `finished` when `--timeout` expires |
+| `cancelled` | `phase`, `epoch`, `reason`, emitted when the run is cancelled by an interrupt |
 | `finished` | `phase` and `run`, the final run view (the shape `jarvis.run.get` returns) |
+| `exported` | `path`, emitted when `--export FILE.zip` writes the finalized run's evidence |
 
 In `--events` mode stdin is not read. At the first human gate the run is
 cancelled at the gate's epoch, the run finishes, and the command exits 4. If
 the cancelled run has not finished within 30 seconds, the command still exits
 4. To approve, rerun at a terminal without `--events`, or use the workbench.
-SIGINT cancels the run as before.
+`--timeout` bounds the overall run (`replay` defaults to unbounded; `discover`
+defaults to 15m), exports evidence if `--export` was requested, and exits 5.
+A first SIGINT cancels the run, waits up to 30 seconds for evidence
+finalization, writes `--export` if requested, and exits non-zero; a second
+SIGINT aborts immediately without waiting.
 
 ## Yolo mode
 
