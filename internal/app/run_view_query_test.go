@@ -392,7 +392,67 @@ func TestTraceReplayRPCReturnsSteppedSnapshots(t *testing.T) {
 	if decoded.Initial == nil || !reflect.DeepEqual(*decoded.Initial, initial) {
 		t.Fatalf("Initial = %+v, want %+v", decoded.Initial, initial)
 	}
-	if len(decoded.Steps) != 1 || !reflect.DeepEqual(decoded.Steps[0].Before, initial) || !reflect.DeepEqual(decoded.Steps[0].After, finalState) {
-		t.Fatalf("Steps = %+v, want 1 step from initial to finalState", decoded.Steps)
+	if len(decoded.Steps) != 1 || !reflect.DeepEqual(decoded.Steps[0].After, finalState) {
+		t.Fatalf("Steps = %+v, want 1 step ending in finalState", decoded.Steps)
+	}
+}
+
+func TestTimelineFacetsCanonicalizeAndFilterExactly(t *testing.T) {
+	a, err := New(context.Background(), Config{Root: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.runs["canon-run"] = &runEntry{view: RunView{RunID: "canon-run", Finished: true, Records: []computer.Record{
+		{Kind: "observation", Stage: "observe", ActionID: "a-observe", Actor: "automation"},
+		{Kind: "observation", Stage: "before", ActionID: "a-before", Actor: "automation"},
+		{Kind: "observation", Stage: "observe_after", ActionID: "a-after", Actor: "automation"},
+		{Kind: "action", Stage: "dispatch", ActionID: "a-dispatch"},
+		{Kind: "action_started", Stage: "action", ActionID: "a-action"},
+	}}}
+	v, err := a.QueryRun(RunQuery{RunID: "canon-run"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before *TimelineFacetOption
+	nBefore := 0
+	for i, opt := range v.Facets.Stages {
+		if opt.Label == "Before" {
+			nBefore++
+			before = &v.Facets.Stages[i]
+		}
+	}
+	if nBefore != 1 || before.Value != "before" || before.Count != 2 {
+		t.Fatalf("stage facets = %+v, want a single Before option (value before, count 2)", v.Facets.Stages)
+	}
+	var system *TimelineFacetOption
+	for i, opt := range v.Facets.Actors {
+		if opt.Label == "System" {
+			system = &v.Facets.Actors[i]
+		}
+	}
+	if system == nil || system.Value != "system" || system.Count != 2 {
+		t.Fatalf("actor facets = %+v, want System (value system, count 2)", v.Facets.Actors)
+	}
+	for _, opt := range v.Facets.Stages {
+		if opt.Label == "Action" && opt.Count != 2 {
+			t.Fatalf("Action stage count = %d, want 2 (dispatch + action)", opt.Count)
+		}
+	}
+
+	got, err := a.QueryRun(RunQuery{RunID: "canon-run", Stage: before.Value})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MatchedRecords != 2 {
+		t.Fatalf("Stage=%q matched %d records %+v, want the 2 before records only", before.Value, got.MatchedRecords, got.Records)
+	}
+	for _, r := range got.Records {
+		if r.ActionID == "a-after" {
+			t.Fatalf("Stage=before returned observe_after record %+v", r)
+		}
+	}
+	sys, err := a.QueryRun(RunQuery{RunID: "canon-run", Actor: system.Value})
+	if err != nil || sys.MatchedRecords != 2 {
+		t.Fatalf("Actor=system matched %d (err %v), want 2", sys.MatchedRecords, err)
 	}
 }

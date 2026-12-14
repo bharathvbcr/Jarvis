@@ -46,6 +46,26 @@ pub fn resolve_frame_id(record: &Record, slot: FrameSlot) -> Option<&str> {
     }
 }
 
+/// Folds stage aliases that share one label into a single wire token, matching
+/// the backend's `canonicalStageValue`.
+fn canonical_stage_value(stage: &str) -> String {
+    match stage.trim() {
+        "observe" | "before" => "before".to_owned(),
+        "observe_after" | "after" => "after".to_owned(),
+        "action" | "dispatch" => "action".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Maps an empty actor to the `system` token, matching the backend's
+/// `canonicalActorValue`.
+fn canonical_actor_value(actor: &str) -> String {
+    match actor.trim() {
+        "" => "system".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 /// Builds fallback facets from locally loaded records when the backend has not
 /// yet supplied full-run facets (for example in legacy snapshots or unit tests).
 pub fn fallback_facets_from_records(records: &[Record]) -> TimelineFacets {
@@ -56,12 +76,11 @@ pub fn fallback_facets_from_records(records: &[Record]) -> TimelineFacets {
         if !rec.kind.is_empty() {
             *kinds.entry(rec.kind.clone()).or_default() += 1;
         }
-        if !rec.stage.is_empty() {
-            *stages.entry(rec.stage.clone()).or_default() += 1;
+        let stage = canonical_stage_value(&rec.stage);
+        if !stage.is_empty() {
+            *stages.entry(stage).or_default() += 1;
         }
-        if !rec.actor.is_empty() {
-            *actors.entry(rec.actor.clone()).or_default() += 1;
-        }
+        *actors.entry(canonical_actor_value(&rec.actor)).or_default() += 1;
     }
     TimelineFacets {
         kinds: build_options(kinds, record_kind_label),
@@ -126,7 +145,7 @@ pub fn facet_combo_box(
     } else {
         format!("{label}: {}", selected_value)
     };
-    egui::ComboBox::from_id_salt(id_salt)
+    egui::ComboBox::new(id_salt, label)
         .selected_text(selected_text)
         .show_ui(ui, |ui| {
             if ui
@@ -472,6 +491,49 @@ mod tests {
         assert_eq!(
             resolve_frame_id(&only_after, FrameSlot::After),
             Some("obs-after")
+        );
+    }
+
+    #[test]
+    fn fallback_facets_canonicalize_stages_and_include_system_actor() {
+        let rec = |stage: &str, actor: &str| -> Record {
+            serde_json::from_value(json!({
+                "kind": "observation",
+                "stage": stage,
+                "action_id": "a",
+                "actor": actor,
+                "epoch": 1
+            }))
+            .unwrap()
+        };
+        let facets = fallback_facets_from_records(&[
+            rec("observe", "automation"),
+            rec("before", "automation"),
+            rec("observe_after", ""),
+            rec("dispatch", ""),
+            rec("action", "automation"),
+        ]);
+        let stages: Vec<(&str, &str, usize)> = facets
+            .stages
+            .iter()
+            .map(|o| (o.value.as_str(), o.label.as_str(), o.count))
+            .collect();
+        assert_eq!(
+            stages,
+            vec![
+                ("action", "Action", 2),
+                ("after", "After", 1),
+                ("before", "Before", 2)
+            ]
+        );
+        let actors: Vec<(&str, &str, usize)> = facets
+            .actors
+            .iter()
+            .map(|o| (o.value.as_str(), o.label.as_str(), o.count))
+            .collect();
+        assert_eq!(
+            actors,
+            vec![("automation", "Automation", 3), ("system", "System", 2)]
         );
     }
 }

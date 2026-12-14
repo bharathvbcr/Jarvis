@@ -923,7 +923,7 @@ func RecordStageLabel(stage string) string {
 // plain-language operator label.
 func ActorLabel(actor string) string {
 	switch actor {
-	case "":
+	case "", "system":
 		return "System"
 	case "automation":
 		return "Automation"
@@ -967,12 +967,10 @@ func computeTimelineFacets(records []computer.Record) *TimelineFacets {
 		if r.Kind != "" {
 			kindCounts[r.Kind]++
 		}
-		if r.Stage != "" {
-			stageCounts[r.Stage]++
+		if stage := canonicalStageValue(r.Stage); stage != "" {
+			stageCounts[stage]++
 		}
-		if r.Actor != "" {
-			actorCounts[r.Actor]++
-		}
+		actorCounts[canonicalActorValue(r.Actor)]++
 	}
 	facets := &TimelineFacets{
 		Kinds:  buildFacetOptions(kindCounts, RecordKindLabel),
@@ -1031,6 +1029,46 @@ func computeRecordFrameLinks(records []computer.Record) []RecordFrameLink {
 	return links
 }
 
+// canonicalStageValue folds the stage aliases that share one operator label
+// into a single wire token: observe/before, observe_after/after and
+// action/dispatch. Other stages are returned trimmed and unchanged.
+func canonicalStageValue(stage string) string {
+	switch s := strings.TrimSpace(stage); s {
+	case "observe", "before":
+		return "before"
+	case "observe_after", "after":
+		return "after"
+	case "action", "dispatch":
+		return "action"
+	default:
+		return s
+	}
+}
+
+// canonicalActorValue maps an empty actor to the "system" token that the
+// timeline facets offer and the filter accepts.
+func canonicalActorValue(actor string) string {
+	if s := strings.TrimSpace(actor); s != "" {
+		return s
+	}
+	return "system"
+}
+
+// stageMatchesFilter reports whether a record stage equals the filter after
+// canonicalisation, comparing either the wire token or its plain label
+// case-insensitively. Matching is exact, not substring: choosing the "before"
+// facet must not also return "observe_after" rows.
+func stageMatchesFilter(token, label, filter string) bool {
+	f := strings.ToLower(strings.TrimSpace(filter))
+	if f == "" {
+		return true
+	}
+	if strings.EqualFold(canonicalStageValue(token), canonicalStageValue(f)) {
+		return true
+	}
+	return label != "" && strings.ToLower(label) == f
+}
+
 func fieldMatchesFilter(token, label, filter string) bool {
 	f := strings.ToLower(strings.TrimSpace(filter))
 	if f == "" {
@@ -1052,7 +1090,7 @@ func recordMatches(r computer.Record, q RunQuery) bool {
 		}
 	}
 	if stage := strings.TrimSpace(q.Stage); stage != "" {
-		if !fieldMatchesFilter(r.Stage, stageLabel, stage) {
+		if !stageMatchesFilter(r.Stage, stageLabel, stage) {
 			return false
 		}
 	}

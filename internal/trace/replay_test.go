@@ -102,10 +102,10 @@ func TestReplayStepsReturnsPerEventStateSnapshots(t *testing.T) {
 	if len(res.Steps) != 2 {
 		t.Fatalf("len(Steps) = %d, want 2", len(res.Steps))
 	}
-	if res.Steps[0].Index != 0 || !reflect.DeepEqual(res.Steps[0].Before, initial) || !reflect.DeepEqual(res.Steps[0].After, s1) || res.Steps[0].Event.Kind != "pause" {
+	if res.Steps[0].Index != 0 || !reflect.DeepEqual(res.Steps[0].After, s1) || res.Steps[0].Event.Kind != "pause" {
 		t.Fatalf("step 0 mismatch: %+v", res.Steps[0])
 	}
-	if res.Steps[1].Index != 1 || !reflect.DeepEqual(res.Steps[1].Before, s1) || !reflect.DeepEqual(res.Steps[1].After, s2) || res.Steps[1].Event.Kind != "cancel" {
+	if res.Steps[1].Index != 1 || !reflect.DeepEqual(res.Steps[0].After, s1) || !reflect.DeepEqual(res.Steps[1].After, s2) || res.Steps[1].Event.Kind != "cancel" {
 		t.Fatalf("step 1 mismatch: %+v", res.Steps[1])
 	}
 
@@ -117,5 +117,31 @@ func TestReplayStepsReturnsPerEventStateSnapshots(t *testing.T) {
 	}
 	if _, err := ReplaySteps(raw, overEncoded, nil); err == nil {
 		t.Fatal("expected error when trace exceeds 4096 events")
+	}
+}
+
+func TestBoundStepsOmitsStepsOverLimit(t *testing.T) {
+	steps := []ReplayStep{{Index: 0}, {Index: 1}, {Index: 2}}
+	kept, truncated, err := BoundSteps(steps, 1<<20)
+	if err != nil || truncated || len(kept) != len(steps) {
+		t.Fatalf("under limit: kept=%d truncated=%v err=%v, want all steps kept", len(kept), truncated, err)
+	}
+	kept, truncated, err = BoundSteps(steps, 16)
+	if err != nil || !truncated || kept != nil {
+		t.Fatalf("over limit: kept=%v truncated=%v err=%v, want no steps and truncated", kept, truncated, err)
+	}
+}
+
+func TestReplayStepOmitsBefore(t *testing.T) {
+	encoded, err := json.Marshal(ReplayStep{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["before"]; ok {
+		t.Fatal("ReplayStep still encodes a before state")
 	}
 }

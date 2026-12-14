@@ -6251,10 +6251,13 @@ fn trace_summary_ui(
         ui.label("Load an offline trace or replay it against a compiled capability to compare reconstructed state.");
         return;
     }
-    let replay_steps = replay
-        .and_then(|p| p.parsed.as_ref())
+    let replay_data = replay.and_then(|p| p.parsed.as_ref());
+    let replay_steps = replay_data
         .map(|r| r.steps.as_slice())
         .filter(|steps| !steps.is_empty());
+    if replay_data.is_some_and(|r| r.steps_truncated) {
+        ui.label("This trace is too large for stepped replay; showing the recorded events without per-step state.");
+    }
     let journal_events = journal
         .and_then(|p| p.parsed.as_ref())
         .map(|j| j.events.as_slice())
@@ -6328,12 +6331,12 @@ fn trace_summary_ui(
                         continue;
                     }
                 }
-                let phase_suffix = replay_steps
-                    .and_then(|steps| steps.get(idx))
-                    .map(|step| {
+                let phase_suffix = replay_data
+                    .and_then(|r| Some((r.step_before(idx)?, r.steps.get(idx)?)))
+                    .map(|(before, step)| {
                         format!(
                             " · {} → {}",
-                            phase_label(&step.before.phase),
+                            phase_label(&before.phase),
                             phase_label(&step.after.phase)
                         )
                     })
@@ -6374,7 +6377,11 @@ fn trace_summary_ui(
                         step.index + 1,
                         humanize_token(ev_kind)
                     ));
-                    state_diff_ui(ui, "offline-trace-step-diff", &step.before, &step.after);
+                    let before = replay_data
+                        .and_then(|r| r.step_before(orig_idx))
+                        .cloned()
+                        .unwrap_or_default();
+                    state_diff_ui(ui, "offline-trace-step-diff", &before, &step.after);
                     technical_details_json(ui, "offline-trace-step-event-json", &step.event);
                 } else if let Some(ev) = event_values.get(orig_idx) {
                     let ev_kind = ev.get("kind").and_then(Value::as_str).unwrap_or("event");
@@ -11502,6 +11509,16 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(2);
 
+        // Each facet ComboBox carries an accessible name.
+        for name in ["Kind", "Stage", "Actor"] {
+            assert!(
+                harness
+                    .query_by_role_and_label(Role::ComboBox, name)
+                    .is_some(),
+                "missing {name} combo box label"
+            );
+        }
+
         // Open Actor facet ComboBox and select plain-language label "Assisted recovery (3)".
         harness.get_by_value("Actor: All").click();
         harness.run_steps(2);
@@ -11666,14 +11683,6 @@ mod tests {
                         "kind": "pause",
                         "reason": "operator pause"
                     },
-                    "before": {
-                        "run_id": "run-off",
-                        "session_id": "sess-off",
-                        "epoch": 1,
-                        "sequence": 0,
-                        "phase": "admitted",
-                        "step_index": 0
-                    },
                     "after": {
                         "run_id": "run-off",
                         "session_id": "sess-off",
@@ -11693,15 +11702,6 @@ mod tests {
                         "epoch": 2,
                         "kind": "cancel",
                         "reason": "operator cancel"
-                    },
-                    "before": {
-                        "run_id": "run-off",
-                        "session_id": "sess-off",
-                        "epoch": 2,
-                        "sequence": 1,
-                        "phase": "paused",
-                        "step_index": 0,
-                        "reason": "operator pause"
                     },
                     "after": {
                         "run_id": "run-off",
@@ -11746,5 +11746,47 @@ mod tests {
         harness.run_steps(2);
         assert_eq!(harness.state().trace_filter_kind, "cancel");
         assert!(harness.query_by_label("1 step(s)  (↑ / ↓)").is_some());
+    }
+
+    #[test]
+    fn truncated_offline_replay_falls_back_to_events_and_says_so() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Evidence;
+        app.trace_replay.set_loaded(Payload::from_value(json!({
+            "state": {"run_id": "r", "session_id": "s", "epoch": 1, "sequence": 0, "phase": "admitted", "step_index": 0},
+            "steps_truncated": true
+        })));
+        app.trace_journal.set_loaded(Payload::from_value(json!({
+            "initial": {"run_id": "r", "session_id": "s", "epoch": 1, "sequence": 0, "phase": "admitted", "step_index": 0},
+            "state": {"run_id": "r", "session_id": "s", "epoch": 1, "sequence": 0, "phase": "admitted", "step_index": 0},
+            "events": [{"sequence": 1, "epoch": 1, "kind": "pause"}]
+        })));
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label_contains("too large for stepped replay")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Offline trace timeline").is_some());
+    }
+
+    #[test]
+    fn replay_step_before_is_reconstructed_from_initial_and_previous_step() {
+        let state = |seq: u64, phase: &str| json!({"run_id": "r", "session_id": "s", "epoch": 1, "sequence": seq, "phase": phase, "step_index": 0});
+        let replay: crate::model::TraceReplay = serde_json::from_value(json!({
+            "initial": state(0, "admitted"),
+            "state": state(2, "cancelled"),
+            "steps": [
+                {"index": 0, "event": {"kind": "pause"}, "after": state(1, "paused")},
+                {"index": 1, "event": {"kind": "cancel"}, "after": state(2, "cancelled")}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(replay.step_before(0).unwrap().phase, "admitted");
+        assert_eq!(replay.step_before(1).unwrap().phase, "paused");
+        assert_eq!(replay.step_before(1).unwrap().sequence, 1);
+        assert!(replay.step_before(3).is_none());
+        assert!(!replay.steps_truncated);
     }
 }

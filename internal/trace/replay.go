@@ -2,6 +2,7 @@
 package trace
 
 import (
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"reflect"
@@ -16,13 +17,32 @@ type Journal struct {
 	Error   string           `json:"error,omitempty"`
 }
 
+// MaxReplayStepsBytes bounds the encoded size of the stepped replay returned to
+// clients so the whole response stays well under the workbench's response cap.
+const MaxReplayStepsBytes = 8 << 20
+
 // ReplayStep captures a single replayed event along with the reconstructed
-// workflow.State immediately before and after reducing that event.
+// workflow.State immediately after reducing it. The state before a step is
+// the previous step's After (or ReplayResult.Initial for the first step), so
+// it is not repeated on the wire.
 type ReplayStep struct {
-	Index  int            `json:"index"`
-	Event  workflow.Event `json:"event"`
-	Before workflow.State `json:"before"`
-	After  workflow.State `json:"after"`
+	Index int            `json:"index"`
+	Event workflow.Event `json:"event"`
+	After workflow.State `json:"after"`
+}
+
+// BoundSteps returns steps unchanged when their JSON encoding fits in limit
+// bytes. Otherwise it returns no steps and true, so callers can report that
+// the stepped view was omitted instead of sending an oversized response.
+func BoundSteps(steps []ReplayStep, limit int) ([]ReplayStep, bool, error) {
+	encoded, err := json.Marshal(steps)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(encoded) > limit {
+		return nil, true, nil
+	}
+	return steps, false, nil
 }
 
 // ReplayResult holds the initial admission state, terminal reconstructed state,
@@ -68,10 +88,9 @@ func ReplaySteps(capability, raw []byte, inputs map[string]workflow.Value) (Repl
 			return ReplayResult{Initial: j.Initial, State: s, Steps: steps}, fmt.Errorf("event %d: %w", e.Sequence, err)
 		}
 		steps = append(steps, ReplayStep{
-			Index:  i,
-			Event:  e,
-			Before: s,
-			After:  next,
+			Index: i,
+			Event: e,
+			After: next,
 		})
 		s = next
 	}

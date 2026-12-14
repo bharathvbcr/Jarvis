@@ -821,7 +821,6 @@ pub struct TraceJournal {
 pub struct TraceReplayStep {
     pub index: usize,
     pub event: Value,
-    pub before: State,
     pub after: State,
 }
 
@@ -832,6 +831,20 @@ pub struct TraceReplay {
     pub initial: Option<State>,
     #[serde(deserialize_with = "null_vec")]
     pub steps: Vec<TraceReplayStep>,
+    /// Set by the backend when the stepped replay was too large to send.
+    pub steps_truncated: bool,
+}
+
+impl TraceReplay {
+    /// Reconstructs the state before step `index`: the initial state for the
+    /// first step, otherwise the previous step's `after` (the wire format does
+    /// not repeat it).
+    pub fn step_before(&self, index: usize) -> Option<&State> {
+        match index {
+            0 => self.initial.as_ref(),
+            n => self.steps.get(n - 1).map(|s| &s.after),
+        }
+    }
 }
 
 /// A bounded line comparison for review; it deliberately does not claim a
