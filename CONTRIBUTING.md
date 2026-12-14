@@ -6,9 +6,12 @@ Thank you for your interest in contributing to Jarvis!
 
 - Read [AGENTS.md](AGENTS.md) and [README.md](README.md) for architecture and
   qualification invariants.
-- Enable the tracked pre-commit hook once after cloning:
+- Enable the tracked pre-commit hook once after cloning (it delegates to
+  `go run ./cmd/dev pre-commit`, which can also be run directly without
+  bootstrapping upstreams):
   ```bash
   git config core.hooksPath .githooks
+  go run ./cmd/dev pre-commit
   ```
 - Run the local security and hygiene checks matching `.github/workflows/security.yml`:
   ```bash
@@ -18,9 +21,11 @@ Thank you for your interest in contributing to Jarvis!
   cargo audit --file desktop/Cargo.lock
   actionlint
   ```
-- Run `go run ./cmd/dev lint` for fast Go (`gofmt`, `go vet`) and desktop Rust
-  (`cargo fmt --check`, `cargo clippy -- -D warnings`) formatting and static
-  analysis checks.
+- Run `go run ./cmd/dev lint` for fast full-repository Go (`gofmt` across every
+  tracked or untracked-but-not-ignored `.go` file, taken from `git ls-files`,
+  plus `go vet`) and desktop
+  Rust (`cargo fmt --check`, `cargo clippy -- -D warnings`) formatting and
+  static analysis checks.
 - Run the full `cmd/dev` verification sequence before opening a PR (this matches
   the GitHub Actions `gate` job):
   - `go run ./cmd/dev bootstrap` — restore pinned upstreams, generate `go.work`,

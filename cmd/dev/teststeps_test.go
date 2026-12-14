@@ -152,8 +152,19 @@ func TestTestStepsIncludeAllLintChecksAndOrderClippyAfterGoJarvis(t *testing.T) 
 	}
 }
 
+// initGitDir makes dir a Git repository: go-fmt takes its file list from Git.
+func initGitDir(t *testing.T, dir string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := git(ctx, dir, "init", "-b", "main"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCheckGofmtFailsOnUnformattedFiles(t *testing.T) {
 	dir := t.TempDir()
+	initGitDir(t, dir)
 	writeFixture(t, dir, "cmd/sample/main.go", []byte("package main\n\nfunc main() {}\n"))
 	writeFixture(t, dir, "internal/sample/sample.go", []byte("package sample\n\nfunc Ok() int { return 1 }\n"))
 
@@ -180,6 +191,62 @@ func TestCheckGofmtFailsOnUnformattedFiles(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "sample.go") || !strings.Contains(log.String(), "sample.go") {
 		t.Fatalf("go-fmt failure did not name %s: err=%v\n%s", badRel, err, log.String())
+	}
+}
+
+func TestCheckGofmtCoversTestsAndExamplesAndSkipsIgnoredDirs(t *testing.T) {
+	dir := t.TempDir()
+	initGitDir(t, dir)
+	writeFixture(t, dir, ".gitignore", []byte(".local/\nbuild/\ndesktop/target/\n"))
+	writeFixture(t, dir, "cmd/sample/main.go", []byte("package main\n\nfunc main() {}\n"))
+	writeFixture(t, dir, "internal/sample/sample.go", []byte("package sample\n\nfunc Ok() int { return 1 }\n"))
+	writeFixture(t, dir, "tests/native-platform/platform_test.go", []byte("package main\n\nfunc ok() {}\n"))
+	writeFixture(t, dir, "examples/generated/balance/capability.go", []byte("package balance\n\nfunc ok() {}\n"))
+	// Unformatted files in skipped directories must not fail go-fmt.
+	for _, skipped := range []string{
+		".local/upstream/bad.go",
+		".git/hooks/bad.go",
+		"build/gen/bad.go",
+		"desktop/target/debug/bad.go",
+	} {
+		writeFixture(t, dir, skipped, []byte("package bad\nfunc   Bad(  )int{return 1}\n"))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	steps := lintSteps(dir)
+	i := slices.IndexFunc(steps, func(s testStep) bool { return s.id == "go-fmt" })
+	if i < 0 {
+		t.Fatal("lintSteps missing go-fmt")
+	}
+
+	var log bytes.Buffer
+	if err := runSteps(ctx, []testStep{steps[i]}, true, &log, execTestStep); err != nil {
+		t.Fatalf("formatted workspace with unformatted skipped dirs failed go-fmt: %v\n%s", err, log.String())
+	}
+
+	for _, target := range []string{
+		filepath.Join("tests", "native-platform", "platform_test.go"),
+		filepath.Join("examples", "generated", "balance", "capability.go"),
+	} {
+		t.Run(filepath.ToSlash(target), func(t *testing.T) {
+			orig, err := os.ReadFile(filepath.Join(dir, target))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { writeFixture(t, dir, target, orig) })
+
+			writeFixture(t, dir, target, []byte("package bad\nfunc   Bad(  )int{return 1}\n"))
+			var out bytes.Buffer
+			err = runSteps(ctx, []testStep{steps[i]}, true, &out, execTestStep)
+			if err == nil {
+				t.Fatalf("unformatted %s passed go-fmt:\n%s", target, out.String())
+			}
+			if !strings.Contains(err.Error(), filepath.Base(target)) {
+				t.Fatalf("go-fmt failure did not name %s: err=%v\n%s", target, err, out.String())
+			}
+		})
 	}
 }
 
