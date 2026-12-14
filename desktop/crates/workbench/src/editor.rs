@@ -461,7 +461,7 @@ impl Document {
                 let target = self.targets.get_mut(&key).expect("key from map");
                 ui.push_id(&key, |ui| {
                     ui.group(|ui| {
-                        let draft_id = ui.id().with("rename-draft");
+                        let draft_id = ui.scope_id().with("rename-draft");
                         let mut name = ui.data(|data| data.get_temp::<String>(draft_id)).unwrap_or_else(|| key.clone());
                         field(ui, "Target key", &mut name, 96);
                         ui.data_mut(|data| data.insert_temp(draft_id, name.clone()));

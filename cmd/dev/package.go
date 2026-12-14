@@ -665,5 +665,15 @@ func writeBuildVerification(ctx context.Context, root, bundles, version, outPath
 	if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
 		return err
 	}
-	return os.WriteFile(outPath, raw, 0644)
+	if err := os.WriteFile(outPath, raw, 0644); err != nil {
+		return err
+	}
+	if version != "" {
+		sum := sha256.Sum256(raw)
+		sumLine := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), filepath.Base(outPath))
+		if err := os.WriteFile(outPath+".sha256", []byte(sumLine), 0644); err != nil {
+			return err
+		}
+	}
+	return nil
 }

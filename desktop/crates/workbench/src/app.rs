@@ -4666,8 +4666,8 @@ impl Workbench {
         if let Some((id, texture)) = &self.texture
             && id == &observation.observation_id
         {
-            let size =
-                texture.size_vec2() * (ui.available_width() / texture.size_vec2().x).min(1.0);
+            let size = texture.resolution_vec2()
+                * (ui.available_width() / texture.resolution_vec2().x).min(1.0);
             let response = ui.add(
                 egui::Image::new(texture)
                     .fit_to_exact_size(size)
@@ -6620,6 +6620,9 @@ mod tests {
     fn harness(app: Workbench) -> Harness<'static, Workbench> {
         Harness::builder()
             .with_size(egui::vec2(1280.0, 900.0))
+            // egui_kittest 0.38 panics on glyphs the bundled fonts lack (e.g. the arrows in
+            // some labels); the app itself renders tofu there, as these tests always did.
+            .allow_missing_glyphs()
             .build_ui_state(|ui, app| app.draw(ui), app)
     }
 
@@ -10470,6 +10473,9 @@ mod tests {
             app.trace_path = "/tmp/trace.json".into();
 
             let mut harness = harness(app);
+            // egui 0.37+ lays the capability editor out taller, which pushes the Compile
+            // buttons below a 900px window where a pointer click cannot reach them.
+            harness.set_size(egui::vec2(1280.0, 1400.0));
             harness.run_steps(2);
             harness.get_by_role_and_label(Role::Button, label).click();
             harness.run_steps(3);
