@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
@@ -216,14 +218,31 @@ type DiscoveryProgress struct {
 	ElapsedMS      int64                  `json:"elapsed_ms"`
 	Budget         DiscoveryBudgetSummary `json:"budget"`
 }
+
+// recordSnapshot is an immutable copy-on-write snapshot of a run's append-only
+// record history together with precomputed observation links and timeline
+// facets. Once stored in runEntry.recordSnap, its published slice prefixes,
+// facets, and maps are never mutated in place.
+type recordSnapshot struct {
+	records     []computer.Record
+	links       []RecordFrameLink
+	facets      *TimelineFacets
+	lastObsID   string
+	lastObsIdx  int
+	kindCounts  map[string]int
+	stageCounts map[string]int
+	actorCounts map[string]int
+}
+
 type runEntry struct {
-	mu        sync.Mutex
-	startedAt time.Time
-	timeout   time.Duration
-	program   *workflow.Program
-	privacy   computer.PrivacyPolicy
-	view      RunView
-	run       *computer.Run
+	mu         sync.Mutex
+	startedAt  time.Time
+	timeout    time.Duration
+	program    *workflow.Program
+	privacy    computer.PrivacyPolicy
+	view       RunView
+	recordSnap atomic.Pointer[recordSnapshot]
+	run        *computer.Run
 	// liveSource replaces run as the source of the live part of the view. It is
 	// nil in production; tests set it to a source whose values are deliberately
 	// shared, to prove Get hands out copies whatever the run returns.
@@ -738,6 +757,149 @@ func (e *runEntry) recordFrame(observationID, prefix string) {
 	e.mu.Unlock()
 }
 
+func snapshotMatchesRecords(snap *recordSnapshot, records []computer.Record) bool {
+	if snap == nil || len(snap.records) != len(records) {
+		return false
+	}
+	if len(records) == 0 {
+		return (snap.records == nil) == (records == nil)
+	}
+	return &snap.records[0] == &records[0]
+}
+
+func buildFacetsFromCounts(kindCounts, stageCounts, actorCounts map[string]int) *TimelineFacets {
+	facets := &TimelineFacets{
+		Kinds:  buildFacetOptions(kindCounts, RecordKindLabel),
+		Stages: buildFacetOptions(stageCounts, RecordStageLabel),
+		Actors: buildFacetOptions(actorCounts, ActorLabel),
+	}
+	if len(facets.Kinds) == 0 && len(facets.Stages) == 0 && len(facets.Actors) == 0 {
+		return nil
+	}
+	return facets
+}
+
+func buildRecordSnapshot(records []computer.Record) *recordSnapshot {
+	if len(records) == 0 {
+		return &recordSnapshot{
+			records:    records,
+			lastObsIdx: -1,
+		}
+	}
+	links := computeRecordFrameLinks(records)
+	lastObsID := ""
+	lastObsIdx := -1
+	kindCounts := map[string]int{}
+	stageCounts := map[string]int{}
+	actorCounts := map[string]int{}
+	for i, r := range records {
+		if r.Observation != nil && r.Observation.ID != "" {
+			lastObsID = r.Observation.ID
+			lastObsIdx = i
+		}
+		if r.Kind != "" {
+			kindCounts[r.Kind]++
+		}
+		if stage := canonicalStageValue(r.Stage); stage != "" {
+			stageCounts[stage]++
+		}
+		actorCounts[canonicalActorValue(r.Actor)]++
+	}
+	return &recordSnapshot{
+		records:     records,
+		links:       links,
+		facets:      buildFacetsFromCounts(kindCounts, stageCounts, actorCounts),
+		lastObsID:   lastObsID,
+		lastObsIdx:  lastObsIdx,
+		kindCounts:  kindCounts,
+		stageCounts: stageCounts,
+		actorCounts: actorCounts,
+	}
+}
+
+func appendRecordSnapshot(prev *recordSnapshot, owned computer.Record) *recordSnapshot {
+	var (
+		prevRecords     []computer.Record
+		prevLinks       []RecordFrameLink
+		prevLastObsID   string
+		prevLastObsIdx  = -1
+		prevKindCounts  map[string]int
+		prevStageCounts map[string]int
+		prevActorCounts map[string]int
+	)
+	if prev != nil {
+		prevRecords = prev.records
+		prevLinks = prev.links
+		prevLastObsID = prev.lastObsID
+		prevLastObsIdx = prev.lastObsIdx
+		prevKindCounts = prev.kindCounts
+		prevStageCounts = prev.stageCounts
+		prevActorCounts = prev.actorCounts
+	}
+
+	nextIdx := len(prevRecords)
+	// Readers only read snap.records[:len(prevRecords)], and appendRecord is
+	// serialized by e.mu, so appending at index nextIdx never mutates any
+	// element visible to concurrent readers.
+	nextRecords := append(prevRecords, owned)
+
+	newLink := RecordFrameLink{BeforeObservationID: prevLastObsID}
+	var nextLinks []RecordFrameLink
+	nextLastObsID := prevLastObsID
+	nextLastObsIdx := prevLastObsIdx
+
+	if owned.Observation != nil && owned.Observation.ID != "" {
+		obsID := owned.Observation.ID
+		// Copy links before backfilling AfterObservationID so concurrent
+		// readers holding prev.links never observe in-place mutation.
+		nextLinks = make([]RecordFrameLink, len(prevLinks)+1)
+		copy(nextLinks, prevLinks)
+		start := prevLastObsIdx
+		if start < 0 {
+			start = 0
+		}
+		for i := start; i < len(prevLinks); i++ {
+			nextLinks[i].AfterObservationID = obsID
+		}
+		nextLinks[len(prevLinks)] = newLink
+		nextLastObsID = obsID
+		nextLastObsIdx = nextIdx
+	} else {
+		nextLinks = append(prevLinks, newLink)
+	}
+
+	kindCounts := maps.Clone(prevKindCounts)
+	if kindCounts == nil {
+		kindCounts = map[string]int{}
+	}
+	if owned.Kind != "" {
+		kindCounts[owned.Kind]++
+	}
+	stageCounts := maps.Clone(prevStageCounts)
+	if stageCounts == nil {
+		stageCounts = map[string]int{}
+	}
+	if stage := canonicalStageValue(owned.Stage); stage != "" {
+		stageCounts[stage]++
+	}
+	actorCounts := maps.Clone(prevActorCounts)
+	if actorCounts == nil {
+		actorCounts = map[string]int{}
+	}
+	actorCounts[canonicalActorValue(owned.Actor)]++
+
+	return &recordSnapshot{
+		records:     nextRecords,
+		links:       nextLinks,
+		facets:      buildFacetsFromCounts(kindCounts, stageCounts, actorCounts),
+		lastObsID:   nextLastObsID,
+		lastObsIdx:  nextLastObsIdx,
+		kindCounts:  kindCounts,
+		stageCounts: stageCounts,
+		actorCounts: actorCounts,
+	}
+}
+
 // appendRecord stores a frame-free copy of record in the run view. Frames are
 // evidence files (jarvis.frame.get serves them); the view never carries them.
 //
@@ -752,7 +914,15 @@ func (e *runEntry) appendRecord(record computer.Record) error {
 	}
 	owned := ownedCopy(record)
 	e.mu.Lock()
-	e.view.Records = append(e.view.Records, owned)
+	prev := e.recordSnap.Load()
+	if !snapshotMatchesRecords(prev, e.view.Records) {
+		// Clone e.view.Records before appending so truncations in tests never
+		// overwrite a backing array still referenced by a published snapshot.
+		prev = buildRecordSnapshot(slices.Clone(e.view.Records))
+	}
+	next := appendRecordSnapshot(prev, owned)
+	e.view.Records = next.records
+	e.recordSnap.Store(next)
 	e.mu.Unlock()
 	return nil
 }
@@ -803,42 +973,52 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 		return RunView{}, err
 	}
 	geminiConfigured := a.geminiConfigured()
+
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if cursor < 0 || cursor > len(e.view.Records) {
-		return RunView{}, errRecordCursor
+	snap := e.recordSnap.Load()
+	if !snapshotMatchesRecords(snap, e.view.Records) {
+		snap = buildRecordSnapshot(e.view.Records)
+		e.recordSnap.Store(snap)
 	}
-	allRecords := e.view.Records
-	total := len(allRecords)
-	allLinks := computeRecordFrameLinks(allRecords)
 	v := e.view
-	v.Facets = computeTimelineFacets(allRecords)
-	v.Records = allRecords[cursor:]
-	v.RecordLinks = allLinks[cursor:]
-	if sel != nil {
-		v.Records, v.RecordLinks, v.MatchedRecords, v.Offset = sel(v.Records, v.RecordLinks)
-	}
 	v.Assisted = e.assisted
-	v.TotalRecords = total
-	if v.DiscoveryProgress != nil && !v.Finished && !e.startedAt.IsZero() {
+	if v.DiscoveryProgress != nil {
 		p := *v.DiscoveryProgress
-		p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+		if !v.Finished && !e.startedAt.IsZero() {
+			p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+		}
 		v.DiscoveryProgress = &p
 	}
 	live := e.liveSource
 	if live == nil && e.run != nil {
 		live = e.run
 	}
+	program := e.program
+	assistanceRunning := e.assistanceRunning
+	assistanceUsed := e.assistanceUsed
+	e.mu.Unlock()
+
+	total := len(snap.records)
+	if cursor < 0 || cursor > total {
+		return RunView{}, errRecordCursor
+	}
+	v.Facets = snap.facets
+	v.Records = snap.records[cursor:]
+	v.RecordLinks = snap.links[cursor:]
+	if sel != nil {
+		v.Records, v.RecordLinks, v.MatchedRecords, v.Offset = sel(v.Records, v.RecordLinks)
+	}
+	v.TotalRecords = total
 	if live != nil {
 		v.State = live.Snapshot()
 		v.Observation = live.Observation()
 		v.Controller = live.Controller()
 		v.Interventions = live.Interventions()
 	}
-	v.AssistanceReadiness = computeAssistanceReadiness(e, v.State, v.Observation, live != nil, geminiConfigured)
+	v.AssistanceReadiness = computeAssistanceReadinessFrom(v.Assisted, v.Finished, assistanceRunning, assistanceUsed, v.State, v.Observation, live != nil, geminiConfigured)
 	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
-		if e.program != nil {
-			v.PendingActionID = v.State.ActionID(e.program)
+		if program != nil {
+			v.PendingActionID = v.State.ActionID(program)
 		}
 		if v.Observation != nil {
 			diagnostic := computer.Diagnose(v.Capability.Targets[v.Capability.Steps[v.State.StepIndex].Target], *v.Observation)
@@ -908,13 +1088,14 @@ func (a *App) QueryRun(q RunQuery) (RunView, error) {
 	if limit > maxTimelinePageLimit {
 		limit = maxTimelinePageLimit
 	}
+	cq := compileRunQuery(q)
 	return a.runView(q.RunID, q.CursorRecords, func(source []computer.Record, links []RecordFrameLink) ([]computer.Record, []RecordFrameLink, int, int) {
 		matched := 0
 		pageCap := min(limit, len(source))
 		page := make([]computer.Record, 0, pageCap)
 		pageLinks := make([]RecordFrameLink, 0, pageCap)
 		for i, rec := range source {
-			if !recordMatches(rec, q) {
+			if !recordMatches(rec, cq) {
 				continue
 			}
 			if matched >= q.Offset && len(page) < limit {
@@ -1116,73 +1297,109 @@ func canonicalActorValue(actor string) string {
 	return "system"
 }
 
-// stageMatchesFilter reports whether a record stage equals the filter after
-// canonicalisation, comparing either the wire token or its plain label
-// case-insensitively. Matching is exact, not substring: choosing the "before"
-// facet must not also return "observe_after" rows.
-func stageMatchesFilter(token, label, filter string) bool {
-	f := strings.ToLower(strings.TrimSpace(filter))
-	if f == "" {
-		return true
-	}
-	if strings.EqualFold(canonicalStageValue(token), canonicalStageValue(f)) {
-		return true
-	}
-	return label != "" && strings.ToLower(label) == f
+type compiledRunQuery struct {
+	kind           string
+	stage          string
+	canonicalStage string
+	actor          string
+	query          string
+	hasEpoch       bool
+	epoch          uint64
+	refusalsOnly   bool
 }
 
-func fieldMatchesFilter(token, label, filter string) bool {
-	f := strings.ToLower(strings.TrimSpace(filter))
-	if f == "" {
-		return true
+func compileRunQuery(q RunQuery) compiledRunQuery {
+	stage := strings.ToLower(strings.TrimSpace(q.Stage))
+	cq := compiledRunQuery{
+		kind:           strings.ToLower(strings.TrimSpace(q.Kind)),
+		stage:          stage,
+		canonicalStage: canonicalStageValue(stage),
+		actor:          strings.ToLower(strings.TrimSpace(q.Actor)),
+		query:          strings.ToLower(strings.TrimSpace(q.Query)),
+		refusalsOnly:   q.RefusalsOnly,
 	}
-	if strings.Contains(strings.ToLower(token), f) {
-		return true
+	if q.Epoch != nil {
+		cq.hasEpoch = true
+		cq.epoch = *q.Epoch
 	}
-	return label != "" && strings.Contains(strings.ToLower(label), f)
+	return cq
 }
 
-func recordMatches(r computer.Record, q RunQuery) bool {
-	kindLabel := RecordKindLabel(r.Kind)
-	stageLabel := RecordStageLabel(r.Stage)
-	actorLabel := ActorLabel(r.Actor)
-	if kind := strings.TrimSpace(q.Kind); kind != "" {
-		if !fieldMatchesFilter(r.Kind, kindLabel, kind) {
-			return false
-		}
+// stageMatchesCompiledFilter reports whether a record stage equals a
+// pre-normalized filter after canonicalisation, comparing either the wire token
+// or its plain label case-insensitively. Matching is exact, not substring:
+// choosing the "before" facet must not also return "observe_after" rows.
+func stageMatchesCompiledFilter(token, label, filter, canonicalFilter string) bool {
+	if filter == "" {
+		return true
 	}
-	if stage := strings.TrimSpace(q.Stage); stage != "" {
-		if !stageMatchesFilter(r.Stage, stageLabel, stage) {
-			return false
-		}
+	if strings.EqualFold(canonicalStageValue(token), canonicalFilter) {
+		return true
 	}
-	if actor := strings.TrimSpace(q.Actor); actor != "" {
-		if !fieldMatchesFilter(r.Actor, actorLabel, actor) {
-			return false
-		}
+	return label != "" && strings.ToLower(label) == filter
+}
+
+func fieldMatchesCompiledFilter(token, label, filter string) bool {
+	if filter == "" {
+		return true
 	}
-	if q.Epoch != nil && r.Epoch != *q.Epoch {
+	if strings.Contains(strings.ToLower(token), filter) {
+		return true
+	}
+	return label != "" && strings.Contains(strings.ToLower(label), filter)
+}
+
+func recordMatches(r computer.Record, cq compiledRunQuery) bool {
+	if cq.hasEpoch && r.Epoch != cq.epoch {
 		return false
 	}
-	if q.RefusalsOnly {
+	if cq.refusalsOnly {
 		if r.Reason == "" && !strings.Contains(strings.ToLower(r.Kind), "refus") {
 			return false
 		}
 	}
-	if query := strings.ToLower(strings.TrimSpace(q.Query)); query != "" {
-		matched := strings.Contains(strings.ToLower(r.Kind), query) ||
-			strings.Contains(strings.ToLower(kindLabel), query) ||
-			strings.Contains(strings.ToLower(r.Stage), query) ||
-			strings.Contains(strings.ToLower(stageLabel), query) ||
-			strings.Contains(strings.ToLower(r.ActionID), query) ||
-			strings.Contains(strings.ToLower(r.Actor), query) ||
-			strings.Contains(strings.ToLower(actorLabel), query) ||
-			strings.Contains(strings.ToLower(r.Reason), query) ||
-			strings.Contains(strings.ToLower(r.StepKind), query) ||
-			strings.Contains(strings.ToLower(r.RecoveryID), query)
+	var kindLabel, stageLabel, actorLabel string
+	if cq.kind != "" {
+		kindLabel = RecordKindLabel(r.Kind)
+		if !fieldMatchesCompiledFilter(r.Kind, kindLabel, cq.kind) {
+			return false
+		}
+	}
+	if cq.stage != "" {
+		stageLabel = RecordStageLabel(r.Stage)
+		if !stageMatchesCompiledFilter(r.Stage, stageLabel, cq.stage, cq.canonicalStage) {
+			return false
+		}
+	}
+	if cq.actor != "" {
+		actorLabel = ActorLabel(r.Actor)
+		if !fieldMatchesCompiledFilter(r.Actor, actorLabel, cq.actor) {
+			return false
+		}
+	}
+	if cq.query != "" {
+		if cq.kind == "" {
+			kindLabel = RecordKindLabel(r.Kind)
+		}
+		if cq.stage == "" {
+			stageLabel = RecordStageLabel(r.Stage)
+		}
+		if cq.actor == "" {
+			actorLabel = ActorLabel(r.Actor)
+		}
+		matched := strings.Contains(strings.ToLower(r.Kind), cq.query) ||
+			strings.Contains(strings.ToLower(kindLabel), cq.query) ||
+			strings.Contains(strings.ToLower(r.Stage), cq.query) ||
+			strings.Contains(strings.ToLower(stageLabel), cq.query) ||
+			strings.Contains(strings.ToLower(r.ActionID), cq.query) ||
+			strings.Contains(strings.ToLower(r.Actor), cq.query) ||
+			strings.Contains(strings.ToLower(actorLabel), cq.query) ||
+			strings.Contains(strings.ToLower(r.Reason), cq.query) ||
+			strings.Contains(strings.ToLower(r.StepKind), cq.query) ||
+			strings.Contains(strings.ToLower(r.RecoveryID), cq.query)
 		if !matched && r.Observation != nil {
-			matched = strings.Contains(strings.ToLower(r.Observation.ID), query) ||
-				strings.Contains(strings.ToLower(r.Observation.Window.Title), query)
+			matched = strings.Contains(strings.ToLower(r.Observation.ID), cq.query) ||
+				strings.Contains(strings.ToLower(r.Observation.Window.Title), cq.query)
 		}
 		if !matched {
 			return false
