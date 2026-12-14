@@ -245,12 +245,22 @@ func checkStagedRustfmt(ctx context.Context, root, tmpDir string, stagedRust []s
 	if err != nil {
 		return fmt.Errorf("pre-commit [rustfmt]: %w", err)
 	}
-	paths, err := materializeStagedFiles(ctx, root, tmpDir, stagedRust)
-	if err != nil {
+	// rustfmt follows `mod foo;` declarations from a crate root, so the staged
+	// files are checked inside a checkout of every staged .rs blob, not just the
+	// changed ones; otherwise a staged lib.rs fails with "file not found for module".
+	treeDir := filepath.Join(tmpDir, "rustfmt-tree")
+	if err := checkoutStagedRust(ctx, root, treeDir); err != nil {
 		return err
 	}
+	paths := make([]string, 0, len(stagedRust))
+	for _, rel := range stagedRust {
+		if err := validateRelativeGitPath(rel); err != nil {
+			return fmt.Errorf("pre-commit: %w", err)
+		}
+		paths = append(paths, filepath.FromSlash(rel))
+	}
 	args := append([]string{"--edition", edition, "--check"}, paths...)
-	cmd := newCommand(ctx, nil, tmpDir, "rustfmt", args...)
+	cmd := newCommand(ctx, nil, treeDir, "rustfmt", args...)
 	cmd.Stdout, cmd.Stderr = w, w
 	ownProcessGroup(cmd)
 	err = cmd.Run()
@@ -261,6 +271,32 @@ func checkStagedRustfmt(ctx context.Context, root, tmpDir string, stagedRust []s
 	if err != nil {
 		fmt.Fprintf(w, "pre-commit [rustfmt]: staged Rust files are not formatted with rustfmt (edition %s); run `cargo fmt --manifest-path desktop/Cargo.toml` and re-stage them.\n", edition)
 		return fmt.Errorf("pre-commit [rustfmt]: staged Rust files need formatting (edition %s): %w", edition, err)
+	}
+	return nil
+}
+
+// checkoutStagedRust writes every .rs blob of the Git index into treeDir,
+// preserving relative paths, without touching the working tree or the index.
+func checkoutStagedRust(ctx context.Context, root, treeDir string) error {
+	list, err := gitStdout(ctx, root, "ls-files", "-z", "--cached", "--", "*.rs")
+	if err != nil {
+		return fmt.Errorf("pre-commit [rustfmt]: list indexed Rust files: %w", err)
+	}
+	if err := os.MkdirAll(treeDir, 0700); err != nil {
+		return fmt.Errorf("pre-commit [rustfmt]: create staged tree: %w", err)
+	}
+	cmd := newCommand(ctx, nil, root, "git", "checkout-index", "-z", "--stdin", "--prefix="+treeDir+string(filepath.Separator))
+	cmd.Stdin = bytes.NewReader(list)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	ownProcessGroup(cmd)
+	err = cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
+	stopProcessGroup(cmd)
+	if err != nil {
+		return fmt.Errorf("pre-commit [rustfmt]: check out staged Rust files: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
 }

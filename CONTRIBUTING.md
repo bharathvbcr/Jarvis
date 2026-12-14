@@ -21,8 +21,9 @@ Thank you for your interest in contributing to Jarvis!
   cargo audit --file desktop/Cargo.lock
   actionlint
   ```
-- Run `go run ./cmd/dev lint` for fast full-repository Go (`gofmt` across
-  `cmd/`, `internal/`, `tests/`, and `examples/`, plus `go vet`) and desktop
+- Run `go run ./cmd/dev lint` for fast full-repository Go (`gofmt` across every
+  tracked or untracked-but-not-ignored `.go` file, taken from `git ls-files`,
+  plus `go vet`) and desktop
   Rust (`cargo fmt --check`, `cargo clippy -- -D warnings`) formatting and
   static analysis checks.
 - Run the full `cmd/dev` verification sequence before opening a PR (this matches

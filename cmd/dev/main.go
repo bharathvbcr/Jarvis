@@ -273,7 +273,11 @@ func lintSteps(root string) []testStep {
 			name: "go",
 			args: []string{"gofmt", "-l"},
 			run: func(ctx context.Context, w io.Writer) error {
-				return checkGofmt(ctx, root, nil, w)
+				paths, err := discoverGoFiles(ctx, root)
+				if err != nil {
+					return fmt.Errorf("gofmt: discover Go files: %w", err)
+				}
+				return checkGofmt(ctx, root, paths, w)
 			},
 		},
 		{id: "go-vet", dir: root, name: "go", args: []string{"vet", "./..."}},

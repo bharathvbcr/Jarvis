@@ -152,8 +152,19 @@ func TestTestStepsIncludeAllLintChecksAndOrderClippyAfterGoJarvis(t *testing.T) 
 	}
 }
 
+// initGitDir makes dir a Git repository: go-fmt takes its file list from Git.
+func initGitDir(t *testing.T, dir string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := git(ctx, dir, "init", "-b", "main"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCheckGofmtFailsOnUnformattedFiles(t *testing.T) {
 	dir := t.TempDir()
+	initGitDir(t, dir)
 	writeFixture(t, dir, "cmd/sample/main.go", []byte("package main\n\nfunc main() {}\n"))
 	writeFixture(t, dir, "internal/sample/sample.go", []byte("package sample\n\nfunc Ok() int { return 1 }\n"))
 
@@ -185,6 +196,8 @@ func TestCheckGofmtFailsOnUnformattedFiles(t *testing.T) {
 
 func TestCheckGofmtCoversTestsAndExamplesAndSkipsIgnoredDirs(t *testing.T) {
 	dir := t.TempDir()
+	initGitDir(t, dir)
+	writeFixture(t, dir, ".gitignore", []byte(".local/\nbuild/\ndesktop/target/\n"))
 	writeFixture(t, dir, "cmd/sample/main.go", []byte("package main\n\nfunc main() {}\n"))
 	writeFixture(t, dir, "internal/sample/sample.go", []byte("package sample\n\nfunc Ok() int { return 1 }\n"))
 	writeFixture(t, dir, "tests/native-platform/platform_test.go", []byte("package main\n\nfunc ok() {}\n"))

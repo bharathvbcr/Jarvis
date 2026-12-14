@@ -37,7 +37,7 @@ Run the same `cmd/dev` commands that the GitHub Actions `gate` job runs before o
 ```bash
 go run ./cmd/dev pre-commit    # run staged commit guardrails (tracked-ignored, gitleaks, gofmt, rustfmt, actionlint) without requiring bootstrap
 go run ./cmd/dev bootstrap     # clone pinned upstreams, write go.work, and run check-pins
-go run ./cmd/dev lint          # full-repo gofmt (cmd, internal, tests, examples), go vet, desktop cargo fmt --check, and desktop cargo clippy -D warnings
+go run ./cmd/dev lint          # full-repo gofmt (every tracked or non-ignored untracked .go file, via git ls-files), go vet, desktop cargo fmt --check, and desktop cargo clippy -D warnings
 go run ./cmd/dev test          # lint checks, Go & Cargo suites, dc-verify, strict spec validation, boundary check, and cgo Gusset race/check steps on unix
 go run ./cmd/dev build         # compile native Cargo binaries, link build/jarvis with cgo, run gusset-check, and bundle JarvisWorkbench.app on macOS
 go run ./cmd/dev check-specs   # standalone spec validation when devcouncil is already on PATH

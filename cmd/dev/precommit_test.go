@@ -290,3 +290,94 @@ func TestPreCommitHookWrapperFailsClosedWithoutGo(t *testing.T) {
 		t.Fatalf("unexpected hook output without go:\n%s", out)
 	}
 }
+
+func TestPreCommitRustfmtResolvesOutOfLineModulesAgainstTheIndex(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake shell tools require unix")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	repo := initPreCommitTestRepo(t)
+	bin := t.TempDir()
+	symlinkRealTool(t, bin, "git")
+	symlinkRealTool(t, bin, "rustfmt")
+	writeFakeTool(t, bin, "gitleaks", "#!/bin/sh\nexit 0\n")
+	t.Setenv("PATH", bin)
+
+	const crate = "desktop/crates/demo/src/"
+	writeFixture(t, repo, crate+"lib.rs", []byte("pub fn one() {}\n"))
+	writeFixture(t, repo, crate+"foo.rs", []byte("pub fn foo() {}\n"))
+	if _, err := git(ctx, repo, "add", "."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := git(ctx, repo, "commit", "-m", "crate"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage only the crate root; foo.rs is committed but not staged.
+	writeFixture(t, repo, crate+"lib.rs", []byte("mod foo;\n\npub fn one() {}\n"))
+	if _, err := git(ctx, repo, "add", crate+"lib.rs"); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := runPreCommit(ctx, repo, &out); err != nil {
+		t.Fatalf("formatted lib.rs declaring an unstaged module failed: %v\n%s", err, out.String())
+	}
+
+	// A misformatted staged file must still fail.
+	writeFixture(t, repo, crate+"lib.rs", []byte("mod foo;\n\npub fn   one( ){}\n"))
+	if _, err := git(ctx, repo, "add", crate+"lib.rs"); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	err := runPreCommit(ctx, repo, &out)
+	if err == nil || !strings.Contains(err.Error(), "pre-commit [rustfmt]") {
+		t.Fatalf("misformatted staged lib.rs: err = %v, want rustfmt failure\n%s", err, out.String())
+	}
+}
+
+func TestLintGoFmtStepUsesGitFileListNotTheWholeTree(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	repo := initPreCommitTestRepo(t)
+	writeFixture(t, repo, ".gitignore", []byte("ignored.txt\n.gitpulse/\n"))
+	writeFixture(t, repo, "ok/ok.go", []byte("package ok\n"))
+	writeFixture(t, repo, ".gitpulse/worktrees/other/bad.go", []byte("package bad\nfunc   Bad(  )int{return 1}\n"))
+	if _, err := git(ctx, repo, "add", ".gitignore", "ok/ok.go"); err != nil {
+		t.Fatal(err)
+	}
+
+	var gofmtStep testStep
+	for _, s := range lintSteps(repo) {
+		if s.id == "go-fmt" {
+			gofmtStep = s
+		}
+	}
+	if gofmtStep.run == nil {
+		t.Fatal("lint plan has no go-fmt step")
+	}
+	var out bytes.Buffer
+	if err := gofmtStep.run(ctx, &out); err != nil {
+		t.Fatalf("go-fmt failed on a file under an ignored directory: %v\n%s", err, out.String())
+	}
+
+	// An unformatted tracked file must fail.
+	writeFixture(t, repo, "ok/bad.go", []byte("package ok\nfunc   Bad(  )int{return 1}\n"))
+	if _, err := git(ctx, repo, "add", "ok/bad.go"); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	err := gofmtStep.run(ctx, &out)
+	if err == nil || !strings.Contains(err.Error(), "ok/bad.go") {
+		t.Fatalf("go-fmt err = %v, want unformatted ok/bad.go\n%s", err, out.String())
+	}
+}
+
+func TestCheckGofmtRefusesAnEmptyPathList(t *testing.T) {
+	var out bytes.Buffer
+	if err := checkGofmt(context.Background(), t.TempDir(), nil, &out); err == nil {
+		t.Fatal("checkGofmt(nil paths) = nil, want an error")
+	}
+}
