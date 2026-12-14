@@ -1,0 +1,32 @@
+name: Prune and measure Rust cache
+description: Remove incremental and doc directories under cached Cargo target paths and report disk usage before cache save.
+
+runs:
+  using: composite
+  steps:
+    - name: Prune and measure Rust cache
+      shell: bash
+      run: |
+        for target_dir in \
+          desktop/target \
+          .local/upstream/Manvi/native/target \
+          .local/upstream/DevCouncil/rust/target \
+          .local/upstream/DevCouncil/rust/gusset-engine/target; do
+          if [ -d "$target_dir" ]; then
+            find "$target_dir" -type d \( -name incremental -o -name doc \) -prune -exec rm -rf {} +
+          fi
+        done
+        for cache_path in \
+          "$HOME/.cargo/registry/index" \
+          "$HOME/.cargo/registry/cache" \
+          "$HOME/.cargo/git/db" \
+          desktop/target \
+          .local/upstream/Manvi/native/target \
+          .local/upstream/DevCouncil/rust/target \
+          .local/upstream/DevCouncil/rust/gusset-engine/target; do
+          if [ -e "$cache_path" ]; then
+            du -sh "$cache_path"
+          else
+            printf '0\t%s (not present)\n' "$cache_path"
+          fi
+        done

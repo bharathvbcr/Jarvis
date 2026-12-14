@@ -33,18 +33,6 @@ concurrency:
   group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
-env:
-  # The Rust toolchain for Jarvis's own desktop workspace and Manvi's native
-  # one: the version Manvi pins (scripts/tool-versions.env RUST_TOOLCHAIN) and
-  # desktop/Cargo.toml's rust-version floor. A named version, not `stable`: a
-  # new release adds lints and can turn main red on a day nothing changed here.
-  # DevCouncil's rust/ is different: its own rust-toolchain.toml wins there and
-  # is installed in its own step below.
-  RUST_TOOLCHAIN: "1.100.0"
-  # Disable incremental compilation in CI so target/ directories do not
-  # accumulate large incremental/ artifacts that bloat the cache.
-  CARGO_INCREMENTAL: "0"
-
 # Actions are pinned by commit SHA, with the tag beside each. A tag is a
 # reference its owner can move. Both halves were checked against the actions'
 # own tag lists on 2026-11-16 and match the pins Manvi's verify.yml uses.
@@ -78,109 +66,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # go.mod names the release, so this file cannot drift from it.
-      # Caching is deferred until after `Pinned upstreams` clones Manvi,
-      # DevCouncil, and gusset so upstream go.sum files are included in the key.
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
-
-      # No marketplace action for Rust: both runner images ship rustup, and an
-      # action here would be a supply-chain dependency bought for two lines.
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
-          rustc --version
-          cargo --version
-
-      # Clones Manvi, DevCouncil and gusset at their pins into
-      # .local/upstream, writes go.work, and runs check-pins. All three
-      # repositories are public, so no token is involved.
-      - name: Pinned upstreams
-        run: go run ./cmd/dev bootstrap
-
-      - name: Go cache paths
-        id: go-env
-        run: |
-          {
-            echo "gomodcache=$(go env GOMODCACHE)"
-            echo "gocache=$(go env GOCACHE)"
-            echo "goversion=$(go env GOVERSION)"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Cache Go build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ steps.go-env.outputs.gomodcache }}
-            ${{ steps.go-env.outputs.gocache }}
-          key: go-${{ runner.os }}-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('go.sum', 'upstream.lock.json', '.local/upstream/**/go.sum') }}
-          restore-keys: go-${{ runner.os }}-${{ steps.go-env.outputs.goversion }}-
-
-      # DevCouncil's rust/ and its gusset engine build under the rust-toolchain.toml
-      # at DevCouncil's root, and rustup resolves that file from the working
-      # directory, so RUST_TOOLCHAIN does not reach them. Installing it here, as
-      # DevCouncil's own setup-rust action does, keeps a toolchain download out of
-      # the test step, where it would be counted as test time or fail there.
-      - name: DevCouncil toolchain
-        working-directory: .local/upstream/DevCouncil
-        run: |
-          rustup toolchain install --no-self-update
-          rustc --version --verbose
-
-      # After bootstrap, not before: bootstrap treats an existing directory as a
-      # checkout to move to its pin, and a restored target/ would create it
-      # empty, which is no checkout at all. The upstreams gitignore target/, so a
-      # restore does not dirty them.
-      #
-      # Keyed on both active Rust toolchains (RUST_TOOLCHAIN and DevCouncil's
-      # rust-toolchain.toml) plus the upstream lock and desktop's lockfile.
-      # restore-keys keeps both toolchain identifiers so a toolchain bump never
-      # restores incompatible target artifacts, while lockfile or pin bumps
-      # under matching toolchains still start from the previous build.
-      #
-      # Only ~/.cargo/registry/index, ~/.cargo/registry/cache, and ~/.cargo/git/db
-      # are cached (excluding unpacked ~/.cargo/registry/src and
-      # ~/.cargo/git/checkouts trees). On cache misses, the post-test step below
-      # prunes any incremental/ or doc/ directories inside the cached target/
-      # trees and logs per-path disk usage (du -sh) before cache save.
-      - name: Cache Rust build
-        id: rust-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            desktop/target
-            .local/upstream/Manvi/native/target
-            .local/upstream/DevCouncil/rust/target
-            .local/upstream/DevCouncil/rust/gusset-engine/target
-          key: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('.local/upstream/DevCouncil/rust-toolchain.toml') }}-${{ hashFiles('upstream.lock.json', 'desktop/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('.local/upstream/DevCouncil/rust-toolchain.toml') }}-
-
-      # Install native X11, OpenGL, XKB, and TLS development libraries required
-      # by the desktop Rust workspace (`eframe`/`glow`/`x11`/`accesskit`) and
-      # cgo builds, matching tests/native-platform/prepare.go.
-      - name: Linux desktop libraries
-        if: runner.os == 'Linux'
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            build-essential \
-            pkg-config \
-            libssl-dev \
-            libx11-dev \
-            libxi-dev \
-            libxcursor-dev \
-            libxrandr-dev \
-            libxinerama-dev \
-            libxkbcommon-dev \
-            libegl1-mesa-dev
+      - name: Set up build environment
+        id: build-env
+        uses: ./.github/actions/setup-build-env
 
       # A runner is not shared with other sessions, so the first green run's
       # duration here is the first timing of this gate that is not mostly queue
@@ -192,28 +80,5 @@ jobs:
         run: go run ./cmd/dev build
 
       - name: Prune and measure Rust cache
-        if: success() && steps.rust-cache.outputs.cache-hit != 'true'
-        run: |
-          for target_dir in \
-            desktop/target \
-            .local/upstream/Manvi/native/target \
-            .local/upstream/DevCouncil/rust/target \
-            .local/upstream/DevCouncil/rust/gusset-engine/target; do
-            if [ -d "$target_dir" ]; then
-              find "$target_dir" -type d \( -name incremental -o -name doc \) -prune -exec rm -rf {} +
-            fi
-          done
-          for cache_path in \
-            "$HOME/.cargo/registry/index" \
-            "$HOME/.cargo/registry/cache" \
-            "$HOME/.cargo/git/db" \
-            desktop/target \
-            .local/upstream/Manvi/native/target \
-            .local/upstream/DevCouncil/rust/target \
-            .local/upstream/DevCouncil/rust/gusset-engine/target; do
-            if [ -e "$cache_path" ]; then
-              du -sh "$cache_path"
-            else
-              printf '0\t%s (not present)\n' "$cache_path"
-            fi
-          done
+        if: success() && steps.build-env.outputs.rust-cache-hit != 'true'
+        uses: ./.github/actions/prune-rust-cache
