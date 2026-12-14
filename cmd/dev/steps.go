@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -52,9 +55,41 @@ func execTestStep(ctx context.Context, s testStep, w io.Writer) error {
 	return err
 }
 
+// discoverGoFiles returns sorted repo-relative paths of the .go files Git knows
+// about in dir: tracked files plus untracked files that are not ignored. It
+// asks Git rather than walking the tree, so ignored trees (agent worktrees,
+// caches, build output) are never scanned. Tracked files deleted from the
+// working tree are skipped.
+func discoverGoFiles(ctx context.Context, dir string) ([]string, error) {
+	out, err := gitStdout(ctx, dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.go")
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, p := range bytes.Split(out, []byte{0}) {
+		if len(p) == 0 {
+			continue
+		}
+		rel := string(p)
+		if _, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(rel))); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		files = append(files, rel)
+	}
+	slices.Sort(files)
+	return slices.Compact(files), nil
+}
+
 // checkGofmt runs `gofmt -l` on paths in dir and fails if any file needs
-// formatting, because gofmt -l exits 0 even when diffs exist.
+// formatting, because gofmt -l exits 0 even when diffs exist. paths must be
+// non-empty: an empty list is an error, never "scan everything".
 func checkGofmt(ctx context.Context, dir string, paths []string, w io.Writer) error {
+	if len(paths) == 0 {
+		return errors.New("gofmt: no Go files to check")
+	}
 	args := append([]string{"-l"}, paths...)
 	cmd := newCommand(ctx, nil, dir, "gofmt", args...)
 	var stdout, stderr bytes.Buffer

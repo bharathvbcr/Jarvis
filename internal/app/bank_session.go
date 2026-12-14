@@ -32,6 +32,9 @@ type bankSession struct {
 }
 
 func (a *App) openBankSession(ctx context.Context, opts bankSessionOptions) (*bankSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	client, err := a.broker()
 	if err != nil {
 		return nil, err

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -53,6 +54,7 @@ type StartRequest struct {
 	Fault          string                    `json:"fault,omitempty"`
 	Variant        string                    `json:"variant,omitempty"`
 	Assisted       bool                      `json:"assisted,omitempty"`
+	TimeoutMS      int64                     `json:"timeout_ms,omitempty"`
 }
 type AssistanceReadiness struct {
 	Eligible        bool     `json:"eligible"`
@@ -71,6 +73,7 @@ type RunView struct {
 	Capability          workflow.Capability            `json:"capability"`
 	EvidenceDir         string                         `json:"evidence_dir"`
 	Finished            bool                           `json:"finished"`
+	TimedOut            bool                           `json:"timed_out,omitempty"`
 	Error               string                         `json:"error,omitempty"`
 	Report              *evidence.Report               `json:"report,omitempty"`
 	Observation         *computer.Observation          `json:"observation,omitempty"`
@@ -127,6 +130,7 @@ type DiscoveryProgress struct {
 type runEntry struct {
 	mu        sync.Mutex
 	startedAt time.Time
+	timeout   time.Duration
 	program   *workflow.Program
 	privacy   computer.PrivacyPolicy
 	view      RunView
@@ -143,6 +147,8 @@ type runEntry struct {
 	assistanceRunning bool
 	assistanceUsed    bool
 	assistCancel      context.CancelFunc
+	frameIndex        map[string]string
+	frameIndexScanned bool
 }
 
 func New(ctx context.Context, cfg Config) (*App, error) {
@@ -313,6 +319,7 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 	}
 	entry := &runEntry{
 		startedAt: time.Now().UTC(),
+		timeout:   spec.timeout,
 		program:   spec.program,
 		cancel:    cancel,
 		done:      make(chan struct{}),
@@ -367,8 +374,43 @@ func (a *App) finishRun(e *runEntry, finalize func(*runEntry)) {
 	close(e.done)
 }
 
+// MaxRunTimeout is the longest timeout_ms / --timeout a replay run may request.
+const MaxRunTimeout = 24 * time.Hour
+
+// validateTimeoutMS converts a requested timeout to a duration. 0 means "use
+// the default" and is always accepted; anything above max is rejected.
+func validateTimeoutMS(ms int64, max time.Duration) (time.Duration, error) {
+	if ms < 0 {
+		return 0, errors.New("timeout_ms must be non-negative")
+	}
+	if ms > math.MaxInt64/int64(time.Millisecond) || time.Duration(ms)*time.Millisecond > max {
+		return 0, fmt.Errorf("timeout_ms exceeds maximum of %s", max)
+	}
+	return time.Duration(ms) * time.Millisecond, nil
+}
+
+func timeoutFailure(timeout time.Duration, failure error) error {
+	if failure != nil && errors.Is(failure, context.DeadlineExceeded) {
+		return failure
+	}
+	var base error
+	if timeout > 0 {
+		base = fmt.Errorf("run timed out after %s: %w", timeout, context.DeadlineExceeded)
+	} else {
+		base = fmt.Errorf("run timed out: %w", context.DeadlineExceeded)
+	}
+	if failure != nil {
+		return fmt.Errorf("%w (%v)", base, failure)
+	}
+	return base
+}
+
 func (a *App) Start(req StartRequest) (string, error) {
 	if err := a.ctx.Err(); err != nil {
+		return "", err
+	}
+	timeout, err := validateTimeoutMS(req.TimeoutMS, MaxRunTimeout)
+	if err != nil {
 		return "", err
 	}
 	if req.Tenant != "north" && req.Tenant != "south" {
@@ -407,6 +449,7 @@ func (a *App) Start(req StartRequest) (string, error) {
 	}
 	ctx, entry, inputs, err := a.admitRun(runAdmission{
 		phase:             "admitted",
+		timeout:           timeout,
 		program:           p,
 		assisted:          req.Assisted,
 		programGeneration: 1,
@@ -423,7 +466,12 @@ func (a *App) Start(req StartRequest) (string, error) {
 func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest) {
 	var failure error
 	defer func() {
+		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
 		a.finishRun(e, func(e *runEntry) {
+			if timedOut {
+				e.view.TimedOut = true
+				failure = timeoutFailure(e.timeout, failure)
+			}
 			if failure != nil {
 				e.view.Error = failure.Error()
 			}
@@ -585,6 +633,20 @@ func (a *App) entry(id string) (*runEntry, error) {
 		return nil, errors.New("unknown run")
 	}
 	return e, nil
+}
+
+func (e *runEntry) recordFrame(observationID, prefix string) {
+	if observationID == "" || !validFramePrefix(prefix) {
+		return
+	}
+	e.mu.Lock()
+	if e.frameIndex == nil {
+		e.frameIndex = map[string]string{}
+	}
+	if _, exists := e.frameIndex[observationID]; !exists {
+		e.frameIndex[observationID] = prefix
+	}
+	e.mu.Unlock()
 }
 
 // appendRecord stores a frame-free copy of record in the run view. Frames are
@@ -834,6 +896,7 @@ type RunSummary struct {
 	StartedAt   time.Time       `json:"started_at"`
 	State       RunStateSummary `json:"state"`
 	Finished    bool            `json:"finished"`
+	TimedOut    bool            `json:"timed_out,omitempty"`
 	Error       string          `json:"error,omitempty"`
 	EvidenceDir string          `json:"evidence_dir"`
 }
@@ -858,7 +921,7 @@ func (a *App) ListRuns() RunList {
 		if e.run != nil {
 			s = e.run.Snapshot()
 		}
-		out.Runs = append(out.Runs, RunSummary{RunID: e.view.RunID, StartedAt: e.startedAt, State: RunStateSummary{SessionID: s.SessionID, Epoch: s.Epoch, Phase: s.Phase}, Finished: e.view.Finished, Error: e.view.Error, EvidenceDir: e.view.EvidenceDir})
+		out.Runs = append(out.Runs, RunSummary{RunID: e.view.RunID, StartedAt: e.startedAt, State: RunStateSummary{SessionID: s.SessionID, Epoch: s.Epoch, Phase: s.Phase}, Finished: e.view.Finished, TimedOut: e.view.TimedOut, Error: e.view.Error, EvidenceDir: e.view.EvidenceDir})
 		e.mu.Unlock()
 	}
 	slices.SortFunc(out.Runs, func(a, b RunSummary) int {

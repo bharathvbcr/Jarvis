@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"time"
 
@@ -304,10 +305,16 @@ func runCodegen(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdou
 	return err
 }
 
-func validateWatchFlags(w runWatchFlags) (app.AgentMode, error) {
+func validateWatchFlags(w runWatchFlags, maxTimeout time.Duration) (app.AgentMode, error) {
 	mode, err := resolveAgentMode(w.yolo)
 	if err != nil {
 		return "", &exitError{code: exitUsage, err: err}
+	}
+	if w.timeout < 0 || (w.timeoutSet && w.timeout == 0) {
+		return "", &exitError{code: exitUsage, err: errors.New("--timeout must be positive")}
+	}
+	if w.timeout > maxTimeout {
+		return "", &exitError{code: exitUsage, err: fmt.Errorf("--timeout must be at most %s", maxTimeout)}
 	}
 	if w.gateTimeout <= 0 || w.gateTimeout > time.Hour {
 		return "", &exitError{code: exitUsage, err: errors.New("--gate-timeout must be within (0, 1h]")}
@@ -315,20 +322,36 @@ func validateWatchFlags(w runWatchFlags) (app.AgentMode, error) {
 	return mode, nil
 }
 
+func durationToTimeoutMS(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	ms := d / time.Millisecond
+	if d%time.Millisecond != 0 {
+		ms++
+	}
+	return int64(ms)
+}
+
 func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*replayFlags)
 	if err := validatePID(opts.pid); err != nil {
 		return err
 	}
-	mode, err := validateWatchFlags(opts.runWatchFlags)
+	mode, err := validateWatchFlags(opts.runWatchFlags, app.MaxRunTimeout)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	absRoot, resolve, err := resolveRoot(opts.root)
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank, Operator: operatorFor(mode)})
+	appCtx, cancelApp := context.WithCancel(context.Background())
+	defer cancelApp()
+	a, err := app.New(appCtx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank, Operator: operatorFor(mode)})
 	if err != nil {
 		return err
 	}
@@ -351,6 +374,7 @@ func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, st
 		Fault:          opts.fault,
 		Variant:        opts.variant,
 		Assisted:       opts.assisted,
+		TimeoutMS:      durationToTimeoutMS(opts.timeout),
 	})
 	if err != nil {
 		return err
@@ -363,15 +387,20 @@ func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, 
 	if err := validatePID(opts.pid); err != nil {
 		return err
 	}
-	mode, err := validateWatchFlags(opts.runWatchFlags)
+	mode, err := validateWatchFlags(opts.runWatchFlags, app.MaxDiscoveryTimeout)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	absRoot, resolve, err := resolveRoot(opts.root)
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank, Operator: operatorFor(mode)})
+	appCtx, cancelApp := context.WithCancel(context.Background())
+	defer cancelApp()
+	a, err := app.New(appCtx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank, Operator: operatorFor(mode)})
 	if err != nil {
 		return err
 	}
@@ -388,6 +417,7 @@ func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, 
 		ResumeSession: opts.resumeSession,
 		Provider:      opts.provider,
 		Fixture:       opts.fixture,
+		TimeoutMS:     durationToTimeoutMS(opts.timeout),
 	})
 	if err != nil {
 		return err
@@ -395,9 +425,46 @@ func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, 
 	return watchAndExport(ctx, a, id, mode, opts.runWatchFlags, stdin, stdout, stderr)
 }
 
+type watchExportHost interface {
+	runHost
+	ExportContext(ctx context.Context, id, destination string) (string, error)
+}
+
+const exportTimeout = 30 * time.Second
+
+// watchSecondInterrupt returns a channel that closes if a second os.Interrupt
+// arrives after ctx is cancelled. The returned stop function releases signal
+// resources and stops the background goroutine.
+func watchSecondInterrupt(ctx context.Context) (<-chan struct{}, func()) {
+	abort := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-done:
+			return
+		}
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt)
+		defer signal.Stop(sigCh)
+		select {
+		case <-sigCh:
+			close(abort)
+		case <-done:
+		}
+	}()
+	return abort, func() { close(done) }
+}
+
 func watchAndExport(ctx context.Context, a *app.App, id string, mode app.AgentMode, w runWatchFlags, stdin io.Reader, stdout, stderr io.Writer) error {
+	abort, stopAbort := watchSecondInterrupt(ctx)
+	defer stopAbort()
+	return watchAndExportWithHost(ctx, abort, a, id, mode, w, 150*time.Millisecond, 30*time.Second, stdin, stdout, stderr)
+}
+
+func watchAndExportWithHost(ctx context.Context, abort <-chan struct{}, h watchExportHost, id string, mode app.AgentMode, w runWatchFlags, poll, cancelGrace time.Duration, stdin io.Reader, stdout, stderr io.Writer) error {
 	fmt.Fprintln(stderr, "run", id)
-	o := watchOptions{events: w.events, stdout: stdout, stderr: stderr, poll: 150 * time.Millisecond, gateTimeout: w.gateTimeout, cancelGrace: 30 * time.Second}
+	o := watchOptions{events: w.events, stdout: stdout, stderr: stderr, poll: poll, gateTimeout: w.gateTimeout, cancelGrace: cancelGrace, abort: abort}
 	switch {
 	case w.events:
 		if err := writeLine(stdout, runEvent{Event: "started", RunID: id}); err != nil {
@@ -426,11 +493,30 @@ func watchAndExport(ctx context.Context, a *app.App, id string, mode app.AgentMo
 		}()
 		o.lines = lines
 	}
-	watchErr := watchRun(ctx, a, id, o)
-	if w.exportPath == "" || ctx.Err() != nil {
+	watchErr := watchRun(ctx, h, id, o)
+	if w.exportPath == "" {
 		return watchErr
 	}
-	path, err := a.Export(id, w.exportPath)
+	select {
+	case <-abort:
+		return watchErr
+	default:
+	}
+	if v, err := h.Get(id); err != nil || !v.Finished {
+		return watchErr
+	}
+	exportCtx, cancelExport := context.WithTimeout(context.Background(), exportTimeout)
+	defer cancelExport()
+	if abort != nil {
+		go func() {
+			select {
+			case <-abort:
+				cancelExport()
+			case <-exportCtx.Done():
+			}
+		}()
+	}
+	path, err := h.ExportContext(exportCtx, id, w.exportPath)
 	if err != nil {
 		return errors.Join(watchErr, fmt.Errorf("export: %w", err))
 	}

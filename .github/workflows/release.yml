@@ -26,12 +26,6 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  # Matches .github/workflows/ci.yml: the Rust toolchain for Jarvis's desktop
-  # workspace and Manvi's native workspace. DevCouncil's rust/ uses its own
-  # rust-toolchain.toml installed in the DevCouncil toolchain step below.
-  RUST_TOOLCHAIN: "1.100.0"
-
 # Every action is pinned by full 40-character commit SHA with its tag beside it.
 jobs:
   build:
@@ -45,9 +39,9 @@ jobs:
         include:
           - os: macos-latest
             advisory: false
-          # Advisory until green, matching .github/workflows/ci.yml.
+          # Blocking release leg alongside macOS, matching .github/workflows/ci.yml.
           - os: ubuntu-latest
-            advisory: true
+            advisory: false
     steps:
       - name: Validate release version
         env:
@@ -63,41 +57,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
-          rustc --version
-          cargo --version
-
-      # Clones Manvi, DevCouncil and gusset at their pins into
-      # .local/upstream, writes go.work, and runs check-pins.
-      - name: Pinned upstreams
-        run: go run ./cmd/dev bootstrap
-
-      - name: DevCouncil toolchain
-        working-directory: .local/upstream/DevCouncil
-        run: |
-          rustup toolchain install --no-self-update
-          rustc --version --verbose
-
-      - name: Cache Rust build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            desktop/target
-            .local/upstream/Manvi/native/target
-            .local/upstream/DevCouncil/rust/target
-            .local/upstream/DevCouncil/rust/gusset-engine/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('upstream.lock.json', 'desktop/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+      - name: Set up build environment
+        id: build-env
+        uses: ./.github/actions/setup-build-env
 
       - name: Verify upstream pins
         run: go run ./cmd/dev check-pins
@@ -134,8 +96,13 @@ jobs:
             build/jarvis-${{ env.RELEASE_VERSION }}-${{ env.BUILD_GOOS }}-${{ env.BUILD_GOARCH }}.zip
             build/jarvis-${{ env.RELEASE_VERSION }}-${{ env.BUILD_GOOS }}-${{ env.BUILD_GOARCH }}.zip.sha256
             build/build-verification-${{ env.BUILD_GOOS }}-${{ env.BUILD_GOARCH }}.json
+            build/build-verification-${{ env.BUILD_GOOS }}-${{ env.BUILD_GOARCH }}.json.sha256
           if-no-files-found: error
           retention-days: 5
+
+      - name: Prune and measure Rust cache
+        if: success() && steps.build-env.outputs.rust-cache-hit != 'true'
+        uses: ./.github/actions/prune-rust-cache
 
   publish:
     name: publish release
@@ -168,12 +135,17 @@ jobs:
         working-directory: dist
         run: |
           shopt -s nullglob
-          sha_files=(*.zip.sha256)
-          if (( ${#sha_files[@]} == 0 )); then
+          zip_sha_files=(*.zip.sha256)
+          manifest_sha_files=(build-verification-*.json.sha256)
+          if (( ${#zip_sha_files[@]} == 0 )); then
             echo "No .zip.sha256 files found in dist/" >&2
             exit 1
           fi
-          LC_ALL=C sort -k2,2 "${sha_files[@]}" > SHA256SUMS
+          if (( ${#manifest_sha_files[@]} == 0 )); then
+            echo "No build-verification-*.json.sha256 files found in dist/" >&2
+            exit 1
+          fi
+          LC_ALL=C sort -k2,2 "${zip_sha_files[@]}" "${manifest_sha_files[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
@@ -183,6 +155,7 @@ jobs:
         with:
           subject-path: |
             dist/*.zip
+            dist/build-verification-*.json
             dist/SHA256SUMS
 
       - name: Publish GitHub Release

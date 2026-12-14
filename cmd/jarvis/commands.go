@@ -79,9 +79,33 @@ func validatePID(pid uint) error {
 	return nil
 }
 
+type optionalDurationFlag struct {
+	value *time.Duration
+	set   *bool
+}
+
+func (f optionalDurationFlag) String() string {
+	if f.value == nil || *f.value == 0 {
+		return ""
+	}
+	return f.value.String()
+}
+
+func (f optionalDurationFlag) Set(s string) error {
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	*f.value = d
+	*f.set = true
+	return nil
+}
+
 type runWatchFlags struct {
 	events      bool
 	yolo        bool
+	timeout     time.Duration
+	timeoutSet  bool
 	gateTimeout time.Duration
 	exportPath  string
 }
@@ -89,6 +113,7 @@ type runWatchFlags struct {
 func addRunWatchFlags(fs *flag.FlagSet, dst *runWatchFlags) {
 	fs.BoolVar(&dst.events, "events", false, "write NDJSON run events on stdout; without --yolo, read no stdin and cancel at a human gate (exit 4)")
 	fs.BoolVar(&dst.yolo, "yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo); with --events, answer gates with NDJSON controls on stdin; the run is recorded as agent-operated")
+	fs.Var(optionalDurationFlag{value: &dst.timeout, set: &dst.timeoutSet}, "timeout", "overall `duration` limit for the run (replay defaults to unbounded; discover defaults to 15m; exit 5 on timeout)")
 	fs.DurationVar(&dst.gateTimeout, "gate-timeout", 5*time.Minute, "with --events --yolo: how long a gate waits for an answer before the run is cancelled")
 	fs.StringVar(&dst.exportPath, "export", "", "write the finished run's evidence to this .zip")
 }

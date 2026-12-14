@@ -44,9 +44,9 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 	expectedFlags := map[string][]string{
 		"doctor":          {"root", "broker", "verifier", "bank", "require-gemini"},
 		"budget":          {"root"},
-		"discover":        {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "fixture", "resume-session", "events", "yolo", "gate-timeout", "export"},
+		"discover":        {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "fixture", "resume-session", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"compile":         {"root", "capability", "register"},
-		"replay":          {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "unattended", "events", "yolo", "gate-timeout", "export"},
+		"replay":          {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "unattended", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"drift":           {"root", "broker", "verifier", "bank", "capability", "tenant", "pid"},
 		"trace replay":    {"root", "capability", "inputs", "trace"},
 		"verify":          {"root", "verifier", "contract", "bundle", "run-id", "session-id", "epoch", "contract-sha256", "capability-sha256", "verifier-sha256", "policy-sha256", "artifacts-root"},
@@ -144,6 +144,11 @@ func TestCommandFlagIsolationExitsUsage(t *testing.T) {
 		{"unknown_help_topic", []string{"help", "does-not-exist"}},
 		{"help_trace_without_replay", []string{"help", "trace"}},
 		{"help_extra_topic", []string{"help", "catalog", "extra"}},
+		{"replay_timeout_zero", []string{"replay", "--timeout", "0s"}},
+		{"replay_timeout_zero_bare", []string{"replay", "--timeout", "0"}},
+		{"replay_timeout_negative", []string{"replay", "--timeout", "-5s"}},
+		{"discover_timeout_zero", []string{"discover", "--timeout", "0s"}},
+		{"discover_timeout_negative", []string{"discover", "--timeout", "-1m"}},
 	}
 
 	for _, tc := range cases {
