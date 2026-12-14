@@ -292,24 +292,40 @@ func (a *App) Configure(r *serve.Router) error {
 			CapabilityPath string                    `json:"capability_path"`
 			Inputs         map[string]workflow.Value `json:"inputs"`
 		}) (struct {
-			State workflow.State `json:"state"`
+			State          workflow.State       `json:"state"`
+			Initial        *workflow.State      `json:"initial,omitempty"`
+			Steps          []offline.ReplayStep `json:"steps,omitempty"`
+			StepsTruncated bool                 `json:"steps_truncated,omitempty"`
 		}, error) {
+			type replayResponse struct {
+				State          workflow.State       `json:"state"`
+				Initial        *workflow.State      `json:"initial,omitempty"`
+				Steps          []offline.ReplayStep `json:"steps,omitempty"`
+				StepsTruncated bool                 `json:"steps_truncated,omitempty"`
+			}
 			raw, err := readBounded(a.resolve(p.Path), 16<<20)
 			if err != nil {
-				return struct {
-					State workflow.State `json:"state"`
-				}{}, err
+				return replayResponse{}, err
 			}
 			program, err := a.Compile(p.CapabilityPath)
 			if err != nil {
-				return struct {
-					State workflow.State `json:"state"`
-				}{}, err
+				return replayResponse{}, err
 			}
-			state, err := offline.Replay(program.Bytes(), raw, p.Inputs)
-			return struct {
-				State workflow.State `json:"state"`
-			}{state}, err
+			res, err := offline.ReplaySteps(program.Bytes(), raw, p.Inputs)
+			if err != nil {
+				return replayResponse{State: res.State}, err
+			}
+			steps, truncated, err := offline.BoundSteps(res.Steps, offline.MaxReplayStepsBytes)
+			if err != nil {
+				return replayResponse{}, err
+			}
+			initial := res.Initial
+			return replayResponse{
+				State:          res.State,
+				Initial:        &initial,
+				Steps:          steps,
+				StepsTruncated: truncated,
+			}, nil
 		}),
 	}
 	for name, h := range ops {

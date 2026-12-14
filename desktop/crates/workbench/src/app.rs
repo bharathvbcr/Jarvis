@@ -10,18 +10,23 @@ use crate::gates::{
 use crate::model::{
     Action, Capability, Control, DiscoveryStatus, DoctorReport, Entry, EvidenceReport, Input,
     InputsProfile, Node, Observation, Payload, PermissionState, PromotionHistory, Reconciliation,
-    Record, RunList, RunSnapshot, RunSummary, State, TraceJournal, TraceReplay, VisualMatch,
-    revision_diff,
+    Record, RunList, RunSnapshot, RunSummary, State, TimelineFacets, TraceJournal, TraceReplay,
+    VisualMatch, revision_diff,
 };
 use crate::picker::{
     ObservedFrameCache, TreeItem, hit_test_pixel, node_pixel_box, pixel_box_to_screen_rect,
     screen_pos_to_pixel, suggest_target_key,
 };
 use crate::present::{
-    actor_label, job_status_label, op_label, phase_label, platform_label, qualification_label,
-    record_kind_label, record_stage_label, short_sha, typed_value_summary, verdict_label,
+    actor_label, humanize_token, job_status_label, op_label, phase_label, platform_label,
+    qualification_label, record_kind_label, record_stage_label, short_sha, typed_value_summary,
+    verdict_label,
 };
 use crate::session::EditorSession;
+use crate::timeline_stepper::{
+    FrameSlot, TimelineStepper, default_frame_slot, facet_combo_box, facets_from_event_kinds,
+    fallback_facets_from_records, frame_slot_switcher_ui, resolve_frame_id, state_diff_ui,
+};
 use crate::transport::{
     Backend, Frame, MAX_PENDING, Message, Request, Response, StderrBuffer, redact_stderr_line,
 };
@@ -401,12 +406,14 @@ pub struct Workbench {
     next_list_poll: Instant,
     snapshot_valid: bool,
     records: Vec<Record>,
+    timeline_facets: Option<TimelineFacets>,
     total_records: usize,
     matched_records: usize,
     records_offset: usize,
     timeline_paged: bool,
     timeline_filter: TimelineFilter,
     selected_record: Option<usize>,
+    frame_slot: FrameSlot,
     next_poll: Instant,
     control_pending: Option<(u64, u64, String)>,
     selected_node: String,
@@ -434,6 +441,9 @@ pub struct Workbench {
     trace_path: String,
     trace_journal: AsyncResult<Payload<TraceJournal>>,
     trace_replay: AsyncResult<Payload<TraceReplay>>,
+    trace_selected_step: Option<usize>,
+    trace_filter_kind: String,
+    trace_filter_query: String,
     generated: String,
     package_name: String,
     key: String,
@@ -511,12 +521,14 @@ impl Workbench {
             next_list_poll: Instant::now(),
             snapshot_valid: false,
             records: Vec::new(),
+            timeline_facets: None,
             total_records: 0,
             matched_records: 0,
             records_offset: 0,
             timeline_paged: false,
             timeline_filter: TimelineFilter::default(),
             selected_record: None,
+            frame_slot: FrameSlot::Current,
             next_poll: Instant::now(),
             control_pending: None,
             selected_node: String::new(),
@@ -554,6 +566,9 @@ impl Workbench {
             trace_path: String::new(),
             trace_journal: AsyncResult::Idle,
             trace_replay: AsyncResult::Idle,
+            trace_selected_step: None,
+            trace_filter_kind: String::new(),
+            trace_filter_query: String::new(),
             generated: String::new(),
             package_name: "capability".into(),
             key: String::new(),
@@ -832,8 +847,10 @@ impl Workbench {
         self.next_list_poll = Instant::now();
         self.snapshot_valid = false;
         self.records.clear();
+        self.timeline_facets = None;
         self.total_records = 0;
         self.selected_record = None;
+        self.frame_slot = FrameSlot::Current;
         self.next_poll = Instant::now();
         self.control_pending = None;
         self.selected_node.clear();
@@ -1635,8 +1652,24 @@ impl Workbench {
     fn selected_observation_id(&self) -> Option<&str> {
         self.selected_record
             .and_then(|index| self.records.get(index))
-            .and_then(|record| record.observation.as_ref())
-            .map(|observation| observation.observation_id.as_str())
+            .and_then(|record| resolve_frame_id(record, self.frame_slot))
+    }
+
+    fn select_timeline_record(&mut self, index: usize) -> Option<String> {
+        let record = self.records.get(index)?;
+        self.selected_record = Some(index);
+        self.frame_slot = default_frame_slot(record);
+        self.picked_node_id = None;
+        self.hovered_node_id = None;
+        if let Some(obs_id) = resolve_frame_id(record, self.frame_slot) {
+            Some(obs_id.to_owned())
+        } else {
+            self.displayed_observation = None;
+            self.frame_cache.clear();
+            self.texture = None;
+            self.desired_frame = None;
+            None
+        }
     }
 
     fn loading_frame_id(&self) -> Option<&str> {
@@ -1714,6 +1747,7 @@ impl Workbench {
 
     fn show_latest_frame(&mut self) {
         self.selected_record = None;
+        self.frame_slot = FrameSlot::Current;
         self.displayed_observation = None;
         self.frame_cache.clear();
         self.texture = None;
@@ -2143,6 +2177,9 @@ impl Workbench {
                         self.timeline_paged = true;
                     }
                 }
+                if snapshot.facets.is_some() {
+                    self.timeline_facets = snapshot.facets.clone();
+                }
                 if snapshot.finished {
                     self.control_pending = None;
                 }
@@ -2250,9 +2287,13 @@ impl Workbench {
             "jarvis.trace.load" => {
                 self.trace_journal.set_loaded(Payload::from_value(value));
                 self.trace_replay.reset();
+                self.trace_selected_step = None;
+                self.trace_filter_kind.clear();
+                self.trace_filter_query.clear();
             }
             "jarvis.trace.replay" => {
                 self.trace_replay.set_loaded(Payload::from_value(value));
+                self.trace_selected_step = None;
             }
             "jarvis.codegen" => {
                 self.generated = value
@@ -4058,6 +4099,10 @@ impl Workbench {
             ));
         }
         let mut query_timeline = false;
+        let facets = self
+            .timeline_facets
+            .clone()
+            .unwrap_or_else(|| fallback_facets_from_records(&self.records));
         ui.group(|ui| {
             ui.horizontal_wrapped(|ui| {
                 editable_text(
@@ -4068,30 +4113,39 @@ impl Workbench {
                     128,
                     false,
                 );
-                editable_text(
+                if facet_combo_box(
                     ui,
-                    "Kind",
                     "timeline-kind",
+                    "Kind",
                     &mut self.timeline_filter.kind,
-                    64,
-                    false,
-                );
-                editable_text(
+                    &facets.kinds,
+                ) {
+                    self.timeline_filter.offset = 0;
+                    self.selected_record = None;
+                    query_timeline = true;
+                }
+                if facet_combo_box(
                     ui,
-                    "Stage",
                     "timeline-stage",
+                    "Stage",
                     &mut self.timeline_filter.stage,
-                    64,
-                    false,
-                );
-                editable_text(
+                    &facets.stages,
+                ) {
+                    self.timeline_filter.offset = 0;
+                    self.selected_record = None;
+                    query_timeline = true;
+                }
+                if facet_combo_box(
                     ui,
-                    "Actor",
                     "timeline-actor",
+                    "Actor",
                     &mut self.timeline_filter.actor,
-                    64,
-                    false,
-                );
+                    &facets.actors,
+                ) {
+                    self.timeline_filter.offset = 0;
+                    self.selected_record = None;
+                    query_timeline = true;
+                }
                 editable_text(
                     ui,
                     "Epoch",
@@ -4162,53 +4216,44 @@ impl Workbench {
         if ui.button("Show latest captured frame").clicked() {
             self.show_latest_frame();
         }
-        egui::ScrollArea::vertical()
-            .id_salt("timeline")
-            .max_height(260.0)
-            .show_rows(
-                ui,
-                ui.text_style_height(&egui::TextStyle::Body),
-                self.records.len(),
-                |ui, range| {
-                    for index in range {
-                        let record = &self.records[index];
-                        let stage = record_stage_label(&record.stage);
-                        let kind_and_stage = if stage.is_empty() {
-                            record_kind_label(&record.kind)
-                        } else {
-                            format!("{} · {stage}", record_kind_label(&record.kind))
-                        };
-                        let action_part = if record.action_id.is_empty() {
-                            "—"
-                        } else {
-                            record.action_id.as_str()
-                        };
-                        let label = format!(
-                            "{} · {} · {} · {} · epoch {}",
-                            self.records_offset + index + 1,
-                            kind_and_stage,
-                            action_part,
-                            actor_label(&record.actor),
-                            record.epoch
-                        );
-                        if ui
-                            .selectable_label(self.selected_record == Some(index), label)
-                            .clicked()
-                        {
-                            self.selected_record = Some(index);
-                            self.picked_node_id = None;
-                            self.hovered_node_id = None;
-                            if let Some(o) = &record.observation {
-                                frame_id = Some(o.observation_id.clone());
-                            } else {
-                                self.displayed_observation = None;
-                                self.texture = None;
-                                self.desired_frame = None;
-                            }
-                        }
-                    }
-                },
-            );
+        let row_labels: Vec<String> = self
+            .records
+            .iter()
+            .enumerate()
+            .map(|(index, record)| {
+                let stage = record_stage_label(&record.stage);
+                let kind_and_stage = if stage.is_empty() {
+                    record_kind_label(&record.kind)
+                } else {
+                    format!("{} · {stage}", record_kind_label(&record.kind))
+                };
+                let action_part = if record.action_id.is_empty() {
+                    "—"
+                } else {
+                    record.action_id.as_str()
+                };
+                format!(
+                    "{} · {} · {} · {} · epoch {}",
+                    self.records_offset + index + 1,
+                    kind_and_stage,
+                    action_part,
+                    actor_label(&record.actor),
+                    record.epoch
+                )
+            })
+            .collect();
+        let stepper = TimelineStepper {
+            id_salt: "timeline",
+            max_height: 260.0,
+            empty_message: "No timeline records match the active filters.",
+            keyboard_enabled: self.anchor_studio.is_none(),
+        };
+        let step_resp = stepper.show(ui, &row_labels, &mut self.selected_record);
+        if step_resp.selection_changed
+            && let Some(index) = self.selected_record
+        {
+            frame_id = self.select_timeline_record(index);
+        }
         if let Some(index) = self.selected_record
             && let Some(record) = self.records.get(index)
         {
@@ -4253,7 +4298,7 @@ impl Workbench {
         }
         self.frame_ui(ui);
         self.anchor_ui(ui);
-        let mut refusal_frame_id = None;
+        let mut refusal_selected_index = None;
         egui::CollapsingHeader::new("Refusals and unresolved outcomes").show(ui, |ui| {
             let mut any = false;
             for (index, record) in self.records.iter().enumerate() {
@@ -4271,14 +4316,7 @@ impl Workbench {
                         .selectable_label(self.selected_record == Some(index), label)
                         .clicked()
                     {
-                        self.selected_record = Some(index);
-                        self.displayed_observation = None;
-                        self.texture = None;
-                        self.picked_node_id = None;
-                        self.hovered_node_id = None;
-                        if let Some(o) = &record.observation {
-                            refusal_frame_id = Some(o.observation_id.clone());
-                        }
+                        refusal_selected_index = Some(index);
                     }
                 }
             }
@@ -4286,12 +4324,10 @@ impl Workbench {
                 ui.label("No refusals or unresolved outcomes in the loaded timeline page.");
             }
         });
-        if let Some(id) = refusal_frame_id {
-            self.request(
-                "jarvis.frame.get",
-                json!({"run_id":self.run_id,"observation_id":id}),
-                &id,
-            );
+        if let Some(index) = refusal_selected_index
+            && let Some(id) = self.select_timeline_record(index)
+        {
+            self.request_frame(id);
         }
     }
 
@@ -4360,12 +4396,14 @@ impl Workbench {
         self.run = None;
         self.snapshot_valid = false;
         self.records.clear();
+        self.timeline_facets = None;
         self.total_records = 0;
         self.matched_records = 0;
         self.records_offset = 0;
         self.timeline_paged = false;
         self.timeline_filter = TimelineFilter::default();
         self.selected_record = None;
+        self.frame_slot = FrameSlot::Current;
         self.texture = None;
         self.displayed_observation = None;
         self.frame_cache.clear();
@@ -4844,6 +4882,13 @@ impl Workbench {
     }
 
     fn frame_ui(&mut self, ui: &mut egui::Ui) {
+        let selected_record = self
+            .selected_record
+            .and_then(|idx| self.records.get(idx))
+            .cloned();
+        let has_linked_frames = selected_record
+            .as_ref()
+            .is_some_and(|r| r.before_observation_id.is_some() || r.after_observation_id.is_some());
         let loading = self.loading_frame_id().map(str::to_owned);
         let observation = self
             .displayed_observation
@@ -4856,10 +4901,25 @@ impl Workbench {
                 }
             })
             .map(Arc::clone);
-        if observation.is_none() && loading.is_none() {
+        if observation.is_none() && loading.is_none() && !has_linked_frames {
             return;
         }
         ui.heading("Sanitized native capture");
+        if let Some(record) = &selected_record
+            && let Some(new_slot) = frame_slot_switcher_ui(ui, record, self.frame_slot)
+        {
+            self.frame_slot = new_slot;
+            if let Some(target_id) = resolve_frame_id(record, new_slot) {
+                let already_displayed = self
+                    .displayed_observation
+                    .as_ref()
+                    .is_some_and(|o| o.observation_id == target_id)
+                    && self.texture.as_ref().is_some_and(|(id, _)| id == target_id);
+                if !already_displayed {
+                    self.request_frame(target_id.to_owned());
+                }
+            }
+        }
         if let Some(loading_id) = &loading {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -5737,7 +5797,14 @@ impl Workbench {
         }
         async_status_ui(ui, &self.trace_journal);
         async_status_ui(ui, &self.trace_replay);
-        trace_summary_ui(ui, self.trace_journal.value(), self.trace_replay.value());
+        trace_summary_ui(
+            ui,
+            self.trace_journal.value(),
+            self.trace_replay.value(),
+            &mut self.trace_selected_step,
+            &mut self.trace_filter_kind,
+            &mut self.trace_filter_query,
+        );
     }
 }
 
@@ -6431,10 +6498,154 @@ fn trace_summary_ui(
     ui: &mut egui::Ui,
     journal: Option<&Payload<TraceJournal>>,
     replay: Option<&Payload<TraceReplay>>,
+    selected_step: &mut Option<usize>,
+    filter_kind: &mut String,
+    filter_query: &mut String,
 ) {
     if journal.is_none() && replay.is_none() {
         ui.label("Load an offline trace or replay it against a compiled capability to compare reconstructed state.");
         return;
+    }
+    let replay_data = replay.and_then(|p| p.parsed.as_ref());
+    let replay_steps = replay_data
+        .map(|r| r.steps.as_slice())
+        .filter(|steps| !steps.is_empty());
+    if replay_data.is_some_and(|r| r.steps_truncated) {
+        ui.label("This trace is too large for stepped replay; showing the recorded events without per-step state.");
+    }
+    let journal_events = journal
+        .and_then(|p| p.parsed.as_ref())
+        .map(|j| j.events.as_slice())
+        .filter(|events| !events.is_empty());
+
+    if replay_steps.is_some() || journal_events.is_some() {
+        ui.group(|ui| {
+            ui.strong("Offline trace timeline");
+            let event_values: Vec<&Value> = if let Some(steps) = replay_steps {
+                steps.iter().map(|s| &s.event).collect()
+            } else if let Some(events) = journal_events {
+                events.iter().collect()
+            } else {
+                Vec::new()
+            };
+            let facets = facets_from_event_kinds(
+                event_values
+                    .iter()
+                    .filter_map(|ev| ev.get("kind").and_then(Value::as_str)),
+            );
+            ui.horizontal_wrapped(|ui| {
+                editable_text(
+                    ui,
+                    "Search",
+                    "offline-trace-query",
+                    filter_query,
+                    128,
+                    false,
+                );
+                if facet_combo_box(
+                    ui,
+                    "offline-trace-kind",
+                    "Kind",
+                    filter_kind,
+                    &facets.kinds,
+                ) {
+                    *selected_step = None;
+                }
+                if (!filter_kind.is_empty() || !filter_query.is_empty())
+                    && ui.button("Clear trace filters").clicked()
+                {
+                    filter_kind.clear();
+                    filter_query.clear();
+                    *selected_step = None;
+                }
+            });
+
+            let query_lower = filter_query.trim().to_lowercase();
+            let mut visible_indices: Vec<usize> = Vec::new();
+            let mut row_labels: Vec<String> = Vec::new();
+            for (idx, ev) in event_values.iter().enumerate() {
+                let kind_raw = ev.get("kind").and_then(Value::as_str).unwrap_or("");
+                let kind_label = if kind_raw.is_empty() {
+                    "Event".to_owned()
+                } else {
+                    humanize_token(kind_raw)
+                };
+                if !filter_kind.is_empty() && kind_raw != filter_kind.as_str() {
+                    continue;
+                }
+                let seq = ev.get("sequence").and_then(Value::as_u64).unwrap_or(0);
+                let epoch = ev.get("epoch").and_then(Value::as_u64).unwrap_or(0);
+                let action_id = ev.get("action_id").and_then(Value::as_str).unwrap_or("");
+                let reason = ev.get("reason").and_then(Value::as_str).unwrap_or("");
+                if !query_lower.is_empty() {
+                    let matches_query = kind_raw.to_lowercase().contains(&query_lower)
+                        || kind_label.to_lowercase().contains(&query_lower)
+                        || action_id.to_lowercase().contains(&query_lower)
+                        || reason.to_lowercase().contains(&query_lower);
+                    if !matches_query {
+                        continue;
+                    }
+                }
+                let phase_suffix = replay_data
+                    .and_then(|r| Some((r.step_before(idx)?, r.steps.get(idx)?)))
+                    .map(|(before, step)| {
+                        format!(
+                            " · {} → {}",
+                            phase_label(&before.phase),
+                            phase_label(&step.after.phase)
+                        )
+                    })
+                    .unwrap_or_default();
+                let action_part = if action_id.is_empty() { "—" } else { action_id };
+                row_labels.push(format!(
+                    "{} · {} · seq {} · {} · epoch {}{}",
+                    idx + 1,
+                    kind_label,
+                    seq,
+                    action_part,
+                    epoch,
+                    phase_suffix
+                ));
+                visible_indices.push(idx);
+            }
+
+            let stepper = TimelineStepper {
+                id_salt: "offline-trace-timeline",
+                max_height: 220.0,
+                empty_message: "No offline trace events match the active filters.",
+                keyboard_enabled: true,
+            };
+            stepper.show(ui, &row_labels, selected_step);
+
+            if let Some(visible_pos) = *selected_step
+                && let Some(&orig_idx) = visible_indices.get(visible_pos)
+            {
+                ui.separator();
+                if let Some(step) = replay_steps.and_then(|steps| steps.get(orig_idx)) {
+                    let ev_kind = step
+                        .event
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("event");
+                    ui.strong(format!(
+                        "Step {} · {}",
+                        step.index + 1,
+                        humanize_token(ev_kind)
+                    ));
+                    let before = replay_data
+                        .and_then(|r| r.step_before(orig_idx))
+                        .cloned()
+                        .unwrap_or_default();
+                    state_diff_ui(ui, "offline-trace-step-diff", &before, &step.after);
+                    technical_details_json(ui, "offline-trace-step-event-json", &step.event);
+                } else if let Some(ev) = event_values.get(orig_idx) {
+                    let ev_kind = ev.get("kind").and_then(Value::as_str).unwrap_or("event");
+                    ui.strong(format!("Event {} · {}", orig_idx + 1, humanize_token(ev_kind)));
+                    ui.small("Replay this trace against a compiled capability to inspect per-step reconstructed state diffs.");
+                    technical_details_json(ui, "offline-trace-event-json", ev);
+                }
+            }
+        });
     }
     if let Some(payload) = journal {
         if let Some(data) = &payload.parsed {
@@ -11872,6 +12083,317 @@ mod tests {
             "/tmp/dropped-capability.json"
         );
         assert_eq!(harness.state().trace_path, "/tmp/dropped-trace.ZIP");
+    }
+
+    #[test]
+    fn live_timeline_facet_dropdown_sends_canonical_wire_token() {
+        let (mut app, input, _output) = app();
+        app.ops.insert("jarvis.run.get".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-facets".into();
+        app.run = Some(snapshot());
+        app.records = vec![record_with_observation("act-1", Some("obs-1"))];
+        app.total_records = 1;
+        app.timeline_facets = Some(crate::model::TimelineFacets {
+            kinds: vec![crate::model::TimelineFacetOption {
+                value: "control_refused".into(),
+                label: "Control refused".into(),
+                count: 2,
+            }],
+            stages: vec![crate::model::TimelineFacetOption {
+                value: "outcome_reconciliation".into(),
+                label: "Reconciliation".into(),
+                count: 1,
+            }],
+            actors: vec![crate::model::TimelineFacetOption {
+                value: "model_recovery".into(),
+                label: "Assisted recovery".into(),
+                count: 3,
+            }],
+        });
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        // Each facet ComboBox carries an accessible name.
+        for name in ["Kind", "Stage", "Actor"] {
+            assert!(
+                harness
+                    .query_by_role_and_label(Role::ComboBox, name)
+                    .is_some(),
+                "missing {name} combo box label"
+            );
+        }
+
+        // Open Actor facet ComboBox and select plain-language label "Assisted recovery (3)".
+        harness.get_by_value("Actor: All").click();
+        harness.run_steps(2);
+        harness.get_by_label("Assisted recovery (3)").click();
+        harness.run_steps(2);
+
+        assert_eq!(harness.state().timeline_filter.actor, "model_recovery");
+        let req: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req["op"], "jarvis.run.get");
+        assert_eq!(req["params"]["actor"], "model_recovery");
+    }
+
+    #[test]
+    fn live_timeline_stepper_supports_buttons_arrow_keys_and_ignores_focused_text() {
+        let (mut app, _input, _output) = app();
+        app.ops.insert("jarvis.frame.get".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-step".into();
+        app.run = Some(snapshot());
+        app.records = vec![
+            record_with_observation("act-1", Some("obs-1")),
+            record_with_observation("act-2", Some("obs-2")),
+            record_with_observation("act-3", Some("obs-3")),
+        ];
+        app.total_records = 3;
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        // Button stepping: Next -> 0, Next -> 1, Previous -> 0.
+        harness.get_by_label("Next step").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().selected_record, Some(0));
+
+        harness.get_by_label("Next step").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().selected_record, Some(1));
+
+        harness.get_by_label("Previous step").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().selected_record, Some(0));
+
+        // ArrowDown advances selection when no text input has focus.
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run_steps(2);
+        assert_eq!(harness.state().selected_record, Some(1));
+
+        // ArrowUp moves selection back.
+        harness.key_press(egui::Key::ArrowUp);
+        harness.run_steps(2);
+        assert_eq!(harness.state().selected_record, Some(0));
+
+        // Focus the Search text field: ArrowDown must NOT change selected_record.
+        harness.get_by_label("Search").click();
+        harness.run_steps(2);
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().selected_record,
+            Some(0),
+            "ArrowDown must be ignored when a text input holds keyboard focus"
+        );
+    }
+
+    #[test]
+    fn non_observation_record_retains_cross_page_before_and_switches_to_after_frame() {
+        let (mut app, input, output) = app();
+        app.ops.insert("jarvis.frame.get".into());
+        app.tab = Tab::Run;
+        app.run_id = "run-links".into();
+        app.run = Some(snapshot());
+        let mut non_obs = record_with_observation("act-mid", None);
+        non_obs.before_observation_id = Some("obs-prev-page".into());
+        non_obs.after_observation_id = Some("obs-next-page".into());
+        app.records = vec![non_obs];
+        app.total_records = 10;
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        // Selecting non-observation row defaults to Before capture and requests obs-prev-page.
+        harness
+            .get_by_label("1 · Action · After · act-mid · Worker · epoch 3")
+            .click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().frame_slot,
+            crate::timeline_stepper::FrameSlot::Before
+        );
+        let req1: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req1["op"], "jarvis.frame.get");
+        assert_eq!(req1["params"]["observation_id"], "obs-prev-page");
+
+        output
+            .send(frame_reply(req1["id"].as_str().unwrap(), "obs-prev-page"))
+            .unwrap();
+        harness.run_steps(2);
+        assert_eq!(
+            harness
+                .state()
+                .displayed_observation
+                .as_ref()
+                .map(|o| o.observation_id.as_str()),
+            Some("obs-prev-page")
+        );
+
+        // Clicking "After" in frame_ui switches slot and requests obs-next-page.
+        harness.get_by_role_and_label(Role::Button, "After").click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().frame_slot,
+            crate::timeline_stepper::FrameSlot::After
+        );
+        let req2: Value = serde_json::from_slice(&input.try_recv().unwrap()).unwrap();
+        assert_eq!(req2["op"], "jarvis.frame.get");
+        assert_eq!(req2["params"]["observation_id"], "obs-next-page");
+
+        output
+            .send(frame_reply(req2["id"].as_str().unwrap(), "obs-next-page"))
+            .unwrap();
+        harness.run_steps(2);
+        assert_eq!(
+            harness
+                .state()
+                .displayed_observation
+                .as_ref()
+                .map(|o| o.observation_id.as_str()),
+            Some("obs-next-page")
+        );
+    }
+
+    #[test]
+    fn offline_trace_replay_steps_through_shared_stepper_and_shows_state_diff() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Evidence;
+        let replay_value = json!({
+            "initial": {
+                "run_id": "run-off",
+                "session_id": "sess-off",
+                "epoch": 1,
+                "sequence": 0,
+                "phase": "admitted",
+                "step_index": 0
+            },
+            "state": {
+                "run_id": "run-off",
+                "session_id": "sess-off",
+                "epoch": 2,
+                "sequence": 2,
+                "phase": "cancelled",
+                "step_index": 0,
+                "reason": "operator cancel"
+            },
+            "steps": [
+                {
+                    "index": 0,
+                    "event": {
+                        "sequence": 1,
+                        "run_id": "run-off",
+                        "session_id": "sess-off",
+                        "epoch": 1,
+                        "kind": "pause",
+                        "reason": "operator pause"
+                    },
+                    "after": {
+                        "run_id": "run-off",
+                        "session_id": "sess-off",
+                        "epoch": 2,
+                        "sequence": 1,
+                        "phase": "paused",
+                        "step_index": 0,
+                        "reason": "operator pause"
+                    }
+                },
+                {
+                    "index": 1,
+                    "event": {
+                        "sequence": 2,
+                        "run_id": "run-off",
+                        "session_id": "sess-off",
+                        "epoch": 2,
+                        "kind": "cancel",
+                        "reason": "operator cancel"
+                    },
+                    "after": {
+                        "run_id": "run-off",
+                        "session_id": "sess-off",
+                        "epoch": 2,
+                        "sequence": 2,
+                        "phase": "cancelled",
+                        "step_index": 0,
+                        "reason": "operator cancel"
+                    }
+                }
+            ]
+        });
+        app.trace_replay
+            .set_loaded(Payload::from_value(replay_value));
+
+        let mut harness = harness(app);
+        harness.run_steps(2);
+
+        assert!(harness.query_by_label("Offline trace timeline").is_some());
+        // Step onto step 1 via shared "Next step" button.
+        harness.get_by_label("Next step").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().trace_selected_step, Some(0));
+        assert!(
+            harness
+                .query_by_label("Per-step reconstructed state diff")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Step 1 · Pause").is_some());
+
+        // Step onto step 2.
+        harness.get_by_label("Next step").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().trace_selected_step, Some(1));
+        assert!(harness.query_by_label("Step 2 · Cancel").is_some());
+
+        // Filter offline trace by Kind = "Cancel (1)".
+        harness.get_by_value("Kind: All").click();
+        harness.run_steps(2);
+        harness.get_by_label("Cancel (1)").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().trace_filter_kind, "cancel");
+        assert!(harness.query_by_label("1 step(s)  (↑ / ↓)").is_some());
+    }
+
+    #[test]
+    fn truncated_offline_replay_falls_back_to_events_and_says_so() {
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Evidence;
+        app.trace_replay.set_loaded(Payload::from_value(json!({
+            "state": {"run_id": "r", "session_id": "s", "epoch": 1, "sequence": 0, "phase": "admitted", "step_index": 0},
+            "steps_truncated": true
+        })));
+        app.trace_journal.set_loaded(Payload::from_value(json!({
+            "initial": {"run_id": "r", "session_id": "s", "epoch": 1, "sequence": 0, "phase": "admitted", "step_index": 0},
+            "state": {"run_id": "r", "session_id": "s", "epoch": 1, "sequence": 0, "phase": "admitted", "step_index": 0},
+            "events": [{"sequence": 1, "epoch": 1, "kind": "pause"}]
+        })));
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label_contains("too large for stepped replay")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Offline trace timeline").is_some());
+    }
+
+    #[test]
+    fn replay_step_before_is_reconstructed_from_initial_and_previous_step() {
+        let state = |seq: u64, phase: &str| json!({"run_id": "r", "session_id": "s", "epoch": 1, "sequence": seq, "phase": phase, "step_index": 0});
+        let replay: crate::model::TraceReplay = serde_json::from_value(json!({
+            "initial": state(0, "admitted"),
+            "state": state(2, "cancelled"),
+            "steps": [
+                {"index": 0, "event": {"kind": "pause"}, "after": state(1, "paused")},
+                {"index": 1, "event": {"kind": "cancel"}, "after": state(2, "cancelled")}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(replay.step_before(0).unwrap().phase, "admitted");
+        assert_eq!(replay.step_before(1).unwrap().phase, "paused");
+        assert_eq!(replay.step_before(1).unwrap().sequence, 1);
+        assert!(replay.step_before(3).is_none());
+        assert!(!replay.steps_truncated);
     }
 
     #[test]

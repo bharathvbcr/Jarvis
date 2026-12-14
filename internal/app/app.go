@@ -64,6 +64,30 @@ type AssistanceReadiness struct {
 	BlockingReasons []string `json:"blocking_reasons"`
 }
 
+// TimelineFacetOption pairs a canonical wire token with its backend-owned
+// plain-language operator label and occurrence count across the full run.
+type TimelineFacetOption struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+	Count int    `json:"count"`
+}
+
+// TimelineFacets exposes available canonical filter options across a run's
+// records so UI clients do not hardcode wire-to-label mappings.
+type TimelineFacets struct {
+	Kinds  []TimelineFacetOption `json:"kinds,omitempty"`
+	Stages []TimelineFacetOption `json:"stages,omitempty"`
+	Actors []TimelineFacetOption `json:"actors,omitempty"`
+}
+
+// RecordFrameLink carries the nearest preceding and following observation IDs
+// across the full run for a record in RunView.Records. RunView.MarshalJSON
+// merges these additive optional fields onto each serialized record object.
+type RecordFrameLink struct {
+	BeforeObservationID string `json:"before_observation_id,omitempty"`
+	AfterObservationID  string `json:"after_observation_id,omitempty"`
+}
+
 type RunView struct {
 	Admission           computer.AttachmentReadiness   `json:"admission"`
 	RunID               string                         `json:"run_id"`
@@ -78,6 +102,8 @@ type RunView struct {
 	Report              *evidence.Report               `json:"report,omitempty"`
 	Observation         *computer.Observation          `json:"observation,omitempty"`
 	Records             []computer.Record              `json:"records"`
+	RecordLinks         []RecordFrameLink              `json:"-"`
+	Facets              *TimelineFacets                `json:"facets,omitempty"`
 	TotalRecords        int                            `json:"total_records"`
 	MatchedRecords      int                            `json:"matched_records,omitempty"`
 	Offset              int                            `json:"offset,omitempty"`
@@ -92,6 +118,69 @@ type RunView struct {
 	Reconciliation    *Reconciliation            `json:"reconciliation,omitempty"`
 	Matching          *computer.MatchDiagnostics `json:"matching,omitempty"`
 	DiscoveryProgress *DiscoveryProgress         `json:"discovery_progress,omitempty"`
+}
+
+type runRecordJSON struct {
+	computer.Record
+	BeforeObservationID string `json:"before_observation_id,omitempty"`
+	AfterObservationID  string `json:"after_observation_id,omitempty"`
+}
+
+// MarshalJSON merges RecordLinks into each serialized record object as additive
+// optional before_observation_id and after_observation_id fields.
+func (v RunView) MarshalJSON() ([]byte, error) {
+	type runViewAlias RunView
+	out := struct {
+		runViewAlias
+		Records []runRecordJSON `json:"records"`
+	}{
+		runViewAlias: runViewAlias(v),
+	}
+	if v.Records != nil {
+		out.Records = make([]runRecordJSON, len(v.Records))
+		for i, rec := range v.Records {
+			item := runRecordJSON{Record: rec}
+			if i < len(v.RecordLinks) {
+				item.BeforeObservationID = v.RecordLinks[i].BeforeObservationID
+				item.AfterObservationID = v.RecordLinks[i].AfterObservationID
+			}
+			out.Records[i] = item
+		}
+	}
+	return json.Marshal(out)
+}
+
+// UnmarshalJSON decodes RunView and preserves any per-record before/after
+// observation links in RecordLinks.
+func (v *RunView) UnmarshalJSON(data []byte) error {
+	type runViewAlias RunView
+	var aux struct {
+		runViewAlias
+		Records []runRecordJSON `json:"records"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*v = RunView(aux.runViewAlias)
+	if aux.Records != nil {
+		v.Records = make([]computer.Record, len(aux.Records))
+		hasLinks := false
+		links := make([]RecordFrameLink, len(aux.Records))
+		for i, item := range aux.Records {
+			v.Records[i] = item.Record
+			if item.BeforeObservationID != "" || item.AfterObservationID != "" {
+				hasLinks = true
+				links[i] = RecordFrameLink{
+					BeforeObservationID: item.BeforeObservationID,
+					AfterObservationID:  item.AfterObservationID,
+				}
+			}
+		}
+		if hasLinks {
+			v.RecordLinks = links
+		}
+	}
+	return nil
 }
 
 // DiscoveryUsage holds cumulative token counts observed during discovery.
@@ -704,7 +793,7 @@ func omitObservationScreenshot(obs *computer.Observation, opts viewOptions) *com
 
 // recordPage selects the page of source records a paged query returns and
 // reports how many source records matched and the page's offset.
-type recordPage func(source []computer.Record) (page []computer.Record, matched, offset int)
+type recordPage func(source []computer.Record, links []RecordFrameLink) (page []computer.Record, pageLinks []RecordFrameLink, matched, offset int)
 
 // runView assembles a private copy of the run view holding the records from
 // index cursor on, narrowed by sel when it is non-nil.
@@ -719,11 +808,15 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 	if cursor < 0 || cursor > len(e.view.Records) {
 		return RunView{}, errRecordCursor
 	}
-	total := len(e.view.Records)
+	allRecords := e.view.Records
+	total := len(allRecords)
+	allLinks := computeRecordFrameLinks(allRecords)
 	v := e.view
-	v.Records = v.Records[cursor:]
+	v.Facets = computeTimelineFacets(allRecords)
+	v.Records = allRecords[cursor:]
+	v.RecordLinks = allLinks[cursor:]
 	if sel != nil {
-		v.Records, v.MatchedRecords, v.Offset = sel(v.Records)
+		v.Records, v.RecordLinks, v.MatchedRecords, v.Offset = sel(v.Records, v.RecordLinks)
 	}
 	v.Assisted = e.assisted
 	v.TotalRecords = total
@@ -815,35 +908,256 @@ func (a *App) QueryRun(q RunQuery) (RunView, error) {
 	if limit > maxTimelinePageLimit {
 		limit = maxTimelinePageLimit
 	}
-	return a.runView(q.RunID, q.CursorRecords, func(source []computer.Record) ([]computer.Record, int, int) {
+	return a.runView(q.RunID, q.CursorRecords, func(source []computer.Record, links []RecordFrameLink) ([]computer.Record, []RecordFrameLink, int, int) {
 		matched := 0
-		page := make([]computer.Record, 0, min(limit, len(source)))
-		for _, rec := range source {
+		pageCap := min(limit, len(source))
+		page := make([]computer.Record, 0, pageCap)
+		pageLinks := make([]RecordFrameLink, 0, pageCap)
+		for i, rec := range source {
 			if !recordMatches(rec, q) {
 				continue
 			}
 			if matched >= q.Offset && len(page) < limit {
 				page = append(page, rec)
+				if i < len(links) {
+					pageLinks = append(pageLinks, links[i])
+				} else {
+					pageLinks = append(pageLinks, RecordFrameLink{})
+				}
 			}
 			matched++
 		}
-		return page, matched, q.Offset
+		return page, pageLinks, matched, q.Offset
 	}, opts)
 }
 
+// RecordKindLabel maps a canonical timeline record kind wire token to its
+// backend-owned plain-language operator label.
+func RecordKindLabel(kind string) string {
+	switch kind {
+	case "":
+		return "Record"
+	case "observation":
+		return "Observation"
+	case "event":
+		return "Event"
+	case "control_refused":
+		return "Control refused"
+	case "action":
+		return "Action"
+	case "receipt":
+		return "Receipt"
+	case "intervention":
+		return "Intervention"
+	case "human_action":
+		return "Human action"
+	case "recovery":
+		return "Recovery"
+	default:
+		return humanizeToken(kind)
+	}
+}
+
+// RecordStageLabel maps a canonical timeline record stage wire token to its
+// backend-owned plain-language operator label.
+func RecordStageLabel(stage string) string {
+	switch stage {
+	case "":
+		return ""
+	case "observe", "before":
+		return "Before"
+	case "observe_after", "after":
+		return "After"
+	case "action", "dispatch":
+		return "Action"
+	case "discovery_capture":
+		return "Discovery capture"
+	case "outcome_reconciliation":
+		return "Reconciliation"
+	case "human_capture":
+		return "Human capture"
+	default:
+		return humanizeToken(stage)
+	}
+}
+
+// ActorLabel maps a canonical timeline actor wire token to its backend-owned
+// plain-language operator label.
+func ActorLabel(actor string) string {
+	switch actor {
+	case "", "system":
+		return "System"
+	case "automation":
+		return "Automation"
+	case "human":
+		return "Human"
+	case "coordinator":
+		return "Coordinator"
+	case "discovery":
+		return "Discovery"
+	case "model_recovery":
+		return "Assisted recovery"
+	case "agent":
+		return "Agent"
+	default:
+		return humanizeToken(actor)
+	}
+}
+
+func humanizeToken(token string) string {
+	cleaned := strings.NewReplacer("_", " ", "-", " ").Replace(token)
+	fields := strings.Fields(cleaned)
+	if len(fields) == 0 {
+		return ""
+	}
+	joined := strings.Join(fields, " ")
+	runes := []rune(joined)
+	if len(runes) == 0 {
+		return ""
+	}
+	return strings.ToUpper(string(runes[0])) + string(runes[1:])
+}
+
+func computeTimelineFacets(records []computer.Record) *TimelineFacets {
+	if len(records) == 0 {
+		return nil
+	}
+	kindCounts := map[string]int{}
+	stageCounts := map[string]int{}
+	actorCounts := map[string]int{}
+	for _, r := range records {
+		if r.Kind != "" {
+			kindCounts[r.Kind]++
+		}
+		if stage := canonicalStageValue(r.Stage); stage != "" {
+			stageCounts[stage]++
+		}
+		actorCounts[canonicalActorValue(r.Actor)]++
+	}
+	facets := &TimelineFacets{
+		Kinds:  buildFacetOptions(kindCounts, RecordKindLabel),
+		Stages: buildFacetOptions(stageCounts, RecordStageLabel),
+		Actors: buildFacetOptions(actorCounts, ActorLabel),
+	}
+	if len(facets.Kinds) == 0 && len(facets.Stages) == 0 && len(facets.Actors) == 0 {
+		return nil
+	}
+	return facets
+}
+
+func buildFacetOptions(counts map[string]int, labelFn func(string) string) []TimelineFacetOption {
+	if len(counts) == 0 {
+		return nil
+	}
+	out := make([]TimelineFacetOption, 0, len(counts))
+	for value, count := range counts {
+		out = append(out, TimelineFacetOption{
+			Value: value,
+			Label: labelFn(value),
+			Count: count,
+		})
+	}
+	slices.SortFunc(out, func(a, b TimelineFacetOption) int {
+		if c := cmp.Compare(strings.ToLower(a.Label), strings.ToLower(b.Label)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Value, b.Value)
+	})
+	return out
+}
+
+// computeRecordFrameLinks resolves the nearest preceding and nearest following
+// observation IDs across the full run for every record so non-observation rows
+// retain capture context even across filtered or paginated timeline boundaries.
+func computeRecordFrameLinks(records []computer.Record) []RecordFrameLink {
+	if len(records) == 0 {
+		return nil
+	}
+	links := make([]RecordFrameLink, len(records))
+	lastObs := ""
+	for i := range records {
+		links[i].BeforeObservationID = lastObs
+		if records[i].Observation != nil && records[i].Observation.ID != "" {
+			lastObs = records[i].Observation.ID
+		}
+	}
+	nextObs := ""
+	for i := len(records) - 1; i >= 0; i-- {
+		links[i].AfterObservationID = nextObs
+		if records[i].Observation != nil && records[i].Observation.ID != "" {
+			nextObs = records[i].Observation.ID
+		}
+	}
+	return links
+}
+
+// canonicalStageValue folds the stage aliases that share one operator label
+// into a single wire token: observe/before, observe_after/after and
+// action/dispatch. Other stages are returned trimmed and unchanged.
+func canonicalStageValue(stage string) string {
+	switch s := strings.TrimSpace(stage); s {
+	case "observe", "before":
+		return "before"
+	case "observe_after", "after":
+		return "after"
+	case "action", "dispatch":
+		return "action"
+	default:
+		return s
+	}
+}
+
+// canonicalActorValue maps an empty actor to the "system" token that the
+// timeline facets offer and the filter accepts.
+func canonicalActorValue(actor string) string {
+	if s := strings.TrimSpace(actor); s != "" {
+		return s
+	}
+	return "system"
+}
+
+// stageMatchesFilter reports whether a record stage equals the filter after
+// canonicalisation, comparing either the wire token or its plain label
+// case-insensitively. Matching is exact, not substring: choosing the "before"
+// facet must not also return "observe_after" rows.
+func stageMatchesFilter(token, label, filter string) bool {
+	f := strings.ToLower(strings.TrimSpace(filter))
+	if f == "" {
+		return true
+	}
+	if strings.EqualFold(canonicalStageValue(token), canonicalStageValue(f)) {
+		return true
+	}
+	return label != "" && strings.ToLower(label) == f
+}
+
+func fieldMatchesFilter(token, label, filter string) bool {
+	f := strings.ToLower(strings.TrimSpace(filter))
+	if f == "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(token), f) {
+		return true
+	}
+	return label != "" && strings.Contains(strings.ToLower(label), f)
+}
+
 func recordMatches(r computer.Record, q RunQuery) bool {
+	kindLabel := RecordKindLabel(r.Kind)
+	stageLabel := RecordStageLabel(r.Stage)
+	actorLabel := ActorLabel(r.Actor)
 	if kind := strings.TrimSpace(q.Kind); kind != "" {
-		if !strings.Contains(strings.ToLower(r.Kind), strings.ToLower(kind)) {
+		if !fieldMatchesFilter(r.Kind, kindLabel, kind) {
 			return false
 		}
 	}
 	if stage := strings.TrimSpace(q.Stage); stage != "" {
-		if !strings.Contains(strings.ToLower(r.Stage), strings.ToLower(stage)) {
+		if !stageMatchesFilter(r.Stage, stageLabel, stage) {
 			return false
 		}
 	}
 	if actor := strings.TrimSpace(q.Actor); actor != "" {
-		if !strings.Contains(strings.ToLower(r.Actor), strings.ToLower(actor)) {
+		if !fieldMatchesFilter(r.Actor, actorLabel, actor) {
 			return false
 		}
 	}
@@ -857,9 +1171,12 @@ func recordMatches(r computer.Record, q RunQuery) bool {
 	}
 	if query := strings.ToLower(strings.TrimSpace(q.Query)); query != "" {
 		matched := strings.Contains(strings.ToLower(r.Kind), query) ||
+			strings.Contains(strings.ToLower(kindLabel), query) ||
 			strings.Contains(strings.ToLower(r.Stage), query) ||
+			strings.Contains(strings.ToLower(stageLabel), query) ||
 			strings.Contains(strings.ToLower(r.ActionID), query) ||
 			strings.Contains(strings.ToLower(r.Actor), query) ||
+			strings.Contains(strings.ToLower(actorLabel), query) ||
 			strings.Contains(strings.ToLower(r.Reason), query) ||
 			strings.Contains(strings.ToLower(r.StepKind), query) ||
 			strings.Contains(strings.ToLower(r.RecoveryID), query)

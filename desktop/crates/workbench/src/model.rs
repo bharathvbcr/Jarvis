@@ -191,6 +191,25 @@ pub struct Observation {
     pub screenshot: Screenshot,
 }
 
+#[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TimelineFacetOption {
+    pub value: String,
+    pub label: String,
+    pub count: usize,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TimelineFacets {
+    #[serde(deserialize_with = "null_vec")]
+    pub kinds: Vec<TimelineFacetOption>,
+    #[serde(deserialize_with = "null_vec")]
+    pub stages: Vec<TimelineFacetOption>,
+    #[serde(deserialize_with = "null_vec")]
+    pub actors: Vec<TimelineFacetOption>,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Record {
     pub kind: String,
@@ -204,6 +223,10 @@ pub struct Record {
     pub event: Option<Value>,
     #[serde(default)]
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_observation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_observation_id: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -234,6 +257,8 @@ pub struct RunSnapshot {
     pub observation: Option<Arc<Observation>>,
     #[serde(default)]
     pub records: Vec<Record>,
+    #[serde(default)]
+    pub facets: Option<TimelineFacets>,
     #[serde(default)]
     pub matched_records: Option<usize>,
     #[serde(default)]
@@ -803,8 +828,33 @@ pub struct TraceJournal {
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
+pub struct TraceReplayStep {
+    pub index: usize,
+    pub event: Value,
+    pub after: State,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct TraceReplay {
     pub state: State,
+    pub initial: Option<State>,
+    #[serde(deserialize_with = "null_vec")]
+    pub steps: Vec<TraceReplayStep>,
+    /// Set by the backend when the stepped replay was too large to send.
+    pub steps_truncated: bool,
+}
+
+impl TraceReplay {
+    /// Reconstructs the state before step `index`: the initial state for the
+    /// first step, otherwise the previous step's `after` (the wire format does
+    /// not repeat it).
+    pub fn step_before(&self, index: usize) -> Option<&State> {
+        match index {
+            0 => self.initial.as_ref(),
+            n => self.steps.get(n - 1).map(|s| &s.after),
+        }
+    }
 }
 
 /// A bounded line comparison for review; it deliberately does not claim a
