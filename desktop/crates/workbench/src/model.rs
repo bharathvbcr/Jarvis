@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Deserialize)]
 pub struct Entry {
@@ -527,11 +528,14 @@ pub struct DiagnosticCheck {
     pub remediation: String,
 }
 
+static NEXT_PAYLOAD_REVISION: AtomicU64 = AtomicU64::new(1);
+
 /// Wraps a decoded domain view model alongside the original wire payload so
 /// additive fields are ignored cleanly and unexpected shapes still degrade to
 /// a partial-summary card plus the collapsed raw JSON disclosure.
 #[derive(Clone)]
 pub struct Payload<T> {
+    pub revision: u64,
     pub parsed: Option<T>,
     pub raw: Value,
     pub parse_error: Option<String>,
@@ -539,8 +543,10 @@ pub struct Payload<T> {
 
 impl<T: serde::de::DeserializeOwned> Payload<T> {
     pub fn from_value(value: Value) -> Self {
+        let revision = NEXT_PAYLOAD_REVISION.fetch_add(1, Ordering::Relaxed);
         if !value.is_object() {
             return Self {
+                revision,
                 parsed: None,
                 raw: value,
                 parse_error: Some("expected a JSON object".into()),
@@ -548,11 +554,13 @@ impl<T: serde::de::DeserializeOwned> Payload<T> {
         }
         match serde_json::from_value::<T>(value.clone()) {
             Ok(parsed) => Self {
+                revision,
                 parsed: Some(parsed),
                 raw: value,
                 parse_error: None,
             },
             Err(error) => Self {
+                revision,
                 parsed: None,
                 raw: value,
                 parse_error: Some(error.to_string()),
