@@ -58,22 +58,26 @@ func eligibleSafeRecoveryTargets(observation *computer.Observation) []string {
 }
 
 func computeAssistanceReadiness(e *runEntry, state workflow.State, observation *computer.Observation, hasLive bool, geminiConfigured bool) AssistanceReadiness {
+	return computeAssistanceReadinessFrom(e.assisted, e.view.Finished, e.assistanceRunning, e.assistanceUsed, state, observation, hasLive, geminiConfigured)
+}
+
+func computeAssistanceReadinessFrom(assisted, finished, running, used bool, state workflow.State, observation *computer.Observation, hasLive bool, geminiConfigured bool) AssistanceReadiness {
 	r := AssistanceReadiness{
-		Running:         e.assistanceRunning,
-		Used:            e.assistanceUsed,
+		Running:         running,
+		Used:            used,
 		EligibleTargets: []string{},
 		BlockingReasons: []string{},
 	}
-	if !e.assisted {
+	if !assisted {
 		r.BlockingReasons = append(r.BlockingReasons, "assisted mode was not enabled for this invocation")
 	}
-	if e.view.Finished || !hasLive || state.Phase != workflow.Paused {
+	if finished || !hasLive || state.Phase != workflow.Paused {
 		r.BlockingReasons = append(r.BlockingReasons, "assistance requires a paused live run")
 	}
-	if e.assistanceUsed {
+	if used {
 		r.BlockingReasons = append(r.BlockingReasons, "one assisted attempt per run is permitted")
 	}
-	if e.assistanceRunning {
+	if running {
 		r.BlockingReasons = append(r.BlockingReasons, "assisted recovery is already running")
 	}
 	if !geminiConfigured {
