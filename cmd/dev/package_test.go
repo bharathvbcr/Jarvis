@@ -276,12 +276,29 @@ func commitAndBundle(t *testing.T, ctx context.Context, root, name, repo string)
 // inconsistent and check-pins would rightly refuse to bootstrap it.
 func writeBootstrapLock(t *testing.T, root string, mod []byte, pins lock) {
 	t.Helper()
+	const manviModule = "github.com/bharathvbcr/Manvi/manvi"
+	version := "v0.0.0-00010101000000-" + pins.Manvi.Revision[:12]
 	lines := strings.Split(string(mod), "\n")
+	rewritten := 0
 	for i, line := range lines {
 		fields := strings.Fields(line)
-		if len(fields) >= 3 && fields[0] == "require" && fields[1] == "github.com/bharathvbcr/Manvi/manvi" {
-			lines[i] = "require github.com/bharathvbcr/Manvi/manvi v0.0.0-00010101000000-" + pins.Manvi.Revision[:12]
+		switch {
+		// A single-line require, as go.mod had while Manvi was its only one.
+		case len(fields) >= 3 && fields[0] == "require" && fields[1] == manviModule:
+			lines[i] = "require " + manviModule + " " + version
+			rewritten++
+		// Inside a require block, which go mod tidy writes once there is more
+		// than one direct requirement (DevCouncil joined Manvi there).
+		case len(fields) >= 2 && fields[0] == manviModule:
+			lines[i] = "\t" + manviModule + " " + version
+			rewritten++
 		}
+	}
+	// A go.mod whose Manvi line was not found would keep the product's
+	// revision, and check-pins would refuse the fixture for a reason that has
+	// nothing to do with the test.
+	if rewritten != 1 {
+		t.Fatalf("go.mod names %s on %d lines, want exactly 1", manviModule, rewritten)
 	}
 	writeFixture(t, root, "go.mod", []byte(strings.Join(lines, "\n")))
 	raw, err := json.Marshal(pins)
