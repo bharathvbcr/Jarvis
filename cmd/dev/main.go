@@ -63,6 +63,9 @@ func run() error {
 	serial := f.Bool("serial", false, "test: run the steps one at a time in plan order, instead of one Go and one Rust step at once")
 	version := f.String("version", "", "release version (e.g. v0.3.0) for Info.plist stamping, versioned package archives, and release evidence")
 	out := f.String("out", "", "release-evidence: output path for build verification JSON (default: build/build-verification-<GOOS>-<GOARCH>.json)")
+	manifest := f.String("manifest", "", "pin-parity: optional path to active DevCouncil release-train.json manifest")
+	localWorkspace := f.String("local-workspace", "", "pin-parity: optional parent directory containing sibling upstream checkouts")
+	maxLag := f.Int("max-lag", 0, "pin-parity: optional override for max upstream commit lag")
 	if err := f.Parse(os.Args[2:]); err != nil {
 		return err
 	}
@@ -126,6 +129,21 @@ func run() error {
 		return workspace()
 	case "check-pins":
 		return checkPins(ctx, *manvi, *dc, *gusset)
+	case "pin-parity":
+		problems := checkPinParity(pinParityOptions{
+			Root:           root,
+			ManifestPath:   *manifest,
+			LocalWorkspace: *localWorkspace,
+			MaxLag:         *maxLag,
+		})
+		if len(problems) > 0 {
+			for _, p := range problems {
+				fmt.Fprintln(os.Stderr, "pin-parity: FAIL:", p)
+			}
+			return fmt.Errorf("pin parity failed with %d problem(s)", len(problems))
+		}
+		fmt.Println("pin-parity: OK (Jarvis pins and toolchains aligned)")
+		return nil
 	case "check-specs":
 		return command(root, "devcouncil", "spec", "validate", "--all", "--strict")
 	case "pre-commit":
