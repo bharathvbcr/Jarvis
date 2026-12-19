@@ -191,7 +191,7 @@ func serveCall(t *testing.T, a *App, op string, params string) serve.Response {
 	}()
 	go func() {
 		enc := json.NewEncoder(send)
-		_ = enc.Encode(serve.Request{ID: "hello", Op: serve.OpHello})
+		_ = enc.Encode(serve.Request{ID: "hello", Op: serve.OpHello, Params: json.RawMessage(`{"protocol":1}`)})
 		_ = enc.Encode(serve.Request{ID: "op", Op: op, Params: json.RawMessage(params)})
 	}()
 	replies := make(chan serve.Response, 2)
@@ -205,10 +205,21 @@ func serveCall(t *testing.T, a *App, op string, params string) serve.Response {
 			replies <- r
 		}
 	}()
+	helloOK := false
 	for {
 		select {
 		case r := <-replies:
+			if r.ID == "hello" {
+				if !r.OK {
+					t.Fatalf("hello failed: %+v", r.Error)
+				}
+				helloOK = true
+				continue
+			}
 			if r.ID == "op" {
+				if !helloOK {
+					t.Fatalf("received %s reply before hello reply", op)
+				}
 				return r
 			}
 		case <-time.After(20 * time.Second):

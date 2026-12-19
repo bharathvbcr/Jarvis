@@ -319,7 +319,7 @@ func TestBudgetGetHostOpIsAdmittedAndServed(t *testing.T) {
 
 	var in, out bytes.Buffer
 	for _, req := range []serve.Request{
-		{ID: "hello", Op: serve.OpHello},
+		{ID: "hello", Op: serve.OpHello, Params: json.RawMessage(`{"protocol":1}`)},
 		{ID: "budget", Op: "jarvis.budget.get", Params: json.RawMessage(`{}`)},
 	} {
 		if err := json.NewEncoder(&in).Encode(req); err != nil {
@@ -333,6 +333,7 @@ func TestBudgetGetHostOpIsAdmittedAndServed(t *testing.T) {
 	}
 	dec := json.NewDecoder(&out)
 	var got CampaignBudget
+	helloOK := false
 	found := false
 	for {
 		var resp serve.Response
@@ -340,6 +341,13 @@ func TestBudgetGetHostOpIsAdmittedAndServed(t *testing.T) {
 			break
 		} else if err != nil {
 			t.Fatal(err)
+		}
+		if resp.ID == "hello" {
+			if !resp.OK {
+				t.Fatalf("hello failed: %+v", resp.Error)
+			}
+			helloOK = true
+			continue
 		}
 		if resp.ID != "budget" {
 			continue
@@ -351,6 +359,9 @@ func TestBudgetGetHostOpIsAdmittedAndServed(t *testing.T) {
 			t.Fatal(err)
 		}
 		found = true
+	}
+	if !helloOK {
+		t.Fatal("missing response for hello")
 	}
 	if !found {
 		t.Fatal("missing response for jarvis.budget.get")
