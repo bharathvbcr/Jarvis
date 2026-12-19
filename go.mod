@@ -3,7 +3,7 @@ module github.com/bharathvbcr/Jarvis
 go 1.27.5
 
 require (
-	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261219150459-7a38ae6409e9
+	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261219104623-64529217aecd
 	github.com/bharathvbcr/Manvi/manvi v0.0.0-20261219144918-f13549ef90d0
 )
 
