@@ -67,27 +67,27 @@ jobs:
           esac
           gh api "repos/bharathvbcr/DevCouncil/contents/protocols/release-train/v1.json?ref=${MANIFEST_REF}" --jq '.content' | base64 -d > protocols/release-train/v1.json
           gh api "repos/bharathvbcr/DevCouncil/contents/protocols/schema-versions/v1.json?ref=${MANIFEST_REF}" --jq '.content' | base64 -d > protocols/schema-versions/v1.json
-          node --input-type=module -e '
-            import fs from "node:fs";
-            import { spawnSync } from "node:child_process";
-            const train = JSON.parse(fs.readFileSync("protocols/release-train/v1.json", "utf8"));
-            const repoName = process.env.UPSTREAM_REPO;
-            const tag = process.env.UPSTREAM_TAG;
-            const entry = train.repositories?.[repoName];
-            if (!entry) throw new Error(`Unknown upstream repo: ${repoName}`);
-            const res = spawnSync("gh", ["api", `repos/${entry.repo}/releases/tags/${tag}`], { encoding: "utf8" });
-            if (res.status !== 0) throw new Error(`Failed to fetch release ${entry.repo}@${tag}: ${res.stderr}`);
-            const rel = JSON.parse(res.stdout);
-            if (rel.draft) throw new Error(`Refusing draft release ${entry.repo}@${tag}`);
-            const assets = new Set((rel.assets || []).map((a) => a.name));
-            const ver = tag.replace(/^v/, "");
-            const missing = (entry.required_assets || [])
-              .map((p) => p.replaceAll("{tag}", tag).replaceAll("{version}", ver))
-              .filter((name) => !assets.has(name));
-            if (missing.length > 0) {
-              throw new Error(`Fail-closed: ${entry.repo}@${tag} missing required assets: ${missing.join(", ")}`);
-            }
-          '
+          node --input-type=module <<'EOF'
+          import fs from "node:fs";
+          import { spawnSync } from "node:child_process";
+          const train = JSON.parse(fs.readFileSync("protocols/release-train/v1.json", "utf8"));
+          const repoName = process.env.UPSTREAM_REPO;
+          const tag = process.env.UPSTREAM_TAG;
+          const entry = train.repositories?.[repoName];
+          if (!entry) throw new Error(`Unknown upstream repo: ${repoName}`);
+          const res = spawnSync("gh", ["api", `repos/${entry.repo}/releases/tags/${tag}`], { encoding: "utf8" });
+          if (res.status !== 0) throw new Error(`Failed to fetch release ${entry.repo}@${tag}: ${res.stderr}`);
+          const rel = JSON.parse(res.stdout);
+          if (rel.draft) throw new Error(`Refusing draft release ${entry.repo}@${tag}`);
+          const assets = new Set((rel.assets || []).map((a) => a.name));
+          const ver = tag.replace(/^v/, "");
+          const missing = (entry.required_assets || [])
+            .map((p) => p.replaceAll("{tag}", tag).replaceAll("{version}", ver))
+            .filter((name) => !assets.has(name));
+          if (missing.length > 0) {
+            throw new Error(`Fail-closed: ${entry.repo}@${tag} missing required assets: ${missing.join(", ")}`);
+          }
+          EOF
           node scripts/gen-docs.mjs
           node scripts/gen-docs.mjs --check
 
