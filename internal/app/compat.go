@@ -1,0 +1,182 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+const (
+	// compatProtocolVersion is the pinned dc-compat JSON-on-stdio wire version.
+	compatProtocolVersion = 1
+
+	// compatManifestDigest is the pinned SHA-256 hex digest of
+	// DevCouncil/protocols/schema-versions/v1.json. Checked against dc-compat
+	// before trusting any compatibility verdict.
+	compatManifestDigest = "d8425ae91ed38b544b31164c41036aea4b4b100ebc3787c6da08e3cf7f55b2cf"
+
+	envCompatBinary   = "DC_COMPAT_BINARY"
+	compatProbeBudget = 5 * time.Second
+)
+
+type compatVersionReply struct {
+	OK              bool   `json:"ok"`
+	ID              string `json:"id"`
+	Component       string `json:"component"`
+	Version         string `json:"version"`
+	ProtocolVersion int    `json:"protocol_version"`
+	ManifestDigest  string `json:"manifest_digest"`
+}
+
+// CompatBinaryTarget names one companion binary to probe via dc-compat.
+type CompatBinaryTarget struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+type compatCheckRequest struct {
+	ProtocolVersion int                  `json:"protocol_version"`
+	TimeoutMS       int64                `json:"timeout_ms,omitempty"`
+	Binaries        []CompatBinaryTarget `json:"binaries"`
+}
+
+// CompatFieldMismatch records a single expected vs reported schema mismatch.
+type CompatFieldMismatch struct {
+	Field    string `json:"field"`
+	Expected any    `json:"expected"`
+	Reported any    `json:"reported"`
+}
+
+// CompatBinaryResult is the structured compatibility verdict for one binary.
+type CompatBinaryResult struct {
+	Name          string                `json:"name"`
+	Path          string                `json:"path"`
+	OK            bool                  `json:"ok"`
+	Status        string                `json:"status"`
+	Version       string                `json:"version,omitempty"`
+	Expected      map[string]any        `json:"expected"`
+	Reported      map[string]any        `json:"reported"`
+	Mismatches    []CompatFieldMismatch `json:"mismatches"`
+	MissingFields []string              `json:"missing_fields"`
+	Detail        string                `json:"detail"`
+	Remediation   string                `json:"remediation,omitempty"`
+}
+
+type compatCheckResponse struct {
+	OK              bool                 `json:"ok"`
+	ProtocolVersion int                  `json:"protocol_version"`
+	ManifestDigest  string               `json:"manifest_digest"`
+	VerifierVersion string               `json:"verifier_version"`
+	Results         []CompatBinaryResult `json:"results"`
+}
+
+func resolveCompatBinary() (string, error) {
+	if override := strings.TrimSpace(os.Getenv(envCompatBinary)); override != "" {
+		return override, nil
+	}
+	path, err := exec.LookPath("dc-compat")
+	if err != nil {
+		return "", fmt.Errorf("shared compatibility verifier `dc-compat` not found on PATH (expected manifest digest %s); install matching DevCouncil release", compatManifestDigest)
+	}
+	return path, nil
+}
+
+func runCompatCommand(ctx context.Context, bin string, stdin []byte, args ...string) ([]byte, error) {
+	runCtx, cancel := context.WithTimeout(ctx, compatProbeBudget)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, bin, args...)
+	cmd.Dir = os.TempDir()
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return nil, fmt.Errorf("`dc-compat %s` timed out after %s", strings.Join(args, " "), compatProbeBudget)
+	}
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, fmt.Errorf("`dc-compat %s` failed: %s", strings.Join(args, " "), msg)
+	}
+	return bytes.TrimSpace(stdout.Bytes()), nil
+}
+
+func verifyCompatVerifier(ctx context.Context, bin string) error {
+	raw, err := runCompatCommand(ctx, bin, nil, "--version")
+	if err != nil {
+		return err
+	}
+	var reply compatVersionReply
+	if err := json.Unmarshal(raw, &reply); err != nil {
+		return fmt.Errorf("`dc-compat --version` returned invalid JSON: %v", err)
+	}
+	if !reply.OK || (reply.ID != "dc-compat" && reply.Component != "dc-compat") {
+		return fmt.Errorf("`dc-compat --version` reported unexpected identity %q", reply.ID)
+	}
+	if reply.ProtocolVersion != compatProtocolVersion {
+		return fmt.Errorf("stale `dc-compat` verifier: protocol_version=%d, expected=%d; update dc-compat", reply.ProtocolVersion, compatProtocolVersion)
+	}
+	if reply.ManifestDigest != compatManifestDigest {
+		return fmt.Errorf("stale `dc-compat` verifier: manifest_digest=%q, expected=%q; update dc-compat to match DevCouncil v1.json", reply.ManifestDigest, compatManifestDigest)
+	}
+	return nil
+}
+
+// verifyBinariesCompat delegates companion binary handshake verification to the
+// shared DevCouncil `dc-compat` verifier after checking its protocol version
+// and manifest digest.
+func verifyBinariesCompat(ctx context.Context, targets []CompatBinaryTarget) (map[string]CompatBinaryResult, error) {
+	compatBin, err := resolveCompatBinary()
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyCompatVerifier(ctx, compatBin); err != nil {
+		return nil, err
+	}
+
+	req := compatCheckRequest{
+		ProtocolVersion: compatProtocolVersion,
+		TimeoutMS:       int64(compatProbeBudget / time.Millisecond),
+		Binaries:        targets,
+	}
+	reqBytes, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal dc-compat request: %w", err)
+	}
+
+	raw, err := runCompatCommand(ctx, compatBin, reqBytes, "check")
+	if err != nil {
+		return nil, err
+	}
+	var resp compatCheckResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("`dc-compat check` returned invalid JSON: %v", err)
+	}
+	if resp.ProtocolVersion != compatProtocolVersion {
+		return nil, fmt.Errorf("stale `dc-compat` response: protocol_version=%d, expected=%d", resp.ProtocolVersion, compatProtocolVersion)
+	}
+	if resp.ManifestDigest != compatManifestDigest {
+		return nil, fmt.Errorf("stale `dc-compat` response: manifest_digest=%q, expected=%q", resp.ManifestDigest, compatManifestDigest)
+	}
+	results := make(map[string]CompatBinaryResult, len(resp.Results))
+	for _, r := range resp.Results {
+		results[r.Name] = r
+	}
+	return results, nil
+}

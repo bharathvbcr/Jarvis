@@ -12,6 +12,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    if matches!(
+        args.as_slice(),
+        [only] if matches!(only.as_str(), "--version" | "-V" | "-v" | "version")
+    ) {
+        println!(
+            "{{\"ok\":true,\"id\":\"bank\",\"component\":\"jarvis-bank\",\"version\":\"{}\",\"schema_version\":1}}",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
     let mut tenant = None;
     let mut state = None;
     let mut fault = None;
