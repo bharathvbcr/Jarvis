@@ -2,11 +2,11 @@
   "schema_version": 1,
   "manvi": {
     "url": "https://github.com/bharathvbcr/Manvi.git",
-    "revision": "47f520777238be0812c45d71675e02ddbbfb9fd8"
+    "revision": "f13549ef90d089d9c333ba54a99f6162f90e8cfb"
   },
   "devcouncil": {
     "url": "https://github.com/bharathvbcr/DevCouncil.git",
-    "revision": "2801992a6121e76492651bb3898abdaf95068b91"
+    "revision": "7a38ae6409e99254fa3d2cd7a2bef97f5f6d8131"
   },
   "gusset": {
     "url": "https://github.com/bharathvbcr/gusset.git",
