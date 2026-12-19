@@ -61,10 +61,12 @@ func TestRunDoctorPassesWhenCoreChecksPassAndHonorsRequireGemini(t *testing.T) {
 	verifierPath := filepath.Join(dir, "verifier-stub")
 
 	probe := passingProbeJSONForGOOS()
-	brokerScript := "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  printf '{\"id\":\"%s\",\"ok\":true,\"result\":%s}\\n' \"$id\" '" + probe + "'\ndone\n"
+	brokerScript := "#!/bin/sh\nif [ \"$1\" = \"probe\" ]; then\n  printf '{\"id\":\"probe\",\"ok\":true,\"result\":%s}\\n' '" + probe + "'\n  exit 0\nfi\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  printf '{\"id\":\"%s\",\"ok\":true,\"result\":%s}\\n' \"$id\" '" + probe + "'\ndone\n"
+	bankScript := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf '%s\\n' '{\"ok\":true,\"id\":\"jarvis-bank\",\"component\":\"jarvis-bank\",\"version\":\"0.2.0\",\"schema_version\":1}'\n  exit 0\nfi\nexit 0\n"
+	verifierScript := "#!/bin/sh\nif [ \"$1\" = \"health\" ]; then\n  printf '%s\\n' '{\"ok\":true,\"id\":\"dcverify\",\"component\":\"dc-verify\",\"version\":\"0.2.5\",\"verifier\":\"dc-verify\",\"schema_version\":2,\"evidence_schema_versions\":[1]}'\n  exit 0\nfi\nexit 0\n"
 	writeExecutableStub(t, brokerPath, brokerScript)
-	writeExecutableStub(t, bankPath, "#!/bin/sh\nexit 0\n")
-	writeExecutableStub(t, verifierPath, "#!/bin/sh\nexit 0\n")
+	writeExecutableStub(t, bankPath, bankScript)
+	writeExecutableStub(t, verifierPath, verifierScript)
 
 	t.Setenv("GEMINI_API_KEY", "")
 	originalArgs := os.Args
