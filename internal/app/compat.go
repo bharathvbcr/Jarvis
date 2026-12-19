@@ -23,6 +23,12 @@ const (
 
 	envCompatBinary   = "DC_COMPAT_BINARY"
 	compatProbeBudget = 5 * time.Second
+
+	// CompatProtocolVersion, CompatManifestDigest, and EnvCompatBinary expose
+	// the pinned dc-compat contract constants for callers and CLI tests.
+	CompatProtocolVersion = compatProtocolVersion
+	CompatManifestDigest  = compatManifestDigest
+	EnvCompatBinary       = envCompatBinary
 )
 
 type compatVersionReply struct {
