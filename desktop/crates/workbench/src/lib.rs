@@ -8,5 +8,6 @@ pub mod model;
 pub mod picker;
 pub mod present;
 mod session;
+mod timeline_cache;
 pub mod timeline_stepper;
 pub mod transport;

@@ -48,7 +48,7 @@ pub fn resolve_frame_id(record: &Record, slot: FrameSlot) -> Option<&str> {
 
 /// Folds stage aliases that share one label into a single wire token, matching
 /// the backend's `canonicalStageValue`.
-fn canonical_stage_value(stage: &str) -> String {
+pub(crate) fn canonical_stage_value(stage: &str) -> String {
     match stage.trim() {
         "observe" | "before" => "before".to_owned(),
         "observe_after" | "after" => "after".to_owned(),
@@ -59,7 +59,7 @@ fn canonical_stage_value(stage: &str) -> String {
 
 /// Maps an empty actor to the `system` token, matching the backend's
 /// `canonicalActorValue`.
-fn canonical_actor_value(actor: &str) -> String {
+pub(crate) fn canonical_actor_value(actor: &str) -> String {
     match actor.trim() {
         "" => "system".to_owned(),
         other => other.to_owned(),
@@ -104,7 +104,7 @@ pub fn facets_from_event_kinds<'a>(kinds_iter: impl Iterator<Item = &'a str>) ->
     }
 }
 
-fn build_options(
+pub(crate) fn build_options(
     counts: BTreeMap<String, usize>,
     label_fn: fn(&str) -> String,
 ) -> Vec<TimelineFacetOption> {
