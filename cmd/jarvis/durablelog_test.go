@@ -86,7 +86,7 @@ func readLog(t *testing.T, dir string) string {
 func TestServeWritesMarkersAndLeavesStdoutToTheProtocol(t *testing.T) {
 	dir := logEnv(t)
 	root := t.TempDir()
-	hello, err := json.Marshal(serve.Request{ID: "hello", Op: serve.OpHello})
+	hello, err := json.Marshal(serve.Request{ID: "hello", Op: serve.OpHello, Params: json.RawMessage(`{"protocol":1}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +105,9 @@ func TestServeWritesMarkersAndLeavesStdoutToTheProtocol(t *testing.T) {
 		var r serve.Response
 		if err := json.Unmarshal(l, &r); err != nil || r.ID != "hello" {
 			t.Fatalf("stdout carries something other than a protocol response: %q", l)
+		}
+		if !r.OK {
+			t.Fatalf("hello failed: %+v", r.Error)
 		}
 	}
 	if bytes.Contains(out, []byte("jarvis serve")) || bytes.Contains(out, []byte("starting")) {
