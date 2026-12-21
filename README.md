@@ -246,12 +246,16 @@ go run ./cmd/dev test
 
 To reproduce CI release packaging locally (versioned archive, macOS `Info.plist` version stamping, fresh `build-verification-<os>-<arch>.json` manifest, and detached `.sha256` checksums for both the archive and manifest — written by `package --version` and `release-evidence --version`):
 
+<!-- BEGIN GENERATED: jarvis-readme-release-commands -->
+No GitHub Release is published for Jarvis yet (target release tag: `v0.2.0`).
+
 ```sh
-go run ./cmd/dev build --release --version v0.3.0
+go run ./cmd/dev build --release --version v0.2.0
 go run ./cmd/dev bundle-sources
-go run ./cmd/dev release-evidence --version v0.3.0
-go run ./cmd/dev package --version v0.3.0
+go run ./cmd/dev release-evidence --version v0.2.0
+go run ./cmd/dev package --version v0.2.0
 ```
+<!-- END GENERATED: jarvis-readme-release-commands -->
 
 Tagged `v*` releases are built and published by `.github/workflows/release.yml`. Verify downloaded release archives and build verification manifests before use with `shasum -a 256 -c SHA256SUMS` (or `sha256sum -c SHA256SUMS`) and `gh attestation verify jarvis-vX.Y.Z-<os>-<arch>.zip --repo bharathvbcr/Jarvis` / `gh attestation verify build-verification-<os>-<arch>.json --repo bharathvbcr/Jarvis`.
 
@@ -277,10 +281,10 @@ go run ./cmd/dev build --manvi /path/to/Manvi --devcouncil /path/to/DevCouncil
 ./build/jarvis-workbench --backend ./build/jarvis --root .
 ```
 
-The generated local `go.work` is ignored, and it is required: Manvi's `go.mod`
-replaces DevCouncil and gusset with sibling checkouts, and Go applies those
-`replace` lines only inside a workspace, so a `GOWORK=off` build does not
-resolve. Build outputs are under `build/`. On Linux and macOS the Go host links the Gusset engine (see below); on Windows, or with `--engine=false`, it builds with `CGO_ENABLED=0`. Other platform FFI is confined to Manvi's Rust native adapters. Qualification builds disable egui inspection controls. Do not treat a Rust cross-check as proof of native execution on that OS.
+<!-- BEGIN GENERATED: jarvis-readme-gomod-facts -->
+The generated local `go.work` is ignored and wires the pinned sibling checkouts together: Manvi/manvi/go.mod uses pinned pseudo-versions with zero replace directives. DevCouncil/backend/go_orchestrator/go.mod has a local gusset replace directive (../../../gusset), so building the Go orchestrator requires a sibling gusset checkout. Current stack schemas require workbench schema 19, `MIN_READER_SCHEMA_VERSION` 30, and host contract 3.
+<!-- END GENERATED: jarvis-readme-gomod-facts -->
+Build outputs are under `build/`. On Linux and macOS the Go host links the Gusset engine (see below); on Windows, or with `--engine=false`, it builds with `CGO_ENABLED=0`. Other platform FFI is confined to Manvi's Rust native adapters. Qualification builds disable egui inspection controls. Do not treat a Rust cross-check as proof of native execution on that OS.
 
 ```sh
 ./build/jarvis compile --capability examples/balance.json --register
@@ -356,8 +360,9 @@ exits non-zero with "engine is not linked", and `doctor` reports
 go run ./cmd/dev gusset --manvi /path/to/Manvi --devcouncil /path/to/DevCouncil
 ```
 
-Manvi's `go.mod` replaces DevCouncil and gusset with the siblings of its own
-checkout, so gusset must sit next to Manvi (`--gusset` defaults there, and
+`DevCouncil/backend/go_orchestrator/go.mod` replaces gusset with a sibling
+checkout (`Manvi/manvi/go.mod` uses pinned pseudo-versions with zero `replace`
+directives), so gusset must sit next to DevCouncil (`--gusset` defaults there, and
 `bootstrap` restores it from `upstream.lock.json`). The leg prints each
 source's revision against its pin first; on working checkouts the proof covers
 those checkouts, not the pins. The leg builds the umbrella
