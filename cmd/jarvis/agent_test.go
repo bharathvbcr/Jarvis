@@ -43,7 +43,10 @@ func serveLine(t *testing.T, root, op string, params json.RawMessage) []byte {
 	}
 	defer a.Close()
 	var out bytes.Buffer
-	requests := []serve.Request{{ID: "hello", Op: serve.OpHello}, {ID: "call", Op: op, Params: params}}
+	requests := []serve.Request{
+		{ID: "hello", Op: serve.OpHello, Params: json.RawMessage(`{"protocol":1}`)},
+		{ID: "call", Op: op, Params: params},
+	}
 	var in bytes.Buffer
 	for _, r := range requests {
 		if err := json.NewEncoder(&in).Encode(r); err != nil {
@@ -55,10 +58,31 @@ func serveLine(t *testing.T, root, op string, params json.RawMessage) []byte {
 	if err := serve.New(&out, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(ctx, &in); err != nil && err != io.EOF {
 		t.Fatal(err)
 	}
+	var callLine []byte
+	helloOK := false
 	for _, line := range bytes.SplitAfter(out.Bytes(), []byte("\n")) {
-		if bytes.HasPrefix(line, []byte(`{"id":"call"`)) {
-			return line
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
 		}
+		var r serve.Response
+		if err := json.Unmarshal(line, &r); err != nil {
+			t.Fatalf("serve wrote invalid response line %q: %v", line, err)
+		}
+		switch r.ID {
+		case "hello":
+			if !r.OK {
+				t.Fatalf("hello failed: %+v", r.Error)
+			}
+			helloOK = true
+		case "call":
+			callLine = line
+		}
+	}
+	if !helloOK {
+		t.Fatalf("serve wrote no hello response: %s", out.Bytes())
+	}
+	if callLine != nil {
+		return callLine
 	}
 	t.Fatalf("serve wrote no response for %s: %s", op, out.Bytes())
 	return nil
