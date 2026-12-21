@@ -66,7 +66,52 @@ func finalizeDiagnostic(d Diagnostic) Diagnostic {
 }
 
 func checkBinaries(d Diagnostic) DiagnosticCheck {
+	if d.CompatError != "" {
+		return DiagnosticCheck{
+			ID:          "binaries",
+			Label:       "Native binaries",
+			Scope:       DiagnosticScopeCore,
+			Status:      DiagnosticStatusFail,
+			Detail:      fmt.Sprintf("Compatibility verifier failed closed: %s", d.CompatError),
+			Remediation: "Install or update `dc-compat` from the matching DevCouncil release, then re-run doctor.",
+		}
+	}
 	required := []string{"broker", "bank", "verifier"}
+	if len(d.BinaryCompat) > 0 {
+		var issues []string
+		var remediations []string
+		for _, name := range required {
+			res, ok := d.BinaryCompat[name]
+			if !ok {
+				issues = append(issues, fmt.Sprintf("%s: no compatibility result returned", name))
+				continue
+			}
+			if !res.OK {
+				msg := fmt.Sprintf("%s (%s): %s", name, res.Status, res.Detail)
+				for _, m := range res.Mismatches {
+					msg += fmt.Sprintf(" [%s: expected=%v reported=%v]", m.Field, m.Expected, m.Reported)
+				}
+				issues = append(issues, msg)
+				if res.Remediation != "" && !slices.Contains(remediations, res.Remediation) {
+					remediations = append(remediations, res.Remediation)
+				}
+			}
+		}
+		if len(issues) > 0 {
+			remediation := strings.Join(remediations, " ")
+			if remediation == "" {
+				remediation = "Rebuild the incompatible binaries from the Jarvis repository root with `go run ./cmd/dev build`."
+			}
+			return DiagnosticCheck{
+				ID:          "binaries",
+				Label:       "Native binaries",
+				Scope:       DiagnosticScopeCore,
+				Status:      DiagnosticStatusFail,
+				Detail:      strings.Join(issues, "; "),
+				Remediation: remediation,
+			}
+		}
+	}
 	var missing []string
 	for _, name := range required {
 		if !d.Binaries[name] {
@@ -79,7 +124,7 @@ func checkBinaries(d Diagnostic) DiagnosticCheck {
 			Label:  "Native binaries",
 			Scope:  DiagnosticScopeCore,
 			Status: DiagnosticStatusPass,
-			Detail: "broker, bank, and verifier binaries are present.",
+			Detail: "broker, bank, and verifier binaries are present and schema-compatible.",
 		}
 	}
 	return DiagnosticCheck{
