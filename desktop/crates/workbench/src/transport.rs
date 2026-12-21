@@ -1185,14 +1185,12 @@ mod tests {
         panic!("timed out waiting for crash stderr and exit code");
     }
 
-    #[test]
-    #[ignore = "requires explicit JARVIS_TEST_BACKEND and JARVIS_TEST_ROOT; read-only real backend integration"]
-    fn real_backend_handshake_catalog_and_compiler_error() {
+    fn run_real_backend_handshake_catalog_and_compiler_error(
+        binary: &std::path::Path,
+        root: &std::path::Path,
+    ) {
         use std::time::{Duration, Instant};
-        let binary = std::env::var("JARVIS_TEST_BACKEND").expect("JARVIS_TEST_BACKEND required");
-        let root = std::env::var("JARVIS_TEST_ROOT").expect("JARVIS_TEST_ROOT required");
-        let backend =
-            Backend::spawn(std::path::Path::new(&binary), std::path::Path::new(&root)).unwrap();
+        let backend = Backend::spawn(binary, root).unwrap();
         let call = |id: &str, op: &str, params| {
             backend
                 .send(Request {
@@ -1333,5 +1331,38 @@ mod tests {
         }
         drop(backend);
         super::finish_shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires explicit JARVIS_TEST_BACKEND and JARVIS_TEST_ROOT; read-only real backend integration"]
+    fn real_backend_handshake_catalog_and_compiler_error() {
+        let binary = std::env::var("JARVIS_TEST_BACKEND").expect("JARVIS_TEST_BACKEND required");
+        let root = std::env::var("JARVIS_TEST_ROOT").expect("JARVIS_TEST_ROOT required");
+        run_real_backend_handshake_catalog_and_compiler_error(
+            std::path::Path::new(&binary),
+            std::path::Path::new(&root),
+        );
+    }
+
+    /// Explicit live-compatibility entrypoint for cross-repo CI (`DevCouncil` consumer matrix).
+    /// Enabled when `JARVIS_LIVE_COMPAT=1` is set; fails closed if `JARVIS_TEST_BACKEND` or
+    /// `JARVIS_TEST_ROOT` is missing or if the live `jarvis serve` workbench handshake fails.
+    #[test]
+    fn live_backend_handshake_entrypoint() {
+        let enabled = matches!(
+            std::env::var("JARVIS_LIVE_COMPAT").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+        );
+        if !enabled {
+            return;
+        }
+        let binary = std::env::var("JARVIS_TEST_BACKEND")
+            .expect("JARVIS_TEST_BACKEND required when JARVIS_LIVE_COMPAT=1");
+        let root = std::env::var("JARVIS_TEST_ROOT")
+            .expect("JARVIS_TEST_ROOT required when JARVIS_LIVE_COMPAT=1");
+        run_real_backend_handshake_catalog_and_compiler_error(
+            std::path::Path::new(&binary),
+            std::path::Path::new(&root),
+        );
     }
 }
