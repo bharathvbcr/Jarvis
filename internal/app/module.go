@@ -406,6 +406,7 @@ func (a *App) configureWith(register opRegistrar) error {
 	return errors.Join(
 		a.configureMemory(register),
 		a.configureTaskRouter(register),
+		a.configureDecide(register),
 		a.configureDiscovery(register),
 		a.configureVoice(register),
 		a.configureSession(register),

@@ -19,9 +19,14 @@ func TestMCPToolSchemasMatchTheRequests(t *testing.T) {
 		"jarvis.run.get":               RunQuery{},
 		"jarvis.discovery.start":       DiscoveryRequest{},
 		"jarvis.discovery.get":         discoveryGetRequest{},
+		"jarvis.decide":                DecideRequest{},
 		"jarvis.task.run":              TaskRunRequest{},
 		"jarvis.task.get":              taskIDRequest{},
 		"jarvis.task.cancel":           taskIDRequest{},
+		"jarvis.task.list":             TaskListRequest{},
+		"jarvis.queue.start":           QueueStartRequest{},
+		"jarvis.queue.get":             queueIDRequest{},
+		"jarvis.queue.cancel":          queueIDRequest{},
 		"jarvis.session.open":          SessionOpenRequest{},
 		"jarvis.session.mode":          SessionModeRequest{},
 		"jarvis.session.step":          SessionStepRequest{},
@@ -81,6 +86,8 @@ func TestLiveAgentMayNotRedirectTheScreen(t *testing.T) {
 	for op, params := range map[string][2]string{
 		"jarvis.discovery.start": {`{"tenant":"north","task":"t","base_url":"http://127.0.0.1:9"}`, `{"tenant":"north","task":"t","base_url":""}`},
 		"jarvis.task.run":        {`{"tenant":"north","task":"t","Base_URL":"http://127.0.0.1:9"}`, `{"tenant":"north","task":"t","provider":"fixture"}`},
+		"jarvis.queue.start":     {`{"tenant":"north","checklist":"- [ ] t","Base_URL":"http://127.0.0.1:9"}`, `{"tenant":"north","checklist":"- [ ] t","provider":"fixture"}`},
+		"jarvis.decide":          {`{"tenant":"north","questions":[{"name":"ok","type":"predicate","prompt":"ok?"}],"base_url":"http://127.0.0.1:9"}`, `{"tenant":"north","questions":[{"name":"ok","type":"predicate","prompt":"ok?"}],"base_url":""}`},
 		"jarvis.run.start":       {`{"tenant":"north","assist_base_url":"http://127.0.0.1:9"}`, `{"tenant":"north"}`},
 	} {
 		wantCode(t, a.AdmitAgentLive(op, json.RawMessage(params[0]), AgentModeDefault), ErrAgentRefused)
@@ -88,7 +95,13 @@ func TestLiveAgentMayNotRedirectTheScreen(t *testing.T) {
 		wantCode(t, a.AdmitAgentLive(op, json.RawMessage(params[1]), AgentModeDefault), "")
 	}
 	// Naming a provider picks its host just as well. A fixture has none.
-	for op, param := range map[string]string{"jarvis.discovery.start": "provider", "jarvis.task.run": "Provider", "jarvis.run.start": "assist_provider"} {
+	for op, param := range map[string]string{
+		"jarvis.discovery.start": "provider",
+		"jarvis.task.run":        "Provider",
+		"jarvis.queue.start":     "provider",
+		"jarvis.decide":          "Provider",
+		"jarvis.run.start":       "assist_provider",
+	} {
 		for value, code := range map[string]string{"openrouter": ErrAgentRefused, "ollama:llava": ErrAgentRefused, "local": ErrAgentRefused, "fixture": "", "stream-fixture": ""} {
 			params := json.RawMessage(`{"tenant":"north","` + param + `":"` + value + `"}`)
 			wantCode(t, a.AdmitAgentLive(op, params, AgentModeDefault), code)
@@ -97,7 +110,7 @@ func TestLiveAgentMayNotRedirectTheScreen(t *testing.T) {
 	}
 	// Steps nobody reviewed take the pointer and keyboard only for a person, or in
 	// yolo mode, whichever operation asks for it.
-	for _, op := range []string{"jarvis.task.run", "jarvis.discovery.start"} {
+	for _, op := range []string{"jarvis.task.run", "jarvis.queue.start", "jarvis.discovery.start"} {
 		for _, params := range []string{`{"tenant":"north","mode":"drive"}`, `{"tenant":"north","MODE":" Drive "}`, `{"tenant":"north","mode":1}`} {
 			wantCode(t, a.AdmitAgentLive(op, json.RawMessage(params), AgentModeDefault), ErrAgentRefused)
 		}
@@ -106,11 +119,18 @@ func TestLiveAgentMayNotRedirectTheScreen(t *testing.T) {
 			wantCode(t, a.AdmitAgentLive(op, json.RawMessage(params), AgentModeDefault), "")
 		}
 	}
-	// Task and discovery contracts and fixtures are bounded like every path.
+	// Task, queue, and discovery contracts and fixtures are bounded like every path.
 	for _, params := range []string{`{"contract_path":".local/model-profile.json"}`, `{"contract_path":"/etc/hostname"}`, `{"fixture":"/etc/hostname"}`} {
-		for _, op := range []string{"jarvis.task.run", "jarvis.discovery.start"} {
+		for _, op := range []string{"jarvis.task.run", "jarvis.queue.start", "jarvis.discovery.start"} {
 			wantCode(t, a.AdmitAgentLive(op, json.RawMessage(params), AgentModeYolo), ErrAgentRefused)
 		}
+	}
+	// Per-item paths inside jarvis.queue.start items are also bounded.
+	for _, params := range []string{
+		`{"tenant":"north","items":[{"task":"t","contract_path":".local/model-profile.json"}]}`,
+		`{"tenant":"north","items":[{"task":"t","capability_path":"/etc/hostname"}]}`,
+	} {
+		wantCode(t, a.AdmitAgentLive("jarvis.queue.start", json.RawMessage(params), AgentModeYolo), ErrAgentRefused)
 	}
 	// A transcript is what a person said; only yolo reaches it.
 	for _, op := range []string{"jarvis.voice.start", "jarvis.voice.stop", "jarvis.voice.status", "jarvis.voice.transcribe", "jarvis.memory.purge", "jarvis.memory.quirk.put", "jarvis.memory.export-lessons"} {

@@ -49,9 +49,14 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.job.cancel` | process-scoped | - |
 | `jarvis.discovery.start` | process-scoped | path params confined to the product root |
 | `jarvis.discovery.get` | process-scoped | - |
+| `jarvis.decide` | process-scoped | background job (`jarvis.job.get`); read-only bounded decisions with calibration metadata |
 | `jarvis.task.run` | process-scoped | path params confined to the product root |
 | `jarvis.task.get` | process-scoped | - |
 | `jarvis.task.cancel` | process-scoped | - |
+| `jarvis.task.list` | process-scoped | lists active, queued, and finished tasks from single-task runs and queues |
+| `jarvis.queue.start` | process-scoped | path params confined to the product root; sequential batch up to 20 items |
+| `jarvis.queue.get` | process-scoped | - |
+| `jarvis.queue.cancel` | process-scoped | - |
 | `jarvis.session.open` | process-scoped | interactive session (default `dry_run`, voice off); `drive` and voice are human-only without `--yolo` |
 | `jarvis.session.mode` | process-scoped | attaches again in another mode and drops planned steps; `drive` is human-only without `--yolo` |
 | `jarvis.session.step` | process-scoped | observe, plan, deny, guide, barge_in; `approve` and `voice` are human-only without `--yolo` |

@@ -801,7 +801,7 @@ func (s *interactiveSession) result(cursor uint64) SessionStepResult {
 // replay is not: its steps are a capability the policy admitted.
 func sessionNeedsHuman(op string, params json.RawMessage) (string, bool) {
 	session := op == "jarvis.session.open" || op == "jarvis.session.mode" || op == "jarvis.session.step"
-	if !session && op != "jarvis.discovery.start" && op != "jarvis.task.run" {
+	if !session && op != "jarvis.discovery.start" && op != "jarvis.task.run" && op != "jarvis.queue.start" {
 		return "", false
 	}
 	fields, err := objectFields(params)
