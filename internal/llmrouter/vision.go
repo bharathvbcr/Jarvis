@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -22,8 +23,9 @@ import (
 // transport supplies the retries, the admission gate, the proxy-free loopback
 // client and the refusal of cross-origin redirects.
 type visionAdapter struct {
-	target Target
-	client *transport.Client
+	target                Target
+	client                *transport.Client
+	cacheHintsUnsupported atomic.Bool
 }
 
 const (
@@ -137,6 +139,7 @@ type visionRequest struct {
 	ReasoningEffort     string          `json:"reasoning_effort,omitempty"`
 	Reasoning           map[string]any  `json:"reasoning,omitempty"`
 	Think               *bool           `json:"think,omitempty"`
+	PromptCacheKey      string          `json:"prompt_cache_key,omitempty"`
 }
 
 type visionMessage struct {
@@ -170,11 +173,21 @@ func (a *visionAdapter) Stream(ctx context.Context, req llm.Request) (llm.Stream
 	} else if req.Effort != "" && !capability.SupportsReasoning {
 		return nil, fmt.Errorf("%s: reasoning effort is not supported", a.target.Provider)
 	}
-	body, err := a.encode(req)
+	body, usedCacheHints, err := a.encode(req)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", a.target.Provider, err)
 	}
 	resp, err := a.client.Post(ctx, "/chat/completions", body)
+	if err != nil && usedCacheHints && cacheHintsRejected(err) {
+		// Strict OpenAI-compatible servers may reject unknown cache fields with
+		// HTTP 400 or 422. Disable cache hints for this adapter and retry once.
+		a.cacheHintsUnsupported.Store(true)
+		body, _, err = a.encode(req)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", a.target.Provider, err)
+		}
+		resp, err = a.client.Post(ctx, "/chat/completions", body)
+	}
 	if err != nil && a.target.Provider == OpenRouter && req.Effort == "" && reasoningMandatory(err) {
 		// Some OpenRouter models cannot run without reasoning. Ask again with
 		// the least of it and room for the answer.
@@ -211,7 +224,78 @@ func reasoningMandatory(err error) bool {
 	return strings.Contains(strings.ToLower(te.Body), "reasoning")
 }
 
-func (a *visionAdapter) encode(req llm.Request) (*visionRequest, error) {
+func cacheHintsRejected(err error) bool {
+	var te *transport.Error
+	if !errors.As(err, &te) {
+		return false
+	}
+	if te.Status != http.StatusBadRequest && te.Status != http.StatusUnprocessableEntity {
+		return false
+	}
+	body := strings.ToLower(te.Body)
+	return strings.Contains(body, "prompt_cache_key") || strings.Contains(body, "cache_control")
+}
+
+func ephemeralCacheControl() map[string]any {
+	return map[string]any{"type": "ephemeral"}
+}
+
+// applyOpenRouterCacheControl attaches ephemeral cache_control breakpoints to
+// the system message and the leading prefix block of the first user message.
+func applyOpenRouterCacheControl(messages []visionMessage, prefixBlocks int) bool {
+	if prefixBlocks <= 0 {
+		return false
+	}
+	attached := false
+	markedSystem := false
+	markedUser := false
+	for i := range messages {
+		if !markedSystem && messages[i].Role == "system" {
+			switch content := messages[i].Content.(type) {
+			case string:
+				if strings.TrimSpace(content) != "" {
+					part := textPart(content)
+					part["cache_control"] = ephemeralCacheControl()
+					messages[i].Content = []map[string]any{part}
+					attached = true
+					markedSystem = true
+				}
+			case []map[string]any:
+				if len(content) > 0 {
+					content[len(content)-1]["cache_control"] = ephemeralCacheControl()
+					attached = true
+					markedSystem = true
+				}
+			}
+			continue
+		}
+		if !markedUser && messages[i].Role == "user" {
+			switch content := messages[i].Content.(type) {
+			case string:
+				if content != "" {
+					part := textPart(content)
+					part["cache_control"] = ephemeralCacheControl()
+					messages[i].Content = []map[string]any{part}
+					attached = true
+					markedUser = true
+				}
+			case []map[string]any:
+				if len(content) > 0 {
+					idx := min(prefixBlocks, len(content)) - 1
+					content[idx]["cache_control"] = ephemeralCacheControl()
+					attached = true
+					markedUser = true
+				}
+			}
+		}
+		if markedSystem && markedUser {
+			break
+		}
+	}
+	return attached
+}
+
+func (a *visionAdapter) encode(req llm.Request) (*visionRequest, bool, error) {
 	out := &visionRequest{
 		Model: req.Model, Stream: true, StreamOptions: map[string]bool{"include_usage": true},
 		Temperature: req.Temperature, TopP: req.TopP, Stop: req.Stop,
@@ -244,9 +328,21 @@ func (a *visionAdapter) encode(req llm.Request) (*visionRequest, error) {
 	for i, m := range req.Messages {
 		msgs, err := encodeVisionMessage(m)
 		if err != nil {
-			return nil, fmt.Errorf("message %d: %w", i, err)
+			return nil, false, fmt.Errorf("message %d: %w", i, err)
 		}
 		out.Messages = append(out.Messages, msgs...)
+	}
+	usedCacheHints := false
+	if !req.OneShot && !a.cacheHintsUnsupported.Load() {
+		if key := strings.TrimSpace(req.PromptCacheKey); key != "" {
+			out.PromptCacheKey = key
+			usedCacheHints = true
+		}
+		if a.target.Provider == OpenRouter && req.CachePrefixBlocks > 0 {
+			if applyOpenRouterCacheControl(out.Messages, req.CachePrefixBlocks) {
+				usedCacheHints = true
+			}
+		}
 	}
 	for _, t := range req.Tools {
 		var tool visionTool
@@ -256,14 +352,14 @@ func (a *visionAdapter) encode(req llm.Request) (*visionRequest, error) {
 		if len(bytes.TrimSpace(t.InputSchema)) == 0 {
 			tool.Function.Parameters = json.RawMessage(`{"type":"object","properties":{}}`)
 		} else if !json.Valid(t.InputSchema) {
-			return nil, fmt.Errorf("tool %q has an invalid input schema", t.Name)
+			return nil, false, fmt.Errorf("tool %q has an invalid input schema", t.Name)
 		}
 		out.Tools = append(out.Tools, tool)
 	}
 	if req.NoToolCalls && len(out.Tools) > 0 {
 		out.ToolChoice = "none"
 	}
-	return out, nil
+	return out, usedCacheHints, nil
 }
 
 func textPart(text string) map[string]any { return map[string]any{"type": "text", "text": text} }

@@ -59,7 +59,7 @@ func (p *recordingProvider) Stream(_ context.Context, req llm.Request) (llm.Stre
 func TestDiscoveryPrefixStabilityAndAXDeltasAcrossTurns(t *testing.T) {
 	b := bus.New()
 	log := session.NewLog()
-	if err := attachDiscoveryCacheHints(b, "run-prefix-1"); err != nil {
+	if err := attachDiscoveryCacheHints(b, "north", "bank-demo", computer.ModeDrive); err != nil {
 		t.Fatal(err)
 	}
 	registry := tools.NewRegistry(b)
@@ -198,7 +198,7 @@ func TestDiscoveryPrefixStabilityAndAXDeltasAcrossTurns(t *testing.T) {
 		t.Fatalf("delta tool results did not shrink vs anchor: anchor=%d d2=%d d3=%d", len(toolTexts[0]), len(toolTexts[1]), len(toolTexts[2]))
 	}
 
-	wantKey := discoveryPromptCacheKey("run-prefix-1")
+	wantKey := discoveryPromptCacheKey("north", "bank-demo", computer.ModeDrive, provider.requests[0].Tools)
 	firstTools, err := json.Marshal(provider.requests[0].Tools)
 	if err != nil {
 		t.Fatal(err)
@@ -310,5 +310,98 @@ func TestAssistSetsOneShotAndSendsCompactDeduplicatedSnapshot(t *testing.T) {
 		if strings.Contains(tb.Text, volatile) {
 			t.Fatalf("assist snapshot leaked volatile field %q: %s", volatile, tb.Text)
 		}
+	}
+}
+
+func TestDiscoveryPromptCacheKeyDeterministicAndIsolated(t *testing.T) {
+	toolA := llm.ToolSchema{
+		Name:        "desktop_observe",
+		Description: "Observe window",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"full":{"type":"boolean"},"depth":{"type":"integer"}}}`),
+	}
+	toolB := llm.ToolSchema{
+		Name:        "desktop_click",
+		Description: "Click control",
+		InputSchema: json.RawMessage(`{"properties":{"id":{"type":"string"}},"type":"object"}`),
+	}
+	// Semantically identical to toolA/toolB but with reordered JSON keys and whitespace.
+	toolAReformatted := llm.ToolSchema{
+		Name:        "desktop_observe",
+		Description: "Observe window",
+		InputSchema: json.RawMessage("{\n  \"properties\": {\n    \"depth\": { \"type\": \"integer\" },\n    \"full\": { \"type\": \"boolean\" }\n  },\n  \"type\": \"object\"\n}"),
+	}
+	toolBReformatted := llm.ToolSchema{
+		Name:        "desktop_click",
+		Description: "Click control",
+		InputSchema: json.RawMessage(`{ "type": "object", "properties": { "id": { "type": "string" } } }`),
+	}
+
+	// Cross-run stability: two independent buses/runs with identical inputs produce identical keys.
+	runCaptureKey := func(tenant, app string, mode computer.SessionMode, tools []llm.ToolSchema) string {
+		t.Helper()
+		b := bus.New()
+		if err := attachDiscoveryCacheHints(b, tenant, app, mode); err != nil {
+			t.Fatal(err)
+		}
+		ev, err := bus.Waterfall(b, agent.LLMRequest{
+			Request: llm.Request{
+				Model:    DiscoveryModel,
+				Tools:    tools,
+				Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "task"}}}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ev.Request.PromptCacheKey
+	}
+
+	run1Key := runCaptureKey("north", "bank-demo", computer.ModeDrive, []llm.ToolSchema{toolA, toolB})
+	run2Key := runCaptureKey("north", "bank-demo", computer.ModeDrive, []llm.ToolSchema{toolA, toolB})
+	if run1Key == "" || run1Key != run2Key {
+		t.Fatalf("cross-run keys differed: run1=%q run2=%q", run1Key, run2Key)
+	}
+	if !strings.HasPrefix(run1Key, "jarvis:discovery:"+DiscoveryPromptRevision+":") {
+		t.Fatalf("unexpected cache key prefix: %q", run1Key)
+	}
+
+	// Tool-schema invariance: tool ordering and JSON formatting/key order do not change the key.
+	reorderedKey := runCaptureKey("north", "bank-demo", computer.ModeDrive, []llm.ToolSchema{toolBReformatted, toolAReformatted})
+	if reorderedKey != run1Key {
+		t.Fatalf("tool order/whitespace changed key: got=%q want=%q", reorderedKey, run1Key)
+	}
+
+	// Changing a tool schema must change the key.
+	toolBChanged := llm.ToolSchema{
+		Name:        "desktop_click",
+		Description: "Click control",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"integer"}}}`),
+	}
+	changedToolKey := runCaptureKey("north", "bank-demo", computer.ModeDrive, []llm.ToolSchema{toolA, toolBChanged})
+	if changedToolKey == run1Key {
+		t.Fatalf("changing tool schema did not change cache key: %q", changedToolKey)
+	}
+
+	// Mode sensitivity: dry_run, drive, and background must produce distinct keys.
+	dryRunKey := runCaptureKey("north", "bank-demo", computer.ModeDryRun, []llm.ToolSchema{toolA, toolB})
+	bgKey := runCaptureKey("north", "bank-demo", computer.ModeBackground, []llm.ToolSchema{toolA, toolB})
+	if dryRunKey == run1Key || bgKey == run1Key || dryRunKey == bgKey {
+		t.Fatalf("modes did not isolate cache keys: drive=%q dry_run=%q background=%q", run1Key, dryRunKey, bgKey)
+	}
+
+	// Tenant and application isolation, including delimiter-escaping edge cases.
+	otherTenantKey := runCaptureKey("south", "bank-demo", computer.ModeDrive, []llm.ToolSchema{toolA, toolB})
+	otherAppKey := runCaptureKey("north", "crm-demo", computer.ModeDrive, []llm.ToolSchema{toolA, toolB})
+	if otherTenantKey == run1Key {
+		t.Fatalf("different tenants produced identical key: %q", otherTenantKey)
+	}
+	if otherAppKey == run1Key {
+		t.Fatalf("different applications produced identical key: %q", otherAppKey)
+	}
+
+	colonLeft := discoveryPromptCacheKey("a:b", "c", computer.ModeDrive, []llm.ToolSchema{toolA})
+	colonRight := discoveryPromptCacheKey("a", "b:c", computer.ModeDrive, []llm.ToolSchema{toolA})
+	if colonLeft == colonRight {
+		t.Fatalf("delimiter collision between escaped tenant/app: %q", colonLeft)
 	}
 }
