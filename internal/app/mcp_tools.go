@@ -200,7 +200,7 @@ var mcpToolDefs = map[string]mcpToolDef{
 	"jarvis.memory.selectors": {
 		description: "List remembered selector hit statistics.",
 		readOnly:    true,
-		schema:      `{"type":"object","properties":{"application":{"type":"string","description":"Application identifier, such as jarvis-bank."},"tenant":{"type":"string","description":"Tenant."},"target":{"type":"string","description":"Capability target name."},"limit":{"type":"integer","minimum":0,"description":"Most rows to return."}},"additionalProperties":false}`,
+		schema:      `{"type":"object","properties":{"application":{"type":"string","description":"Application identifier, such as jarvis-bank."},"tenant":{"type":"string","description":"Tenant."},"target":{"type":"string","description":"Capability target name."},"query":{"type":"string","description":"Optional query to prioritize matching targets."},"limit":{"type":"integer","minimum":0,"description":"Most rows to return."}},"additionalProperties":false}`,
 	},
 	"jarvis.memory.quirk.put": {
 		description: "Record a control quirk in local memory (human-only; requires yolo mode over MCP).",

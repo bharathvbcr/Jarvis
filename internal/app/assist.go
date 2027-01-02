@@ -464,7 +464,11 @@ func (b *failedDeciderBackend) Decide(context.Context, DeciderQuestion) (Decider
 }
 
 func (a *App) assist(e *runEntry, decider DeciderConfig, opts AssistOptions, childCtx context.Context, childCancel context.CancelFunc) {
-	var failure error
+	var (
+		failure     error
+		observation *computer.Observation
+		eligible    []string
+	)
 	admitted := false
 	admittedTarget := ""
 	clean := func(s string) string { return s }
@@ -488,7 +492,20 @@ func (a *App) assist(e *runEntry, decider DeciderConfig, opts AssistOptions, chi
 		}
 		e.mu.Unlock()
 		if !wasCanceled {
-			a.recordAssistOutcomeQuirk(e, admittedTarget, admitted, failure)
+			var blockingName, blockingRole string
+			if observation != nil {
+				if admittedTarget != "" {
+					blockingName, blockingRole = blockingNotice(observation, PolicySelector{Role: "button", Name: admittedTarget})
+				} else {
+					for _, name := range eligible {
+						if bn, br := blockingNotice(observation, PolicySelector{Role: "button", Name: name}); bn != "" {
+							blockingName, blockingRole = bn, br
+							break
+						}
+					}
+				}
+			}
+			a.recordAssistOutcomeQuirk(e, admittedTarget, blockingName, blockingRole, admitted, failure)
 		}
 	}()
 	if e.done != nil {
@@ -515,12 +532,12 @@ func (a *App) assist(e *runEntry, decider DeciderConfig, opts AssistOptions, chi
 		return
 	}
 	state := run.Snapshot()
-	observation := run.Observation()
+	observation = run.Observation()
 	if observation == nil || !observation.Complete || observation.Epoch != state.Epoch {
 		failure = errors.New("fresh paused observation required; refresh first")
 		return
 	}
-	eligible := eligibleSafeRecoveryTargets(observation, policy)
+	eligible = eligibleSafeRecoveryTargets(observation, policy)
 	if len(eligible) == 0 {
 		failure = errors.New(noRecoveryReason(policy))
 		return

@@ -3,11 +3,13 @@ package memory
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -132,8 +134,8 @@ func TestIngestQueryFTS5AndLatency(t *testing.T) {
 				Surface: computer.OSWindowSurface(computer.Window{Title: "Jarvis Bank — North Cooperative"}),
 				Nodes: []computer.Node{
 					{ID: parentID, Role: "panel", Name: "Lookup Form", Enabled: true},
-					{ID: "n-search", Role: "button", Name: "Search", Identifier: &btnID, Parent: &parentID, Enabled: true},
-					{ID: "n-bal", Role: "text_field", Name: "Balance", Parent: &parentID, Value: &balVal, Enabled: true},
+					{ID: "n-search", Role: "button", Name: "Search", Identifier: &btnID, Parent: &parentID, Enabled: true, Handle: computer.OSPathHandle(0, 1, 0)},
+					{ID: "n-bal", Role: "text_field", Name: "Balance", Parent: &parentID, Value: &balVal, Enabled: true, Handle: computer.OSPathHandle(0, 2, 1)},
 				},
 			},
 		}},
@@ -200,25 +202,256 @@ func TestIngestQueryFTS5AndLatency(t *testing.T) {
 	if len(res.Selectors) != 2 {
 		t.Fatalf("got %d selector stats, want 2", len(res.Selectors))
 	}
-	if len(res.UIPaths) != 3 {
-		t.Fatalf("got %d UI paths, want 3", len(res.UIPaths))
+	if res.Selectors[0].Target != "balance" {
+		t.Fatalf("top query-matched selector = %q, want %q", res.Selectors[0].Target, "balance")
 	}
-	foundHierarchy := false
-	for _, p := range res.UIPaths {
-		if strings.Contains(p.UIPath, "Lookup Form > button:Search [search.btn]") {
-			foundHierarchy = true
-		}
+	if len(res.UIPaths) != 1 {
+		t.Fatalf("got %d UI paths, want 1 interactive query match: %+v", len(res.UIPaths), res.UIPaths)
 	}
-	if !foundHierarchy {
-		t.Fatalf("expected reconstructed hierarchical path in %+v", res.UIPaths)
+	if !strings.Contains(res.UIPaths[0].UIPath, "Lookup Form > text_field:Balance") {
+		t.Fatalf("expected reconstructed hierarchical path for Balance in %+v", res.UIPaths)
+	}
+	if !slices.Equal(res.UIPaths[0].NativePath, []uint32{0, 2, 1}) {
+		t.Fatalf("NativePath = %v, want [0 2 1]", res.UIPaths[0].NativePath)
 	}
 
 	prompt := FormatPromptContext(res, 1024)
 	if !strings.HasPrefix(prompt, `<memory_context untrusted_reference="true">`) || !strings.HasSuffix(prompt, `</memory_context>`) {
 		t.Fatalf("prompt block not properly fenced: %q", prompt)
 	}
+	if !strings.Contains(prompt, "path=[0,2,1]") {
+		t.Fatalf("prompt block missing compact native path hint: %q", prompt)
+	}
 	if len(prompt) > 1024 {
 		t.Fatalf("prompt block exceeded maxBytes: %d > 1024", len(prompt))
+	}
+}
+
+func TestMigrationV1ToV2UpgradeAndPurgeScrub(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v1.sqlite")
+	rawDB, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	tx, err := rawDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE schema_migrations (
+			version    INTEGER PRIMARY KEY,
+			applied_at TEXT NOT NULL
+		);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMigrationV1(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(timeLayout)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (1, ?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO ui_nodes (
+			run_id, application, tenant, observation_id, frame_prefix,
+			node_id, role, name, identifier, ancestor_name, ui_path,
+			enabled, editable, value_redacted, seen_at
+		) VALUES
+			('r1', 'jarvis-bank', 'north', 'obs-1', 'frame-000001', 'n-chrome', 'panel', 'Chrome Header', '', '', 'window:Bank > panel:Chrome Header', 1, 0, '', ?),
+			('r1', 'jarvis-bank', 'north', 'obs-1', 'frame-000001', 'n-btn', 'button', 'ZephyrTransfer', 'btn.transfer', 'Main', 'window:Bank > panel:Main > button:ZephyrTransfer', 1, 0, '', ?)
+	`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO app_quirks (
+			application, tenant, kind, cue, description, confidence, source_run_id, created_at, updated_at, decay_at
+		) VALUES ('jarvis-bank', 'north', 'manual', 'v1cue', 'v1secretquirktail', 0.8, 'r1', ?, ?, ?)
+	`, now, now, time.Now().UTC().Add(24*time.Hour).Format(timeLayout)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := OpenPath(path)
+	if err != nil {
+		t.Fatalf("OpenPath v1 upgrade: %v", err)
+	}
+	defer store.Close()
+
+	ver, err := store.SchemaVersion(ctx)
+	if err != nil || ver != SchemaVersion {
+		t.Fatalf("SchemaVersion after v1 upgrade = %d (%v), want %d", ver, err, SchemaVersion)
+	}
+	res, err := store.QueryContext(ctx, QueryOptions{
+		Application: "jarvis-bank",
+		Tenant:      "north",
+		Query:       "ZephyrTransfer",
+	})
+	if err != nil {
+		t.Fatalf("QueryContext after v1 upgrade: %v", err)
+	}
+	if len(res.UIPaths) != 1 || res.UIPaths[0].Name != "ZephyrTransfer" {
+		t.Fatalf("upgraded UIPaths = %+v, want only interactive ZephyrTransfer", res.UIPaths)
+	}
+
+	purged, err := store.Purge(ctx, PurgeOptions{All: true})
+	if err != nil || !purged.Scrubbed {
+		t.Fatalf("Purge = %+v, %v", purged, err)
+	}
+	for _, suffix := range []string{"", "-wal"} {
+		raw, err := os.ReadFile(path + suffix)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, needle := range []string{"ZephyrTransfer", "v1secretquirktail"} {
+			if bytes.Contains(raw, []byte(needle)) {
+				t.Errorf("db%s still contains purged FTS5 term %q", suffix, needle)
+			}
+		}
+	}
+}
+
+func TestQueryContextFiltersChromeRanksInteractiveAndSelectors(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	// Seed 10 frames with high-frequency chrome nodes plus a few interactive controls.
+	frames := make([]FrameSnapshot, 0, 10)
+	for f := 0; f < 10; f++ {
+		nodes := make([]computer.Node, 0, 35)
+		for c := 0; c < 30; c++ {
+			role := "panel"
+			if c%2 == 1 {
+				role = "static_text"
+			}
+			nodes = append(nodes, computer.Node{
+				ID:      fmt.Sprintf("chrome-%d", c),
+				Role:    role,
+				Name:    fmt.Sprintf("Chrome Balance Banner %d", c),
+				Enabled: true,
+			})
+		}
+		nodes = append(nodes,
+			computer.Node{
+				ID:      "btn-home",
+				Role:    "button",
+				Name:    "Home",
+				Enabled: true,
+				Handle:  computer.OSPathHandle(0, 0, 1),
+			},
+			computer.Node{
+				ID:      "custom-action",
+				Role:    "generic",
+				Name:    "Member Balance Widget",
+				Actions: []string{"press"},
+				Enabled: true,
+				Handle:  computer.OSPathHandle(0, 3, 2),
+			},
+		)
+		if f == 0 {
+			nodes = append(nodes, computer.Node{
+				ID:      "btn-balance",
+				Role:    "button",
+				Name:    "Lookup Balance",
+				Enabled: true,
+				Handle:  computer.OSPathHandle(0, 1, 5),
+			})
+		}
+		frames = append(frames, FrameSnapshot{
+			FramePrefix: fmt.Sprintf("frame-%06d", f+1),
+			Observation: computer.Observation{
+				ID:      fmt.Sprintf("obs-%d", f+1),
+				Surface: computer.OSWindowSurface(computer.Window{Title: "Jarvis Bank"}),
+				Nodes:   nodes,
+			},
+		})
+	}
+
+	if err := store.IngestRun(ctx, RunIngestion{
+		Run: RunRecord{
+			RunID:       "run-chrome",
+			Application: "jarvis-bank",
+			Tenant:      "north",
+			Kind:        "discovery",
+			Phase:       "completed",
+			Finished:    true,
+		},
+		Frames: frames,
+		LocatorHits: []evidence.LocatorHit{
+			{Target: "home", StrategyIndex: 0, Sequence: 1},
+			{Target: "home", StrategyIndex: 0, Sequence: 2},
+			{Target: "home", StrategyIndex: 0, Sequence: 3},
+			{Target: "balance_lookup", StrategyIndex: 1, Sequence: 4},
+		},
+	}); err != nil {
+		t.Fatalf("IngestRun: %v", err)
+	}
+
+	start := time.Now()
+	res, err := store.QueryContext(ctx, QueryOptions{
+		Application:  "jarvis-bank",
+		Tenant:       "north",
+		Query:        "lookup member balance",
+		MaxPaths:     8,
+		MaxSelectors: 8,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	if limit := 20 * time.Millisecond * raceSlowdown; elapsed > limit {
+		t.Fatalf("QueryContext took %s, want <= %s", elapsed, limit)
+	}
+	if len(res.UIPaths) != 2 {
+		t.Fatalf("got %d UIPaths, want 2 interactive matches: %+v", len(res.UIPaths), res.UIPaths)
+	}
+	for _, p := range res.UIPaths {
+		if p.Role == "panel" || p.Role == "static_text" {
+			t.Fatalf("non-interactive chrome node leaked into UIPaths: %+v", p)
+		}
+		if len(p.NativePath) == 0 {
+			t.Fatalf("expected NativePath populated on %+v", p)
+		}
+	}
+	if len(res.Selectors) != 2 || res.Selectors[0].Target != "balance_lookup" {
+		t.Fatalf("expected balance_lookup selector prioritized first, got %+v", res.Selectors)
+	}
+
+	// Unmatched query falls back to top interactive controls, still excluding chrome.
+	fallback, err := store.QueryContext(ctx, QueryOptions{
+		Application: "jarvis-bank",
+		Tenant:      "north",
+		Query:       "unmatched_xyz_token",
+		MaxPaths:    8,
+	})
+	if err != nil {
+		t.Fatalf("QueryContext fallback: %v", err)
+	}
+	if len(fallback.UIPaths) != 3 {
+		t.Fatalf("fallback UIPaths len = %d, want 3 interactive controls: %+v", len(fallback.UIPaths), fallback.UIPaths)
+	}
+	for _, p := range fallback.UIPaths {
+		if p.Role == "panel" || p.Role == "static_text" {
+			t.Fatalf("chrome leaked into fallback UIPaths: %+v", p)
+		}
+	}
+
+	prompt := FormatPromptContext(res, DefaultPromptMaxBytes)
+	if len(prompt) > DefaultPromptMaxBytes {
+		t.Fatalf("prompt exceeded DefaultPromptMaxBytes: %d > %d", len(prompt), DefaultPromptMaxBytes)
+	}
+	if !strings.Contains(prompt, "path=[0,1,5]") || !strings.Contains(prompt, "path=[0,3,2]") {
+		t.Fatalf("prompt missing compact native path hints:\n%s", prompt)
 	}
 }
 
