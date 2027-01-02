@@ -460,7 +460,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 			CapabilitySHA256:  entry.SHA256,
 			CapabilityPath:    entry.Path,
 			Parameters:        capability.Parameters,
-			ReadOnly:          isReadOnlyCapability(capability),
+			ReadOnly:          isReadOnlyCapability(capability, binding.Policy.ScriptPolicy),
 			WindowFingerprint: FingerprintFromObservation(exec.last, clean),
 			Stability:         entry.Stability,
 		}, clean); err != nil {
@@ -501,7 +501,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		}
 	case route.Exact != nil:
 		exact := *route.Exact
-		readOnly := isReadOnlyCapability(exact.Program.Capability())
+		readOnly := isReadOnlyCapability(exact.Program.Capability(), exact.Binding.Policy.ScriptPolicy)
 		if readOnly {
 			// Nobody has to be watching: a control that is gone ends the run.
 			defer stopOnDrift(e)()

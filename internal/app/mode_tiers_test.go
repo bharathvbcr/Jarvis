@@ -239,7 +239,7 @@ func TestAgentCannotApproveItsOwnFalseReadLabel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if isReadOnlyCapability(program.Capability()) {
+	if isReadOnlyCapability(program.Capability(), nil) {
 		t.Error("a command that only claims to read passed as a read-only capability")
 	}
 	// It ran, so a second way to do the same task could do it twice.
@@ -248,7 +248,7 @@ func TestAgentCannotApproveItsOwnFalseReadLabel(t *testing.T) {
 		t.Fatal(err)
 	}
 	view.State.Phase = workflow.Failed
-	if mayFallBack(program, view) {
+	if mayFallBack(program, view, nil) {
 		t.Error("another tier may repeat an approved command")
 	}
 }
