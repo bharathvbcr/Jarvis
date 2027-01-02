@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -237,6 +238,12 @@ func (p *linePlanner) Stream(ctx context.Context, req llm.Request) (llm.Stream, 
 			Provenance: &llm.AssistantProvenance{Provider: p.Name(), Model: req.Model},
 		}}, nil
 	}
+	if notice := p.exec.takeModeNotice(); notice != "" {
+		req.Messages = append(slices.Clone(req.Messages), llm.Message{
+			Role:    llm.RoleUser,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: notice}},
+		})
+	}
 	streamCtx, cancel := context.WithCancel(ctx)
 	p.exec.clocks.noteRequest(time.Now())
 	inner, err := p.inner.Stream(streamCtx, req)
@@ -253,6 +260,7 @@ func (p *linePlanner) Stream(ctx context.Context, req llm.Request) (llm.Stream, 
 		pumped:  make(chan struct{}),
 		parser:  p.newParser(),
 		commits: p.exec.commits(),
+		epoch:   p.exec.currentEpoch(),
 	}
 	go s.pump(streamCtx)
 	return s, nil
@@ -275,6 +283,7 @@ type linePlannerStream struct {
 	pumped  chan struct{}
 	parser  *LineParser
 	commits int
+	epoch   uint64
 
 	pending []parsedLine
 	calls   []llm.ContentBlock
@@ -368,6 +377,9 @@ func (s *linePlannerStream) runPending() error {
 			return err
 		}
 		var result discoveryToolResult
+		if s.skip == "" && s.epoch != 0 && s.planner.exec.currentEpoch() != s.epoch {
+			s.skip = "the session mode changed; observe and plan again"
+		}
 		if s.skip != "" {
 			result = toolError("not run: %s", s.skip)
 		} else {

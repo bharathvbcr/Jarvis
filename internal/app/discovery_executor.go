@@ -61,30 +61,38 @@ type discoveryExecutor struct {
 	publish func(ctx context.Context, c workflow.Capability, last computer.RunResult) ([]byte, error)
 	// hints are the approved capabilities this discovery may search, and find
 	// looks one of them up again just before it runs.
-	hints     []catalogRouteMatch
-	find      func(id, revision string) (catalogRouteMatch, error)
-	splitter  *splitDecider
-	repeat    *instant.RepeatState // the App's, so "again" can name an earlier run's scroll
-	frameGate *lumaFrameGate
-	wakeup    *AXWakeup
-	axPushed  bool
+	hints      []catalogRouteMatch
+	find       func(id, revision string) (catalogRouteMatch, error)
+	splitter   *splitDecider
+	repeat     *instant.RepeatState // the App's, so "again" can name an earlier run's scroll
+	frameGate  *lumaFrameGate
+	wakeup     *AXWakeup
+	axPushed   bool
+	attachment *liveAttachment
+	operator   string
 
 	// mu serializes tool execution; it is held while a step waits for a human.
-	mu        sync.Mutex
-	targets   map[string]workflow.Selector
-	steps     []workflow.Step
-	actions   int
-	committed int
-	published bool
-	planned   bool // a dry run has written its plan
-	overlays  int
-	first     *computer.Observation // the screen before anything was done
-	last      *computer.Observation
-	readbacks []ReadbackVerdict
-	watch     *actionWatch          // what the latest program's records say
-	shown     *computer.Observation // the latest capture given to the model
-	result    computer.RunResult
-	stopErr   error
+	mu            sync.Mutex
+	epoch         uint64
+	closed        bool
+	dispatched    int
+	dropped       int
+	dryRunStepIDs map[string]bool
+	modeNotice    string
+	targets       map[string]workflow.Selector
+	steps         []workflow.Step
+	actions       int
+	committed     int
+	published     bool
+	planned       bool // a dry run has written its plan
+	overlays      int
+	first         *computer.Observation // the screen before anything was done
+	last          *computer.Observation
+	readbacks     []ReadbackVerdict
+	watch         *actionWatch          // what the latest program's records say
+	shown         *computer.Observation // the latest capture given to the model
+	result        computer.RunResult
+	stopErr       error
 }
 
 // discoveryToolResult is one executed tool plus what a caller streaming several
@@ -258,6 +266,190 @@ func (x *discoveryExecutor) stopped() error {
 	return x.stopErr
 }
 
+func (x *discoveryExecutor) currentMode() computer.SessionMode {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.mode
+}
+
+func (x *discoveryExecutor) currentEpoch() uint64 {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.epoch
+}
+
+func (x *discoveryExecutor) currentSession() computer.Session {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.session
+}
+
+func (x *discoveryExecutor) dispatches() int {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.dispatched
+}
+
+func (x *discoveryExecutor) takeModeNotice() string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	notice := x.modeNotice
+	x.modeNotice = ""
+	return notice
+}
+
+func (x *discoveryExecutor) close() {
+	x.mu.Lock()
+	x.closed = true
+	x.mu.Unlock()
+}
+
+// switchMode fences the epoch, reattaches the broker in mode, drops any
+// unexecuted dry-run steps, updates the run view and progress, journals the
+// transition, and queues a notice for the planner loop.
+func (x *discoveryExecutor) switchMode(ctx context.Context, mode computer.SessionMode, epoch uint64, reason string) (SessionStepResult, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.closed {
+		return SessionStepResult{}, errors.New("session is closed")
+	}
+	if x.stopErr != nil {
+		return SessionStepResult{}, x.stopErr
+	}
+	if x.epoch == 0 {
+		x.epoch = 1
+	}
+	if epoch != 0 && epoch != x.epoch {
+		return SessionStepResult{}, fmt.Errorf("%w: got %d, current %d", ErrStaleSessionEpoch, epoch, x.epoch)
+	}
+	if x.attachment == nil {
+		return SessionStepResult{}, errors.New("discovery run has no live attachment")
+	}
+	previous := x.mode
+	x.epoch++
+	as, privacy, err := x.attachment.reattach(ctx, mode, x.session)
+	if err != nil {
+		x.stopErr = errors.New(x.clean(err.Error()))
+		if x.cancel != nil {
+			x.cancel()
+		}
+		return SessionStepResult{}, err
+	}
+	x.desktop = as.client
+	x.session = as.session
+	x.privacy = privacy
+	x.mode = mode
+	x.last = nil
+	x.shown = nil
+	if x.frameGate != nil {
+		x.frameGate.reset()
+	}
+	if x.recorder != nil {
+		x.recorder.SetSession(as.session)
+	}
+	x.startAXWakeup(ctx)
+
+	droppedNow := x.dropDryRunStepsLocked()
+	x.dropped += droppedNow
+
+	cleaned := reason
+	if x.clean != nil {
+		cleaned = x.clean(reason)
+	}
+	x.modeNotice = discoveryModeChangeNotice(previous, mode, x.epoch, droppedNow, cleaned)
+
+	if x.entry != nil {
+		x.entry.mu.Lock()
+		x.entry.view.Mode = mode
+		x.entry.view.State.Epoch = x.epoch
+		if p := x.entry.view.DiscoveryProgress; p != nil {
+			p.Mode = mode
+			p.ElapsedMS = max(time.Since(x.entry.startedAt).Milliseconds(), 0)
+		}
+		x.entry.mu.Unlock()
+	}
+
+	actor := "human"
+	if x.unattended {
+		actor = OperatorAgent
+	}
+	if x.record != nil {
+		if err := x.record(computer.Record{
+			Kind:   "session_mode",
+			Stage:  string(mode),
+			Actor:  actor,
+			Epoch:  x.session.Epoch,
+			Reason: cleaned,
+		}); err != nil {
+			return SessionStepResult{}, err
+		}
+	}
+
+	runID, evidenceDir := x.session.RunID, ""
+	if x.entry != nil {
+		x.entry.mu.Lock()
+		runID, evidenceDir = x.entry.view.RunID, x.entry.view.EvidenceDir
+		x.entry.mu.Unlock()
+	}
+	ev := SessionEvent{
+		Protocol:  SessionProtocolVersion,
+		Sequence:  x.epoch,
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		Type:      "mode_changed",
+		SessionID: runID,
+		Epoch:     x.epoch,
+		Mode:      mode,
+		Reason:    cleaned,
+	}
+	return SessionStepResult{
+		Session: SessionView{
+			Protocol:        SessionProtocolVersion,
+			SessionID:       runID,
+			Mode:            mode,
+			Epoch:           x.epoch,
+			LastStep:        "mode",
+			LastResult:      "attached in " + string(mode),
+			EvidenceDir:     evidenceDir,
+			PendingActions:  []PlannedAction{},
+			DroppedActions:  x.dropped,
+			DispatchedCount: x.dispatched,
+			EventCursor:     ev.Sequence,
+			Operator:        x.operator,
+		},
+		Events: []SessionEvent{ev},
+	}, nil
+}
+
+// dropDryRunStepsLocked removes any unexecuted dry-run steps so they cannot be
+// published after switching to an acting mode. Caller holds x.mu.
+func (x *discoveryExecutor) dropDryRunStepsLocked() int {
+	if len(x.dryRunStepIDs) == 0 && !x.planned {
+		return 0
+	}
+	kept := x.steps[:0]
+	usedTargets := make(map[string]bool, len(x.targets))
+	dropped := 0
+	for _, step := range x.steps {
+		if x.dryRunStepIDs[step.ID] {
+			dropped++
+			continue
+		}
+		kept = append(kept, step)
+		if step.Target != "" {
+			usedTargets[step.Target] = true
+		}
+	}
+	x.steps = kept
+	for name := range x.targets {
+		if !usedTargets[name] {
+			delete(x.targets, name)
+		}
+	}
+	x.dryRunStepIDs = nil
+	x.planned = false
+	return dropped
+}
+
 // show makes the tool result that gives a capture to the model.
 func (x *discoveryExecutor) show(o computer.Observation) tools.Result {
 	res, _ := formatDiscoveryObservationResult(o, x.frameGate)
@@ -374,7 +566,20 @@ func (x *discoveryExecutor) runProgram(ctx context.Context, program *workflow.Pr
 	started := result.State.Phase != ""
 	if started {
 		x.committed++
+		if x.mode == "" || x.mode.AllowsInput() {
+			x.dispatched++
+		}
 		x.result = result
+		if result.State.Epoch > x.epoch {
+			x.epoch = result.State.Epoch
+		}
+		if x.entry != nil {
+			x.entry.mu.Lock()
+			if x.entry.view.State.Epoch < x.epoch {
+				x.entry.view.State.Epoch = x.epoch
+			}
+			x.entry.mu.Unlock()
+		}
 	}
 	if err != nil {
 		if started {

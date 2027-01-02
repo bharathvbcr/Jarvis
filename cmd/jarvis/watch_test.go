@@ -29,6 +29,8 @@ type fakeHost struct {
 	finalPhase     workflow.Phase
 	controls       []computer.Control
 	actSpecs       []string
+	modeReqs       []app.SessionModeRequest
+	modeErr        error
 }
 
 func view(phase workflow.Phase, epoch uint64, action, observation string) app.RunView {
@@ -97,6 +99,24 @@ func (f *fakeHost) ActHuman(_ context.Context, _ string, spec string) error {
 	f.mu.Unlock()
 	f.record(computer.Control{Kind: "act"})
 	return nil
+}
+func (f *fakeHost) SwitchSessionMode(_ context.Context, req app.SessionModeRequest) (app.SessionStepResult, error) {
+	f.mu.Lock()
+	f.modeReqs = append(f.modeReqs, req)
+	err := f.modeErr
+	if err == nil && f.i < len(f.views) {
+		f.views[f.i].Mode = req.Mode
+		f.views[f.i].State.Epoch++
+		if f.views[f.i].DiscoveryProgress != nil {
+			f.views[f.i].DiscoveryProgress.Mode = req.Mode
+		}
+	}
+	f.mu.Unlock()
+	f.record(computer.Control{Kind: "mode", Epoch: req.Epoch})
+	if err != nil {
+		return app.SessionStepResult{}, err
+	}
+	return app.SessionStepResult{Session: app.SessionView{SessionID: req.SessionID, Mode: req.Mode, Epoch: req.Epoch + 1}}, nil
 }
 func (f *fakeHost) kinds() []string {
 	f.mu.Lock()
@@ -392,7 +412,7 @@ func TestOperatorLineRejectsMistypedCommands(t *testing.T) {
 	if got := strings.Join(h.kinds(), ","); got != "cancel" {
 		t.Fatalf("mistyped commands sent controls %q, want only cancel", got)
 	}
-	const validList = "use approve, deny, cancel, pause, resume, refresh, focus, takeover, handback, act or assist"
+	const validList = "use approve, deny, cancel, pause, resume, refresh, focus, takeover, handback, act, mode or assist"
 	for _, bad := range []string{"y", "yes", "aprove"} {
 		want := `unknown command "` + bad + `"; ` + validList
 		if !strings.Contains(stderr, want) {
@@ -512,5 +532,103 @@ func TestWatchRunEventsModeEmitsProgressBeforeFinished(t *testing.T) {
 	}
 	if progressEvents[1].Progress == nil || progressEvents[1].Progress.LastTool != "capability_publish" || progressEvents[1].Progress.ModelSteps != 2 {
 		t.Fatalf("unexpected second progress event: %+v", progressEvents[1])
+	}
+}
+
+func TestWatchOperatorLineModeCommandAndHumanOnlyGuard(t *testing.T) {
+	// Piped stdin refuses "mode drive" (any case/whitespace) but allows "mode guide" and "mode dry_run".
+	h, stderr := operatorRun(t, false, "mode drive", "MODE   DRIVE because", "mode guide", "mode", "mode bogus", "cancel")
+	if len(h.modeReqs) != 1 || h.modeReqs[0].Mode != computer.ModeGuide || h.modeReqs[0].Epoch != 4 {
+		t.Fatalf("piped modeReqs = %+v, want only guide at epoch 4", h.modeReqs)
+	}
+	if strings.Count(stderr, "refused") != 2 {
+		t.Fatalf("expected 2 refusals for piped mode drive, got:\n%s", stderr)
+	}
+	if !strings.Contains(stderr, "mode needs a target mode") || !strings.Contains(stderr, "unsupported execution mode") {
+		t.Fatalf("expected usage and invalid mode errors on stderr, got:\n%s", stderr)
+	}
+
+	// Terminal stdin accepts "mode drive" with optional reason.
+	hTTY, stderrTTY := operatorRun(t, true, "mode drive escalate now", "cancel")
+	if len(hTTY.modeReqs) != 1 || hTTY.modeReqs[0].Mode != computer.ModeDrive || hTTY.modeReqs[0].Epoch != 4 || hTTY.modeReqs[0].Reason != "escalate now" {
+		t.Fatalf("tty modeReqs = %+v, want drive at epoch 4 with reason; stderr=%s", hTTY.modeReqs, stderrTTY)
+	}
+}
+
+func TestWatchApplyAnswerModeControlLineAndProgressUpdates(t *testing.T) {
+	p1 := discoveryProgressView(1, 0, "desktop_observe", "", "", 100_000_000, 24_900_000_000, 150, false)
+	p1.Mode = computer.ModeDryRun
+	p1.DiscoveryProgress.Mode = computer.ModeDryRun
+	h := &fakeHost{finishAfter: 6, views: []app.RunView{p1}}
+
+	input := strings.Join([]string{
+		`{"kind":"mode","epoch":99,"mode":"drive"}`,
+		`{"kind":"mode","epoch":1}`,
+		`{"kind":"mode","epoch":1,"mode":"bogus"}`,
+		`{"kind":"mode","epoch":1,"mode":"drive","reason":"go live"}`,
+	}, "\n") + "\n"
+
+	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := watchRun(ctx, h, "disc-1", watchOptions{
+		events:      true,
+		answers:     readAnswers(ctx, strings.NewReader(input)),
+		stdout:      &stdout,
+		stderr:      &stderr,
+		poll:        10 * time.Millisecond,
+		cancelGrace: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("watchRun failed: %v", err)
+	}
+
+	if len(h.modeReqs) != 1 || h.modeReqs[0].SessionID != "disc-1" || h.modeReqs[0].Mode != computer.ModeDrive || h.modeReqs[0].Epoch != 1 || h.modeReqs[0].Reason != "go live" {
+		t.Fatalf("modeReqs = %+v, want one drive switch at epoch 1", h.modeReqs)
+	}
+
+	var controls []controlEvent
+	var progressModes []computer.SessionMode
+	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
+		var probe struct {
+			Event string `json:"event"`
+		}
+		if err := json.Unmarshal([]byte(line), &probe); err != nil {
+			t.Fatalf("invalid json line %q: %v", line, err)
+		}
+		switch probe.Event {
+		case "control":
+			var ce controlEvent
+			if err := json.Unmarshal([]byte(line), &ce); err != nil {
+				t.Fatal(err)
+			}
+			controls = append(controls, ce)
+		case "progress":
+			var re runEvent
+			if err := json.Unmarshal([]byte(line), &re); err != nil {
+				t.Fatal(err)
+			}
+			if re.Progress != nil {
+				progressModes = append(progressModes, re.Progress.Mode)
+			}
+		}
+	}
+	if len(controls) != 4 {
+		t.Fatalf("got %d control events, want 4: %+v", len(controls), controls)
+	}
+	if controls[0].Sent || !strings.Contains(controls[0].Reason, "current epoch 1") {
+		t.Fatalf("stale epoch control event = %+v", controls[0])
+	}
+	if controls[1].Sent || !strings.Contains(controls[1].Reason, "target mode") {
+		t.Fatalf("missing mode control event = %+v", controls[1])
+	}
+	if controls[2].Sent || !strings.Contains(controls[2].Reason, "unsupported execution mode") {
+		t.Fatalf("invalid mode control event = %+v", controls[2])
+	}
+	if !controls[3].Sent || controls[3].Kind != "mode" {
+		t.Fatalf("valid mode control event = %+v", controls[3])
+	}
+	if len(progressModes) == 0 || progressModes[len(progressModes)-1] != computer.ModeDrive {
+		t.Fatalf("progress modes = %v, want drive emitted after mode switch", progressModes)
 	}
 }

@@ -67,6 +67,7 @@ type App struct {
 	active         string
 	runs           map[string]*runEntry
 	sessions       map[string]*interactiveSession
+	modeSwitchers  map[string]modeSwitchable
 	client         *computer.Client
 	credentials    *credentials.Resolver
 	modelProfile   ModelProfile

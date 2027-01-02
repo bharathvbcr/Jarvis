@@ -324,9 +324,9 @@ func TestStreamingDiscoveryDispatchesBeforeEOFAndPublishesCapability(t *testing.
 	if !r.exec.isPublished() || len(provider.Requests()) != 1 {
 		t.Fatalf("published=%v requests=%d", r.exec.isPublished(), len(provider.Requests()))
 	}
-	// observe, step, plan, publish and line_command; the catalog tools only come
-	// with approved capabilities.
-	if len(provider.Requests()[0].Tools) != 5 {
+	// observe, step, plan, publish, desktop_guide_overlay and line_command; the
+	// catalog tools only come with approved capabilities.
+	if len(provider.Requests()[0].Tools) != 6 {
 		t.Fatalf("planner was offered %d tools", len(provider.Requests()[0].Tools))
 	}
 	if got := desktop.acted(); len(got) != 2 || got[0].Kind != "set_value" || got[1].Kind != "press" {

@@ -374,5 +374,6 @@ func (a *App) evictFinishedRun() bool {
 	}
 	delete(a.runs, oldest)
 	delete(a.sessions, oldest)
+	delete(a.modeSwitchers, oldest)
 	return true
 }
