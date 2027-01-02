@@ -76,6 +76,7 @@ func runMCP(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdou
 		return err
 	}
 	defer a.Close()
+	wireHostApprovalGate(a, stderr)
 
 	var caller mcpserver.Caller
 	if sock != "" {

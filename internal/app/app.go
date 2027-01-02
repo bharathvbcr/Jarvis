@@ -91,7 +91,9 @@ type App struct {
 	instantRepeat         instant.RepeatState // the last scroll of the fast path, for "again"
 	humanActs             atomic.Uint64
 	approvalGate          InsertApprovalGate
+	interactiveGate       bool
 	inputInjector         InputInjector
+	browserAdapterFactory BrowserAdapterFactory
 	// uiReplayHook stands in for a tier that uses the application, in tests.
 	uiReplayHook func(*runEntry, *workflow.Program) error
 }

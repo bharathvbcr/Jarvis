@@ -268,6 +268,7 @@ func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 	if err != nil {
 		return err
 	}
+	wireHostApprovalGate(a, stderr)
 	var stopGateway func() error
 	var closeOnce sync.Once
 	closeApp := func() (err error) {

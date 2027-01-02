@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "application": "vani-browser",
+  "window_matchers": [
+    {"title_prefix": "Vani"}
+  ],
+  "allowed_origins": [
+    "https://apply.vani.local",
+    "http://127.0.0.1:4173"
+  ],
+  "allowed_url_paths": [
+    "/apply",
+    "/profile",
+    "/forms"
+  ],
+  "allowed_transports": [
+    "extension",
+    "cdp"
+  ],
+  "submit_gates": {
+    "require_readback": true,
+    "halt_on_final_submit": true,
+    "halt_on_origin_change": true,
+    "halt_on_auth_gate": true,
+    "halt_reasons": [
+      "final_submit",
+      "origin_changed",
+      "mfa_or_captcha"
+    ]
+  },
+  "editable_fields": [
+    {"css_selector": "input[name='given_name']"},
+    {"css_selector": "input[name='family_name']"},
+    {"css_selector": "input[name='email']"},
+    {"css_selector": "input[name='phone']"},
+    {"css_selector": "input[name='city']"},
+    {"css_selector": "input[name='country']"},
+    {"css_selector": "input[name='linkedin']"},
+    {"css_selector": "input[name='github']"},
+    {"css_selector": "input[name='website']"},
+    {"css_selector": "textarea[name='work_history']"}
+  ],
+  "read_only_targets": [],
+  "permitted_step_kinds": [
+    "set_value",
+    "type_text",
+    "extract",
+    "assert",
+    "wait",
+    "conclude"
+  ],
+  "permitted_effects": ["read"],
+  "sensitive_targets": [
+    {"css_selector": "input[name='given_name']"},
+    {"css_selector": "input[name='family_name']"},
+    {"css_selector": "input[name='email']"},
+    {"css_selector": "input[name='phone']"},
+    {"css_selector": "input[name='city']"},
+    {"css_selector": "input[name='country']"},
+    {"css_selector": "input[name='linkedin']"},
+    {"css_selector": "input[name='github']"},
+    {"css_selector": "input[name='website']"},
+    {"css_selector": "textarea[name='work_history']"}
+  ],
+  "unattended_change": false
+}

@@ -26,25 +26,93 @@ const maxInputsStoreBytes = 1 << 20
 // parameterName is the capability parameter spelling workflow.Compile accepts.
 var parameterName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,95}$`)
 
+// passwordCSSSelector matches CSS attribute selectors targeting password inputs
+// (for example input[type="password"], [type='password'], [type=password]).
+var passwordCSSSelector = regexp.MustCompile(`(?i)\[\s*type\s*(?:[*^$|~]?=)\s*["']?password["']?\s*\]`)
+
 // InsertTarget identifies the destination control for blind secret injection.
+// A target addresses either a native desktop control (tenant, pid, role, name,
+// identifier, window) or a browser DOM input (tenant, expected_origin,
+// css_selector, shadow_path, frame_origin).
 type InsertTarget struct {
 	Role       string `json:"role,omitempty"`
 	Name       string `json:"name,omitempty"`
 	Identifier string `json:"identifier,omitempty"`
 	Window     string `json:"window,omitempty"`
 	PID        uint32 `json:"pid,omitempty"`
-	// Tenant names the reviewed desktop profile the control belongs to. The
-	// built-in injector refuses a target without one.
+	// Tenant names the reviewed desktop or browser profile the control belongs
+	// to. The built-in injector refuses a target without one.
 	Tenant string `json:"tenant,omitempty"`
+	// Browser target fields.
+	ExpectedOrigin string   `json:"expected_origin,omitempty"`
+	CSSSelector    string   `json:"css_selector,omitempty"`
+	ShadowPath     []string `json:"shadow_path,omitempty"`
+	FrameOrigin    string   `json:"frame_origin,omitempty"`
+}
+
+func (t InsertTarget) isBrowser() bool {
+	return strings.TrimSpace(t.ExpectedOrigin) != "" ||
+		strings.TrimSpace(t.CSSSelector) != "" ||
+		len(t.ShadowPath) > 0 ||
+		strings.TrimSpace(t.FrameOrigin) != ""
+}
+
+func (t InsertTarget) domSelector() DOMSelector {
+	return DOMSelector{
+		CSSSelector: t.CSSSelector,
+		ShadowPath:  append([]string(nil), t.ShadowPath...),
+		FrameOrigin: t.FrameOrigin,
+		Role:        t.Role,
+		Name:        t.Name,
+		Identifier:  t.Identifier,
+	}
+}
+
+func isPasswordCSSSelector(css string) bool {
+	return passwordCSSSelector.MatchString(css)
 }
 
 func (t InsertTarget) validate() error {
+	if strings.EqualFold(strings.TrimSpace(t.Role), "password") {
+		return errors.New("insert-input refuses password targets")
+	}
+	if t.isBrowser() {
+		if t.PID != 0 || strings.TrimSpace(t.Window) != "" {
+			return errors.New("insert-input target cannot mix desktop and browser fields")
+		}
+		if len(t.Tenant) > 128 || len(t.Role) > 128 || len(t.Name) > 512 || len(t.Identifier) > 512 {
+			return errors.New("insert-input browser target exceeds field length bounds")
+		}
+		if strings.TrimSpace(t.ExpectedOrigin) == "" {
+			return errors.New("insert-input browser target requires expected_origin")
+		}
+		if err := validateStrictOrigin(t.ExpectedOrigin); err != nil {
+			return fmt.Errorf("insert-input browser target expected_origin: %w", err)
+		}
+		if strings.TrimSpace(t.CSSSelector) == "" || len(t.CSSSelector) > 1024 {
+			return errors.New("insert-input browser target requires a bounded css_selector")
+		}
+		if isPasswordCSSSelector(t.CSSSelector) {
+			return errors.New("insert-input refuses password targets")
+		}
+		if len(t.ShadowPath) > ComposedMaxDepth {
+			return fmt.Errorf("insert-input browser target shadow_path exceeds maximum depth %d", ComposedMaxDepth)
+		}
+		for _, host := range t.ShadowPath {
+			if strings.TrimSpace(host) == "" || len(host) > 512 {
+				return errors.New("insert-input browser target shadow_path entries must be non-empty and bounded")
+			}
+		}
+		if t.FrameOrigin != "" {
+			if err := validateStrictOrigin(t.FrameOrigin); err != nil {
+				return fmt.Errorf("insert-input browser target frame_origin: %w", err)
+			}
+		}
+		return nil
+	}
 	if (strings.TrimSpace(t.Name) == "" && strings.TrimSpace(t.Identifier) == "") ||
 		len(t.Name) > 512 || len(t.Identifier) > 512 || len(t.Role) > 128 || len(t.Window) > 512 || len(t.Tenant) > 128 {
 		return errors.New("insert-input target requires a bounded name or identifier")
-	}
-	if strings.EqualFold(strings.TrimSpace(t.Role), "password") {
-		return errors.New("insert-input refuses password targets")
 	}
 	return nil
 }
@@ -67,19 +135,61 @@ type InputInjector interface {
 	InjectFile(ctx context.Context, target InsertTarget, file workflow.FileAttachment, content []byte) error
 }
 
-var _ InputInjector = brokerInputInjector{}
+var (
+	_ InputInjector = brokerInputInjector{}
+	_ InputInjector = browserInputInjector{}
+	_ InputInjector = compositeInputInjector{}
+)
 
-// SetInsertApprovalGate installs an approval gate for default-mode insert-input.
+// BrowserAdapterFactory resolves a BrowserDOMAdapter for a reviewed browser
+// insert-input target under policy. Interactive sessions must use the extension
+// bridge and never silently fall back to CDP.
+type BrowserAdapterFactory func(ctx context.Context, policy PolicyDocument, target InsertTarget) (BrowserDOMAdapter, error)
+
+// SetInsertApprovalGate installs an interactive human approval gate for
+// default-mode insert-input. Passing nil clears the gate.
 func (a *App) SetInsertApprovalGate(gate InsertApprovalGate) {
 	a.mu.Lock()
 	a.approvalGate = gate
+	a.interactiveGate = gate != nil
 	a.mu.Unlock()
+}
+
+// SetFailClosedInsertApprovalGate installs a non-interactive fail-closed gate
+// for headless hosts so caller-supplied approved booleans are rejected and
+// default-mode agents remain refused until an interactive human gate is active.
+func (a *App) SetFailClosedInsertApprovalGate(reason string) {
+	if strings.TrimSpace(reason) == "" {
+		reason = "no interactive approval host is attached"
+	}
+	a.mu.Lock()
+	a.approvalGate = func(_ context.Context, _ InsertApprovalRequest) (bool, error) {
+		return false, errors.New(reason)
+	}
+	a.interactiveGate = false
+	a.mu.Unlock()
+}
+
+// HasInteractiveApprovalGate reports whether an interactive human approval gate
+// is currently active on this App.
+func (a *App) HasInteractiveApprovalGate() bool {
+	a.mu.Lock()
+	active := a.approvalGate != nil && a.interactiveGate
+	a.mu.Unlock()
+	return active
 }
 
 // SetInputInjector installs a target verifier and injector for insert-input.
 func (a *App) SetInputInjector(inj InputInjector) {
 	a.mu.Lock()
 	a.inputInjector = inj
+	a.mu.Unlock()
+}
+
+// SetBrowserAdapterFactory installs a factory for browser insert-input targets.
+func (a *App) SetBrowserAdapterFactory(fn BrowserAdapterFactory) {
+	a.mu.Lock()
+	a.browserAdapterFactory = fn
 	a.mu.Unlock()
 }
 
@@ -633,10 +743,14 @@ func (a *App) inputsInsertInput(ctx context.Context, req inputsInsertRequest) (i
 	gate := a.approvalGate
 	injector := a.inputInjector
 	a.mu.Unlock()
-	// An agent reaches this handler only in yolo mode, which waives approvals. It
-	// cannot supply one: approved is a person's word and is ignored for an agent.
+	// Yolo mode waives approvals. In every other mode, an installed approval gate
+	// decides using metadata only and rejects caller-supplied approved=true.
+	// Agents can never supply approved=true even when no gate is installed.
 	if !a.actsForAgent(a.requestOperator(ctx)) {
 		if gate != nil {
+			if req.Approved {
+				return zero, errors.New("insert-input rejects caller-supplied approved flag when an approval gate is installed")
+			}
 			approved, gateErr := gate(ctx, InsertApprovalRequest{
 				Application: req.Application,
 				Key:         req.Key,
@@ -648,12 +762,15 @@ func (a *App) inputsInsertInput(ctx context.Context, req inputsInsertRequest) (i
 			if !approved {
 				return zero, errors.New("insert-input approval denied")
 			}
-		} else if !req.Approved {
+		} else if a.fromAgent(ctx) || !req.Approved {
 			return zero, errors.New("approval required for insert-input")
 		}
 	}
 	if injector == nil {
-		injector = brokerInputInjector{app: a, application: req.Application, param: param}
+		injector = compositeInputInjector{
+			desktop: brokerInputInjector{app: a, application: req.Application, param: param},
+			browser: browserInputInjector{app: a, application: req.Application, param: param},
+		}
 	}
 	a.inputsMu.Lock()
 	if err = ctx.Err(); err != nil {
@@ -665,8 +782,18 @@ func (a *App) inputsInsertInput(ctx context.Context, req inputsInsertRequest) (i
 	if err != nil {
 		return zero, err
 	}
+	scrub := func(err error) error {
+		err = scrubInsertError(err, value.Display(), blob)
+		switch value.Type {
+		case "string":
+			err = scrubInsertError(err, value.Text, nil)
+		case "object", "array":
+			err = scrubInsertError(err, string(value.JSON), nil)
+		}
+		return err
+	}
 	if err = injector.VerifyTarget(ctx, req.Target); err != nil {
-		return zero, scrubInsertError(err, value.Display(), blob)
+		return zero, scrub(err)
 	}
 	// Logged before the value leaves: a failed injection may still have typed it.
 	a.inputsMu.Lock()
@@ -686,7 +813,7 @@ func (a *App) inputsInsertInput(ctx context.Context, req inputsInsertRequest) (i
 		err = errors.New("unsupported inputs value type")
 	}
 	if err != nil {
-		return zero, scrubInsertError(err, value.Display(), blob)
+		return zero, scrub(err)
 	}
 	return inputsInsertResult{
 		Injected: true,
@@ -849,6 +976,168 @@ func (b brokerInputInjector) InjectText(ctx context.Context, target InsertTarget
 
 func (b brokerInputInjector) InjectFile(_ context.Context, _ InsertTarget, _ workflow.FileAttachment, _ []byte) error {
 	return errors.New("file target injection requires a configured file injector")
+}
+
+// compositeInputInjector routes desktop targets to brokerInputInjector and
+// browser targets to browserInputInjector (PolicyGatedBrowserBridge).
+type compositeInputInjector struct {
+	desktop InputInjector
+	browser InputInjector
+}
+
+func (c compositeInputInjector) route(target InsertTarget) InputInjector {
+	if target.isBrowser() {
+		return c.browser
+	}
+	return c.desktop
+}
+
+func (c compositeInputInjector) VerifyTarget(ctx context.Context, target InsertTarget) error {
+	return c.route(target).VerifyTarget(ctx, target)
+}
+
+func (c compositeInputInjector) InjectText(ctx context.Context, target InsertTarget, text string) error {
+	return c.route(target).InjectText(ctx, target, text)
+}
+
+func (c compositeInputInjector) InjectFile(ctx context.Context, target InsertTarget, file workflow.FileAttachment, content []byte) error {
+	return c.route(target).InjectFile(ctx, target, file, content)
+}
+
+// browserInputInjector verifies and fills reviewed browser DOM inputs through
+// PolicyGatedBrowserBridge with origin, URL path, transport, selector, and
+// readback verification.
+type browserInputInjector struct {
+	app         *App
+	application string
+	param       workflow.Parameter
+}
+
+func (b browserInputInjector) binding(target InsertTarget) (tenantBinding, error) {
+	if target.Tenant == "" || target.ExpectedOrigin == "" || target.CSSSelector == "" {
+		return tenantBinding{}, errors.New("insert-input browser target requires tenant, expected_origin, and css_selector")
+	}
+	if strings.EqualFold(strings.TrimSpace(target.Role), "password") || isPasswordCSSSelector(target.CSSSelector) {
+		return tenantBinding{}, errors.New("insert-input refuses password targets")
+	}
+	binding, err := b.app.profile(target.Tenant)
+	if err != nil {
+		return tenantBinding{}, err
+	}
+	bound, ok := parameterByName(binding.Profile.Parameters, b.param.Name)
+	if b.app.inputsCatalogOf(binding.Profile) != b.application || !ok || bound != b.param {
+		return tenantBinding{}, fmt.Errorf("browser profile %q does not draw on inputs application %q", target.Tenant, b.application)
+	}
+	if !binding.Policy.AllowsStepKind("set_value") || !binding.Policy.AllowsEffect("read") {
+		return tenantBinding{}, errors.New("browser policy does not permit set_value read injection")
+	}
+	if !binding.Policy.AllowsOrigin(target.ExpectedOrigin) {
+		return tenantBinding{}, fmt.Errorf("%w: %q", ErrOriginDisallowedByPolicy, target.ExpectedOrigin)
+	}
+	domSel := target.domSelector()
+	if !binding.Policy.AllowsDOMSelector(domSel, true) {
+		return tenantBinding{}, fmt.Errorf("%w: %q", ErrSelectorDisallowedByPolicy, target.CSSSelector)
+	}
+	want := PolicySelector{
+		Role:        domSel.Role,
+		Name:        domSel.Name,
+		Identifier:  domSel.Identifier,
+		CSSSelector: domSel.CSSSelector,
+		ShadowPath:  domSel.ShadowPath,
+		FrameOrigin: domSel.FrameOrigin,
+	}
+	if !binding.Policy.containsSelector(binding.Policy.SensitiveTargets, want) {
+		return tenantBinding{}, errors.New("browser target selector is not in the policy's sensitive_targets")
+	}
+	return binding, nil
+}
+
+func (b browserInputInjector) openBridge(ctx context.Context, policy PolicyDocument, target InsertTarget) (*PolicyGatedBrowserBridge, func() error, error) {
+	b.app.mu.Lock()
+	factory := b.app.browserAdapterFactory
+	b.app.mu.Unlock()
+	if factory == nil {
+		// Interactive browser sessions require the extension bridge and must
+		// never silently fall back to unauthenticated CDP.
+		_, err := SelectBrowserTransport(TransportSelectionRequest{
+			Mode:               SessionModeInteractive,
+			TargetOrigin:       target.ExpectedOrigin,
+			ExtensionAvailable: false,
+			CDPAvailable:       false,
+		}, policy)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, ErrExtensionTransportUnavailable
+	}
+	adapter, err := factory(ctx, policy, target)
+	if err != nil {
+		return nil, nil, err
+	}
+	if adapter == nil {
+		return nil, nil, ErrExtensionTransportUnavailable
+	}
+	bridge, err := NewPolicyGatedBrowserBridge(policy, adapter)
+	if err != nil {
+		_ = adapter.Close()
+		return nil, nil, err
+	}
+	return bridge, adapter.Close, nil
+}
+
+func (b browserInputInjector) withTarget(ctx context.Context, target InsertTarget, use func(*PolicyGatedBrowserBridge, DOMNode) error) error {
+	binding, err := b.binding(target)
+	if err != nil {
+		return err
+	}
+	bridge, closeAdapter, err := b.openBridge(ctx, binding.Policy, target)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = closeAdapter() }()
+	res, err := bridge.QueryDOM(ctx, DOMQueryRequest{
+		ExpectedOrigin: target.ExpectedOrigin,
+		Selector:       target.domSelector(),
+		Budget:         DefaultDOMBudget(),
+	})
+	if err != nil {
+		return err
+	}
+	if len(res.Nodes) != 1 {
+		return fmt.Errorf("browser target verification matched %d controls, want 1", len(res.Nodes))
+	}
+	node := res.Nodes[0]
+	if strings.EqualFold(node.Role, "password") || strings.EqualFold(node.Tag, "password") {
+		return errors.New("insert-input refuses password controls")
+	}
+	if node.Disabled || !node.Editable {
+		return errors.New("browser target control is not enabled and editable")
+	}
+	if use == nil {
+		return nil
+	}
+	return use(bridge, node)
+}
+
+func (b browserInputInjector) VerifyTarget(ctx context.Context, target InsertTarget) error {
+	return b.withTarget(ctx, target, nil)
+}
+
+func (b browserInputInjector) InjectText(ctx context.Context, target InsertTarget, text string) error {
+	return b.withTarget(ctx, target, func(bridge *PolicyGatedBrowserBridge, _ DOMNode) error {
+		_, err := bridge.WriteDOM(ctx, DOMWriteRequest{
+			ExpectedOrigin: target.ExpectedOrigin,
+			Selector:       target.domSelector(),
+			Value:          text,
+			VerifyReadback: true,
+			Budget:         DefaultDOMBudget(),
+		})
+		return err
+	})
+}
+
+func (b browserInputInjector) InjectFile(_ context.Context, _ InsertTarget, _ workflow.FileAttachment, _ []byte) error {
+	return errors.New("browser file target injection is not supported")
 }
 
 func (a *App) inputsList(ctx context.Context, application string) ([]string, error) {

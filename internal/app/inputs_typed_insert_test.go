@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -224,7 +225,7 @@ func TestInsertInputApprovalGateYoloAndNoSecretLeak(t *testing.T) {
 	if !resp.OK {
 		t.Fatalf("approved insert-input failed: %+v", resp)
 	}
-	if gateReq.Key != "email" || gateReq.Application != InputsApplication || gateReq.Target != target {
+	if gateReq.Key != "email" || gateReq.Application != InputsApplication || !reflect.DeepEqual(gateReq.Target, target) {
 		t.Fatalf("gate received unexpected metadata: %+v", gateReq)
 	}
 	if strings.Contains(string(resp.Result), secret) {
@@ -234,7 +235,7 @@ func TestInsertInputApprovalGateYoloAndNoSecretLeak(t *testing.T) {
 	if err := json.Unmarshal(resp.Result, &res); err != nil {
 		t.Fatal(err)
 	}
-	if !res.Injected || res.Key != "email" || res.Target != target {
+	if !res.Injected || res.Key != "email" || !reflect.DeepEqual(res.Target, target) {
 		t.Fatalf("unexpected insert-input result: %+v", res)
 	}
 	if len(inj.injectedTexts) != 1 || inj.injectedTexts[0].text != secret {
