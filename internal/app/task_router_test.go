@@ -922,3 +922,666 @@ func TestRunTaskNamedCapability(t *testing.T) {
 		}
 	}
 }
+
+func makeRouterObs(pid uint32, title string, nodes ...computer.Node) *computer.Observation {
+	return &computer.Observation{
+		ID:      "obs-live-1",
+		Surface: computer.Surface{PID: pid, Title: title},
+		Nodes:   nodes,
+	}
+}
+
+func registerClonedBalanceCapability(t *testing.T, a *App, root, id, desc string) (catalog.Entry, workflow.Capability) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, "examples/balance.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var capSpec workflow.Capability
+	if err := json.Unmarshal(raw, &capSpec); err != nil {
+		t.Fatal(err)
+	}
+	capSpec.ID = id
+	capSpec.Description = desc
+	b, err := json.Marshal(capSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := workflow.Compile(b)
+	if err != nil {
+		t.Fatalf("compile %s: %v", id, err)
+	}
+	e, err := a.Catalog().Put(p)
+	if err != nil {
+		t.Fatalf("put %s: %v", id, err)
+	}
+	if _, err := a.PromoteCatalogInteractive(e.ID, e.Revision); err != nil {
+		t.Fatalf("promote %s: %v", id, err)
+	}
+	got, err := a.Catalog().Get(e.ID, e.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got, capSpec
+}
+
+func TestTaskRouterLazyObservationExactAndUnambiguousBypass(t *testing.T) {
+	root, a := setupRouterWorkspace(t)
+	st := &catalog.Stability{SuccessRate: 1.0, FirstAttemptRate: 1.0, Runs: 10, Source: "qualify"}
+	entry := registerExampleCapability(t, a, root, "examples/balance.json", true, st)
+	prog, err := a.Compile(entry.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.taskMemory.UpsertEntry(TaskMemoryEntry{
+		Tenant:           "north",
+		Application:      BankApplication,
+		IntentHash:       IntentHash("north", BankApplication, "get member balance"),
+		TaskDescriptions: []string{"get member balance", prog.Capability().Description},
+		CapabilityID:     entry.ID,
+		Revision:         entry.Revision,
+		CapabilitySHA256: entry.SHA256,
+		CapabilityPath:   entry.Path,
+		Parameters:       prog.Capability().Parameters,
+		ReadOnly:         true,
+		Stability:        st,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	observeCalls := 0
+	a.routerObserveHook = func(_ context.Context, _ TaskRunRequest) (*computer.Observation, error) {
+		observeCalls++
+		return makeRouterObs(4242, "North Bank"), nil
+	}
+	a.routerReplayHook = func(_ context.Context, _ StartRequest) (RunView, error) {
+		return RunView{
+			RunID:    "replay-bypass",
+			Finished: true,
+			State:    workflow.State{Phase: workflow.Completed},
+			Report:   &evidence.Report{Verdict: "passed"},
+		}, nil
+	}
+	a.routerDiscoveryHook = func(_ context.Context, _ DiscoveryRequest) (RunView, error) {
+		return RunView{
+			RunID:    "disc-miss",
+			Finished: true,
+			State:    workflow.State{Phase: workflow.Completed},
+		}, nil
+	}
+
+	inputs := balanceInputs()
+
+	// 1. Stage-1 exact match bypasses observation.
+	res, err := a.RunTask(context.Background(), TaskRunRequest{
+		Tenant:     "north",
+		Task:       "get member balance",
+		Inputs:     inputs,
+		PID:        4242,
+		Unattended: true,
+	})
+	if err != nil || res.Route != RouteReplayExact {
+		t.Fatalf("exact match: res=%+v err=%v", res, err)
+	}
+	if observeCalls != 0 {
+		t.Fatalf("expected 0 observe calls on exact hit, got %d", observeCalls)
+	}
+
+	// 2. Explicit capability_id bypasses observation.
+	res, err = a.RunTask(context.Background(), TaskRunRequest{
+		Tenant:       "north",
+		Task:         "completely different phrasing",
+		CapabilityID: entry.ID,
+		Inputs:       inputs,
+		PID:          4242,
+		Unattended:   true,
+	})
+	if err != nil || res.Route != RouteReplayExact {
+		t.Fatalf("capability_id match: res=%+v err=%v", res, err)
+	}
+	if observeCalls != 0 {
+		t.Fatalf("expected 0 observe calls on capability_id hit, got %d", observeCalls)
+	}
+
+	// 3. Unambiguous Stage-2 semantic match bypasses observation.
+	res, err = a.RunTask(context.Background(), TaskRunRequest{
+		Tenant:     "north",
+		Task:       "check checking account balance",
+		Inputs:     inputs,
+		PID:        4242,
+		Unattended: true,
+	})
+	if err != nil || res.Route != RouteReplaySemantic {
+		t.Fatalf("unambiguous semantic match: res=%+v err=%v", res, err)
+	}
+	if observeCalls != 0 {
+		t.Fatalf("expected 0 observe calls on unambiguous semantic hit, got %d", observeCalls)
+	}
+
+	// 4. Clear miss (< threshold - 0.10) bypasses observation.
+	res, err = a.RunTask(context.Background(), TaskRunRequest{
+		Tenant:   "north",
+		Task:     "export annual tax statements pdf",
+		Inputs:   inputs,
+		PID:      4242,
+		Provider: DiscoveryProviderFixture,
+	})
+	if err != nil || res.Route != RouteDiscoveryMiss {
+		t.Fatalf("clear miss: res=%+v err=%v", res, err)
+	}
+	if observeCalls != 0 {
+		t.Fatalf("expected 0 observe calls on clear miss, got %d", observeCalls)
+	}
+}
+
+func TestTaskRouterLazyObservationBorderlinePromotion(t *testing.T) {
+	root, a := setupRouterWorkspace(t)
+	st := &catalog.Stability{SuccessRate: 1.0, FirstAttemptRate: 1.0, Runs: 10, Source: "qualify"}
+	entry := registerExampleCapability(t, a, root, "examples/balance.json", true, st)
+	prog, err := a.Compile(entry.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	liveObs := makeRouterObs(4242, "North Bank — Account Overview",
+		computer.Node{Role: "text_field", Name: "Member ID"},
+		computer.Node{Role: "button", Name: "Lookup"},
+		computer.Node{Role: "text_field", Name: "Balance"},
+	)
+	storedFP := FingerprintFromObservation(liveObs, nil)
+
+	desc := "get account balance details"
+	query := "get balance summary"
+	textOnly := bestSemanticSimilarity(query, []string{desc}, UIFingerprint{}, storedFP)
+	if textOnly < DefaultSemanticThreshold-maxFingerprintBonus || textOnly >= DefaultSemanticThreshold {
+		t.Fatalf("test fixture must have text-only similarity in [%.2f, %.2f), got %.4f", DefaultSemanticThreshold-maxFingerprintBonus, DefaultSemanticThreshold, textOnly)
+	}
+
+	if err := a.taskMemory.UpsertEntry(TaskMemoryEntry{
+		Tenant:            "north",
+		Application:       BankApplication,
+		IntentHash:        IntentHash("north", BankApplication, desc),
+		TaskDescriptions:  []string{desc},
+		CapabilityID:      entry.ID,
+		Revision:          entry.Revision,
+		CapabilitySHA256:  entry.SHA256,
+		CapabilityPath:    entry.Path,
+		Parameters:        prog.Capability().Parameters,
+		ReadOnly:          true,
+		WindowFingerprint: storedFP,
+		Stability:         st,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct MatchTask(req, nil) still misses on text alone; direct MatchTask(req, liveObs) matches.
+	req := TaskRunRequest{
+		Tenant:     "north",
+		Task:       query,
+		Inputs:     balanceInputs(),
+		PID:        4242,
+		Unattended: true,
+	}
+	if m, err := a.MatchTask(req, nil); err != nil || m != nil {
+		t.Fatalf("expected text-only MatchTask(req, nil) to miss, got match=%+v err=%v", m, err)
+	}
+	if m, err := a.MatchTask(req, liveObs); err != nil || m == nil || m.Stage != "semantic" || m.Similarity < DefaultSemanticThreshold {
+		t.Fatalf("expected direct MatchTask(req, liveObs) to match, got match=%+v err=%v", m, err)
+	}
+
+	observeCalls := 0
+	a.routerObserveHook = func(_ context.Context, gotReq TaskRunRequest) (*computer.Observation, error) {
+		observeCalls++
+		if gotReq.PID != 4242 {
+			t.Errorf("expected PID 4242 in observe hook, got %d", gotReq.PID)
+		}
+		return liveObs, nil
+	}
+	a.routerReplayHook = func(_ context.Context, _ StartRequest) (RunView, error) {
+		return RunView{
+			RunID:    "replay-promoted",
+			Finished: true,
+			State:    workflow.State{Phase: workflow.Completed},
+			Report:   &evidence.Report{Verdict: "passed"},
+		}, nil
+	}
+
+	res, err := a.RunTask(context.Background(), req)
+	if err != nil {
+		t.Fatalf("borderline RunTask failed: %v", err)
+	}
+	if res.Route != RouteReplaySemantic || res.CapabilityID != entry.ID || res.Similarity < DefaultSemanticThreshold {
+		t.Fatalf("expected semantic promotion past %.2f, got %+v", DefaultSemanticThreshold, res)
+	}
+	if observeCalls != 1 {
+		t.Fatalf("expected 1 observe call for borderline promotion, got %d", observeCalls)
+	}
+}
+
+func TestTaskRouterLazyObservationCrossWindowDisambiguation(t *testing.T) {
+	root, a := setupRouterWorkspace(t)
+	eA, capA := registerClonedBalanceCapability(t, a, root, "bank.balance.checking", "get account balance details")
+	eB, capB := registerClonedBalanceCapability(t, a, root, "bank.balance.treasury", "get account balance details")
+
+	obsA := makeRouterObs(4242, "North Bank — Checking Desk",
+		computer.Node{Role: "button", Name: "Checking Lookup"},
+		computer.Node{Role: "text_field", Name: "Balance"},
+	)
+	obsB := makeRouterObs(4242, "North Bank — Treasury Desk",
+		computer.Node{Role: "button", Name: "Treasury Lookup"},
+		computer.Node{Role: "text_field", Name: "Treasury Balance"},
+	)
+
+	for _, item := range []struct {
+		entry catalog.Entry
+		cap   workflow.Capability
+		obs   *computer.Observation
+	}{
+		{eA, capA, obsA},
+		{eB, capB, obsB},
+	} {
+		if err := a.taskMemory.UpsertEntry(TaskMemoryEntry{
+			Tenant:            "north",
+			Application:       BankApplication,
+			IntentHash:        IntentHash("north", BankApplication, "get account balance details "+item.entry.ID),
+			TaskDescriptions:  []string{"get account balance details"},
+			CapabilityID:      item.entry.ID,
+			Revision:          item.entry.Revision,
+			CapabilitySHA256:  item.entry.SHA256,
+			CapabilityPath:    item.entry.Path,
+			Parameters:        item.cap.Parameters,
+			ReadOnly:          true,
+			WindowFingerprint: FingerprintFromObservation(item.obs, nil),
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var currentObs *computer.Observation
+	observeCalls := 0
+	a.routerObserveHook = func(_ context.Context, _ TaskRunRequest) (*computer.Observation, error) {
+		observeCalls++
+		return currentObs, nil
+	}
+	a.routerReplayHook = func(_ context.Context, _ StartRequest) (RunView, error) {
+		return RunView{
+			RunID:    "replay-disambig",
+			Finished: true,
+			State:    workflow.State{Phase: workflow.Completed},
+			Report:   &evidence.Report{Verdict: "passed"},
+		}, nil
+	}
+
+	contractPath := "scenarios/balance-m1001.contract.json"
+
+	// When Treasury window is visible, bank.balance.treasury wins.
+	currentObs = obsB
+	resB, err := a.RunTask(context.Background(), TaskRunRequest{
+		Tenant:       "north",
+		Task:         "check account balance summary",
+		Inputs:       balanceInputs(),
+		ContractPath: contractPath,
+		PID:          4242,
+		Unattended:   true,
+	})
+	if err != nil {
+		t.Fatalf("treasury disambiguation failed: %v", err)
+	}
+	if resB.Route != RouteReplaySemantic || resB.CapabilityID != "bank.balance.treasury" {
+		t.Fatalf("expected bank.balance.treasury, got %+v", resB)
+	}
+
+	// When Checking window is visible, bank.balance.checking wins.
+	currentObs = obsA
+	resA, err := a.RunTask(context.Background(), TaskRunRequest{
+		Tenant:       "north",
+		Task:         "check account balance summary",
+		Inputs:       balanceInputs(),
+		ContractPath: contractPath,
+		PID:          4242,
+		Unattended:   true,
+	})
+	if err != nil {
+		t.Fatalf("checking disambiguation failed: %v", err)
+	}
+	if resA.Route != RouteReplaySemantic || resA.CapabilityID != "bank.balance.checking" {
+		t.Fatalf("expected bank.balance.checking, got %+v", resA)
+	}
+	if observeCalls != 2 {
+		t.Fatalf("expected 2 observe calls across both disambiguations, got %d", observeCalls)
+	}
+}
+
+func TestTaskRouterLazyObservationReusesActiveSession(t *testing.T) {
+	root, a := setupRouterWorkspace(t)
+	st := &catalog.Stability{SuccessRate: 1.0, FirstAttemptRate: 1.0, Runs: 10, Source: "qualify"}
+	entry := registerExampleCapability(t, a, root, "examples/balance.json", true, st)
+	prog, err := a.Compile(entry.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sessionObs := makeRouterObs(5150, "North Bank — Active Session",
+		computer.Node{Role: "button", Name: "Lookup"},
+		computer.Node{Role: "text_field", Name: "Balance"},
+	)
+	desc := "get account balance details"
+	query := "get balance summary"
+
+	if err := a.taskMemory.UpsertEntry(TaskMemoryEntry{
+		Tenant:            "north",
+		Application:       BankApplication,
+		IntentHash:        IntentHash("north", BankApplication, desc),
+		TaskDescriptions:  []string{desc},
+		CapabilityID:      entry.ID,
+		Revision:          entry.Revision,
+		CapabilitySHA256:  entry.SHA256,
+		CapabilityPath:    entry.Path,
+		Parameters:        prog.Capability().Parameters,
+		ReadOnly:          true,
+		WindowFingerprint: FingerprintFromObservation(sessionObs, nil),
+		Stability:         st,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	activeEntry := &runEntry{
+		startedAt:   time.Now(),
+		tenant:      "north",
+		application: BankApplication,
+		session:     computer.Session{ID: "sess-1", Window: computer.Window{PID: 5150}},
+		view:        RunView{RunID: "sess-1", Observation: sessionObs},
+	}
+	a.mu.Lock()
+	a.sessions = map[string]*interactiveSession{
+		"sess-1": {id: "sess-1", entry: activeEntry},
+	}
+	a.mu.Unlock()
+
+	observeCalls := 0
+	a.routerObserveHook = func(_ context.Context, _ TaskRunRequest) (*computer.Observation, error) {
+		observeCalls++
+		return nil, errors.New("broker probe must not run when active session observation exists")
+	}
+	a.routerReplayHook = func(_ context.Context, _ StartRequest) (RunView, error) {
+		return RunView{
+			RunID:    "replay-session-obs",
+			Finished: true,
+			State:    workflow.State{Phase: workflow.Completed},
+			Report:   &evidence.Report{Verdict: "passed"},
+		}, nil
+	}
+
+	// Matching PID reuses the active session observation without calling routerObserveHook.
+	res, err := a.RunTask(context.Background(), TaskRunRequest{
+		Tenant:     "north",
+		Task:       query,
+		Inputs:     balanceInputs(),
+		PID:        5150,
+		Unattended: true,
+	})
+	if err != nil || res.Route != RouteReplaySemantic || res.CapabilityID != entry.ID {
+		t.Fatalf("expected active session reuse for PID 5150, res=%+v err=%v", res, err)
+	}
+	if observeCalls != 0 {
+		t.Fatalf("expected 0 broker observe calls when active session matches, got %d", observeCalls)
+	}
+
+	// PID == 0 also reuses the active session observation for the tenant.
+	resZero, err := a.RunTask(context.Background(), TaskRunRequest{
+		Tenant:     "north",
+		Task:       query,
+		Inputs:     balanceInputs(),
+		PID:        0,
+		Unattended: true,
+	})
+	if err != nil || resZero.Route != RouteReplaySemantic || resZero.CapabilityID != entry.ID {
+		t.Fatalf("expected active session reuse for PID 0, res=%+v err=%v", resZero, err)
+	}
+	if observeCalls != 0 {
+		t.Fatalf("expected 0 broker observe calls for PID 0 with active session, got %d", observeCalls)
+	}
+}
+
+func TestTaskRouterLazyObservationPrivacyScrubbing(t *testing.T) {
+	root, a := setupRouterWorkspace(t)
+	st := &catalog.Stability{SuccessRate: 1.0, FirstAttemptRate: 1.0, Runs: 10, Source: "qualify"}
+	entry := registerExampleCapability(t, a, root, "examples/balance.json", true, st)
+	prog, err := a.Compile(entry.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inputs := map[string]workflow.Value{"member_id": {Type: "string", Text: "M-9999"}}
+	binding, err := a.profile("north")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clean := a.buildTaskScrubber(binding.Profile, inputs)
+
+	// Raw observation embeds the sensitive member_id in window title and control name,
+	// plus a sensitive field value in Node.Value.
+	secretVal := "SECRET-SSN-123-45-6789"
+	rawObs := makeRouterObs(4242, "North Bank — Member M-9999",
+		computer.Node{Role: "text_field", Name: "Account M-9999", Value: &secretVal},
+		computer.Node{Role: "button", Name: "Lookup"},
+	)
+
+	scrubbedFP := FingerprintFromObservation(rawObs, clean)
+	if strings.Contains(scrubbedFP.WindowTitle, "M-9999") {
+		t.Fatalf("sensitive member_id leaked into WindowTitle: %q", scrubbedFP.WindowTitle)
+	}
+	for _, lbl := range scrubbedFP.ControlLabels {
+		if strings.Contains(lbl, "M-9999") || strings.Contains(lbl, "SECRET-SSN") {
+			t.Fatalf("sensitive value leaked into ControlLabels: %q", lbl)
+		}
+	}
+
+	desc := "get account balance details"
+	query := "get balance summary"
+	if err := a.taskMemory.UpsertEntry(TaskMemoryEntry{
+		Tenant:            "north",
+		Application:       BankApplication,
+		IntentHash:        IntentHash("north", BankApplication, desc),
+		TaskDescriptions:  []string{desc},
+		CapabilityID:      entry.ID,
+		Revision:          entry.Revision,
+		CapabilitySHA256:  entry.SHA256,
+		CapabilityPath:    entry.Path,
+		Parameters:        prog.Capability().Parameters,
+		ReadOnly:          true,
+		WindowFingerprint: scrubbedFP,
+		Stability:         st,
+	}, clean); err != nil {
+		t.Fatal(err)
+	}
+
+	a.routerObserveHook = func(_ context.Context, _ TaskRunRequest) (*computer.Observation, error) {
+		return rawObs, nil
+	}
+	a.routerReplayHook = func(_ context.Context, _ StartRequest) (RunView, error) {
+		return RunView{
+			RunID:    "replay-scrubbed",
+			Finished: true,
+			State:    workflow.State{Phase: workflow.Completed},
+			Report:   &evidence.Report{Verdict: "passed"},
+		}, nil
+	}
+
+	res, err := a.RunTask(context.Background(), TaskRunRequest{
+		Tenant:       "north",
+		Task:         query,
+		Inputs:       inputs,
+		ContractPath: "scenarios/balance-m1001.contract.json",
+		PID:          4242,
+		Unattended:   true,
+	})
+	if err != nil || res.Route != RouteReplaySemantic || res.CapabilityID != entry.ID {
+		t.Fatalf("expected scrubbed live observation to match stored scrubbed fingerprint, res=%+v err=%v", res, err)
+	}
+}
+
+func TestTaskRouterLazyObservationProbeFailureAndTimeoutFallback(t *testing.T) {
+	root, a := setupRouterWorkspace(t)
+	st := &catalog.Stability{SuccessRate: 1.0, FirstAttemptRate: 1.0, Runs: 10, Source: "qualify"}
+	entry := registerExampleCapability(t, a, root, "examples/balance.json", true, st)
+	prog, err := a.Compile(entry.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	desc := "get account balance details"
+	query := "get balance summary"
+	if err := a.taskMemory.UpsertEntry(TaskMemoryEntry{
+		Tenant:           "north",
+		Application:      BankApplication,
+		IntentHash:       IntentHash("north", BankApplication, desc),
+		TaskDescriptions: []string{desc},
+		CapabilityID:     entry.ID,
+		Revision:         entry.Revision,
+		CapabilitySHA256: entry.SHA256,
+		CapabilityPath:   entry.Path,
+		Parameters:       prog.Capability().Parameters,
+		ReadOnly:         true,
+		Stability:        st,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	discoveryCalls := 0
+	a.routerDiscoveryHook = func(_ context.Context, _ DiscoveryRequest) (RunView, error) {
+		discoveryCalls++
+		return RunView{
+			RunID:    "disc-fallback",
+			Finished: true,
+			State:    workflow.State{Phase: workflow.Completed},
+		}, nil
+	}
+
+	// 1. Probe returns an error -> degrades cleanly to text-only miss (discovery) without error.
+	observeCalls := 0
+	a.routerObserveHook = func(_ context.Context, _ TaskRunRequest) (*computer.Observation, error) {
+		observeCalls++
+		return nil, errors.New("broker unavailable")
+	}
+	res, err := a.RunTask(context.Background(), TaskRunRequest{
+		Tenant:   "north",
+		Task:     query,
+		Inputs:   balanceInputs(),
+		PID:      4242,
+		Provider: DiscoveryProviderFixture,
+	})
+	if err != nil || res.Route != RouteDiscoveryMiss {
+		t.Fatalf("expected clean fallback on probe error, res=%+v err=%v", res, err)
+	}
+	if observeCalls != 1 || discoveryCalls != 1 {
+		t.Fatalf("expected observe=1 discovery=1, got observe=%d discovery=%d", observeCalls, discoveryCalls)
+	}
+
+	// 2. Probe times out -> routingObserveTimeout cancels obsCtx and falls back cleanly.
+	origTimeout := routingObserveTimeout
+	routingObserveTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { routingObserveTimeout = origTimeout })
+
+	var hookCtxErr error
+	a.routerObserveHook = func(ctx context.Context, _ TaskRunRequest) (*computer.Observation, error) {
+		observeCalls++
+		<-ctx.Done()
+		hookCtxErr = ctx.Err()
+		return nil, ctx.Err()
+	}
+	res, err = a.RunTask(context.Background(), TaskRunRequest{
+		Tenant:   "north",
+		Task:     query,
+		Inputs:   balanceInputs(),
+		PID:      4242,
+		Provider: DiscoveryProviderFixture,
+	})
+	if err != nil || res.Route != RouteDiscoveryMiss {
+		t.Fatalf("expected clean fallback on probe timeout, res=%+v err=%v", res, err)
+	}
+	if !errors.Is(hookCtxErr, context.DeadlineExceeded) {
+		t.Fatalf("expected hook context to expire with DeadlineExceeded, got %v", hookCtxErr)
+	}
+	if observeCalls != 2 || discoveryCalls != 2 {
+		t.Fatalf("expected observe=2 discovery=2, got observe=%d discovery=%d", observeCalls, discoveryCalls)
+	}
+}
+
+func TestTaskRouterLazyObservationPIDZeroNoSyntheticBank(t *testing.T) {
+	root, a := setupRouterWorkspace(t)
+	st := &catalog.Stability{SuccessRate: 1.0, FirstAttemptRate: 1.0, Runs: 10, Source: "qualify"}
+	entry := registerExampleCapability(t, a, root, "examples/balance.json", true, st)
+	prog, err := a.Compile(entry.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	desc := "get account balance details"
+	query := "get balance summary"
+	if err := a.taskMemory.UpsertEntry(TaskMemoryEntry{
+		Tenant:           "north",
+		Application:      BankApplication,
+		IntentHash:       IntentHash("north", BankApplication, desc),
+		TaskDescriptions: []string{desc},
+		CapabilityID:     entry.ID,
+		Revision:         entry.Revision,
+		CapabilitySHA256: entry.SHA256,
+		CapabilityPath:   entry.Path,
+		Parameters:       prog.Capability().Parameters,
+		ReadOnly:         true,
+		Stability:        st,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Point Bank to a marker script that records if startOwnedBank is ever invoked.
+	marker := filepath.Join(t.TempDir(), "bank-spawned")
+	fakeBank := filepath.Join(t.TempDir(), "fake-bank.sh")
+	if err := os.WriteFile(fakeBank, []byte("#!/bin/sh\necho spawned > "+marker+"\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.Bank = fakeBank
+
+	discoveryCalls := 0
+	a.routerDiscoveryHook = func(_ context.Context, _ DiscoveryRequest) (RunView, error) {
+		discoveryCalls++
+		return RunView{
+			RunID:    "disc-pid-zero",
+			Finished: true,
+			State:    workflow.State{Phase: workflow.Completed},
+		}, nil
+	}
+
+	// Without routerObserveHook and with PID == 0 (no active session), no bank is spawned.
+	res, err := a.RunTask(context.Background(), TaskRunRequest{
+		Tenant:   "north",
+		Task:     query,
+		Inputs:   balanceInputs(),
+		PID:      0,
+		Provider: DiscoveryProviderFixture,
+	})
+	if err != nil || res.Route != RouteDiscoveryMiss || discoveryCalls != 1 {
+		t.Fatalf("expected clean fallback with PID 0, res=%+v err=%v discoveryCalls=%d", res, err, discoveryCalls)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("synthetic bank must not be spawned during routing when PID == 0 (stat err=%v)", statErr)
+	}
+
+	// Even when routerObserveHook is set, PID == 0 with no active session skips the broker probe.
+	observeCalls := 0
+	a.routerObserveHook = func(_ context.Context, _ TaskRunRequest) (*computer.Observation, error) {
+		observeCalls++
+		return makeRouterObs(0, "unexpected"), nil
+	}
+	res, err = a.RunTask(context.Background(), TaskRunRequest{
+		Tenant:   "north",
+		Task:     query,
+		Inputs:   balanceInputs(),
+		PID:      0,
+		Provider: DiscoveryProviderFixture,
+	})
+	if err != nil || res.Route != RouteDiscoveryMiss || observeCalls != 0 {
+		t.Fatalf("expected 0 observe calls for PID 0 with no active session, res=%+v err=%v observeCalls=%d", res, err, observeCalls)
+	}
+}

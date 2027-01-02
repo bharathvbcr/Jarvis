@@ -83,9 +83,10 @@ type App struct {
 	publishMu      sync.Mutex // serializes revision allocation
 	tasks          taskRegistry
 	background     backgroundWork
-	// The two hooks stand in for a real run in tests.
+	// The hooks stand in for a real run or routing observation probe in tests.
 	routerReplayHook      func(context.Context, StartRequest) (RunView, error)
 	routerDiscoveryHook   func(context.Context, DiscoveryRequest) (RunView, error)
+	routerObserveHook     func(context.Context, TaskRunRequest) (*computer.Observation, error)
 	onQualificationNeeded func(catalog.Entry)
 	voice                 voiceState
 	instantRepeat         instant.RepeatState // the last scroll of the fast path, for "again"
