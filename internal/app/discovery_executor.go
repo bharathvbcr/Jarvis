@@ -61,30 +61,33 @@ type discoveryExecutor struct {
 	publish func(ctx context.Context, c workflow.Capability, last computer.RunResult) ([]byte, error)
 	// hints are the approved capabilities this discovery may search, and find
 	// looks one of them up again just before it runs.
-	hints     []catalogRouteMatch
-	find      func(id, revision string) (catalogRouteMatch, error)
-	splitter  *splitDecider
-	repeat    *instant.RepeatState // the App's, so "again" can name an earlier run's scroll
-	frameGate *lumaFrameGate
-	wakeup    *AXWakeup
-	axPushed  bool
+	hints       []catalogRouteMatch
+	find        func(id, revision string) (catalogRouteMatch, error)
+	loadHints   func(matched catalogRouteMatch) (*computer.RuntimeHints, error)
+	recordHints func(matched catalogRouteMatch, update HintUpdate)
+	splitter    *splitDecider
+	repeat      *instant.RepeatState // the App's, so "again" can name an earlier run's scroll
+	frameGate   *lumaFrameGate
+	wakeup      *AXWakeup
+	axPushed    bool
 
 	// mu serializes tool execution; it is held while a step waits for a human.
-	mu        sync.Mutex
-	targets   map[string]workflow.Selector
-	steps     []workflow.Step
-	actions   int
-	committed int
-	published bool
-	planned   bool // a dry run has written its plan
-	overlays  int
-	first     *computer.Observation // the screen before anything was done
-	last      *computer.Observation
-	readbacks []ReadbackVerdict
-	watch     *actionWatch          // what the latest program's records say
-	shown     *computer.Observation // the latest capture given to the model
-	result    computer.RunResult
-	stopErr   error
+	mu           sync.Mutex
+	targets      map[string]workflow.Selector
+	steps        []workflow.Step
+	actions      int
+	committed    int
+	published    bool
+	planned      bool // a dry run has written its plan
+	overlays     int
+	first        *computer.Observation // the screen before anything was done
+	last         *computer.Observation
+	readbacks    []ReadbackVerdict
+	watch        *actionWatch          // what the latest program's records say
+	lastLearning runLearning           // target rungs and native paths from the latest program
+	shown        *computer.Observation // the latest capture given to the model
+	result       computer.RunResult
+	stopErr      error
 }
 
 // discoveryToolResult is one executed tool plus what a caller streaming several
@@ -175,24 +178,6 @@ func (x *discoveryExecutor) runStep(ctx context.Context, args discoveryStepArgs)
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	return x.plan(ctx, []discoveryStepArgs{args})
-}
-
-// runApproved runs a whole approved capability that the catalog router matched
-// to the task, in place of a discovery. Nothing of it is kept for publishing.
-func (x *discoveryExecutor) runApproved(ctx context.Context, program *workflow.Program) (computer.RunResult, error) {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	capability := program.Capability()
-	x.spend(len(capability.Steps))
-	o, err := x.runProgram(ctx, program, capability)
-	if err != nil {
-		return x.result, err
-	}
-	x.last = o
-	if _, err := x.checkReadbacks(capability.Steps, capability.Targets); err != nil {
-		return x.result, err
-	}
-	return x.result, x.proveDone(ctx, capability.Steps, capability.Targets)
 }
 
 // checkReadbacks journals what the broker read back after the latest program's
@@ -350,20 +335,24 @@ func (x *discoveryExecutor) spend(actions int) {
 
 // runProgram runs one compiled program. The step's failure ends the discovery,
 // so stopErr is set; a program refused before it started leaves it unset.
-func (x *discoveryExecutor) runProgram(ctx context.Context, program *workflow.Program, capability workflow.Capability) (*computer.Observation, error) {
+func (x *discoveryExecutor) runProgram(ctx context.Context, program *workflow.Program, capability workflow.Capability, hints *computer.RuntimeHints) (*computer.Observation, error) {
 	watch := newActionWatch(x.session.RunID)
 	x.watch = watch
+	var learned runLearning
 	record := x.record
 	obs, result, err := executeDiscoveryProgram(ctx, planRunEnv{
-		Binding:    x.binding,
-		Unattended: x.unattended,
-		Mode:       x.mode,
-		Desktop:    x.desktop,
-		Session:    &x.session,
-		Privacy:    x.privacy,
-		Inputs:     x.inputs,
+		Binding:           x.binding,
+		Unattended:        x.unattended,
+		Mode:              x.mode,
+		Desktop:           x.desktop,
+		Session:           &x.session,
+		Privacy:           x.privacy,
+		Inputs:            x.inputs,
+		Hints:             hints,
+		ReadOnlyAllowlist: x.binding.Policy.readOnlyAllowlist(),
 		OnRecord: func(r computer.Record) error {
 			watch.note(r)
+			learned.observe(r)
 			return record(r)
 		},
 		Recorder: x.recorder,
@@ -371,6 +360,7 @@ func (x *discoveryExecutor) runProgram(ctx context.Context, program *workflow.Pr
 		Cancel:   x.cancel,
 		Gen:      uint64(x.actions),
 	}, program, capability)
+	x.lastLearning = learned
 	started := result.State.Phase != ""
 	if started {
 		x.committed++
@@ -436,7 +426,7 @@ func (x *discoveryExecutor) runCompiled(ctx context.Context, compiled compiledDi
 		before = AXElementFingerprint(x.last.Nodes)
 	}
 	ran, marks := compiled.Steps, x.clocks.take()
-	o, err := x.runProgram(ctx, compiled.Program, compiled.Capability)
+	o, err := x.runProgram(ctx, compiled.Program, compiled.Capability, compiled.Hints)
 	if err != nil {
 		out := toolError("%s", err)
 		out.lost = x.sentSteps(ran)
@@ -534,8 +524,27 @@ func (x *discoveryExecutor) invoke(ctx context.Context, args capabilityInvokeArg
 		}
 		return held
 	}
+	if x.loadHints != nil {
+		loaded, err := x.loadHints(matched)
+		if err != nil {
+			msg := x.clean(err.Error())
+			x.stopErr = errors.New(msg)
+			if x.cancel != nil {
+				x.cancel()
+			}
+			return toolError("%s", msg)
+		}
+		reused.Hints = remapRuntimeHints(loaded, reused.ReusePrefix)
+	}
 	x.spend(reused.ActionCount)
-	return x.runCompiled(ctx, reused)
+	out := x.runCompiled(ctx, reused)
+	if !out.IsError && (x.mode == "" || x.mode.AllowsInput()) && x.recordHints != nil {
+		update := stripReusePrefixUpdate(x.lastLearning, reused.ReusePrefix)
+		if len(update.Rungs) > 0 || len(update.NativePaths) > 0 {
+			x.recordHints(matched, update)
+		}
+	}
+	return out
 }
 
 func (x *discoveryExecutor) reconcile(ctx context.Context, state workflow.State) error {
