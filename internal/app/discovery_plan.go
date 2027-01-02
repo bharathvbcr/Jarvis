@@ -23,6 +23,8 @@ type compiledDiscoveryPlan struct {
 	Steps        []workflow.Step
 	ConcludeOnly bool
 	ActionCount  int
+	ReusePrefix  string
+	Hints        *computer.RuntimeHints
 }
 
 // compileDiscoveryPlan compiles one or more typed discovery steps into a single
@@ -157,18 +159,20 @@ func appendCheckpoint(steps []workflow.Step, targets map[string]workflow.Selecto
 type planRunEnv struct {
 	// Binding and Unattended are what validateProgram checks every program
 	// against, wherever it came from.
-	Binding    tenantBinding
-	Unattended bool
-	Mode       computer.SessionMode
-	Desktop    computer.Desktop
-	Session    *computer.Session
-	Privacy    computer.PrivacyPolicy
-	Inputs     map[string]workflow.Value
-	OnRecord   func(computer.Record) error
-	Recorder   *Recorder
-	Entry      *runEntry
-	Cancel     context.CancelFunc
-	Gen        uint64
+	Binding           tenantBinding
+	Unattended        bool
+	Mode              computer.SessionMode
+	Desktop           computer.Desktop
+	Session           *computer.Session
+	Privacy           computer.PrivacyPolicy
+	Inputs            map[string]workflow.Value
+	Hints             *computer.RuntimeHints
+	ReadOnlyAllowlist []computer.Selector
+	OnRecord          func(computer.Record) error
+	Recorder          *Recorder
+	Entry             *runEntry
+	Cancel            context.CancelFunc
+	Gen               uint64
 }
 
 // executeDiscoveryProgram executes a compiled workflow.Program in a single
@@ -190,13 +194,15 @@ func executeDiscoveryProgram(
 		}
 	}
 	run, err := computer.StartRun(ctx, computer.RunOptions{
-		Program:  program,
-		Inputs:   env.Inputs,
-		Desktop:  env.Desktop,
-		Session:  *env.Session,
-		Mode:     env.Mode,
-		Privacy:  env.Privacy,
-		OnRecord: env.OnRecord,
+		Program:           program,
+		Inputs:            env.Inputs,
+		Desktop:           env.Desktop,
+		Session:           *env.Session,
+		Mode:              env.Mode,
+		Privacy:           env.Privacy,
+		Hints:             env.Hints,
+		ReadOnlyAllowlist: env.ReadOnlyAllowlist,
+		OnRecord:          env.OnRecord,
 	})
 	if err != nil {
 		return nil, computer.RunResult{}, err

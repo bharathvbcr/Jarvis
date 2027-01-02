@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
@@ -51,6 +52,9 @@ type catalogRouteResult struct {
 	// capability strictly matches the tenant application, input parameters,
 	// and task intent.
 	Exact *catalogRouteMatch
+	// Plans holds the ranked execution tiers computed at admission for a live
+	// Exact match.
+	Plans []tierPlan
 	// Hints contains all approved, human-promoted capabilities for the active
 	// tenant application whose parameters are satisfied by the supplied inputs.
 	Hints []catalogRouteMatch
@@ -156,8 +160,8 @@ func (a *App) routeDiscoveryCatalog(binding tenantBinding, task string, inputs m
 	for _, m := range matches {
 		cap := m.Program.Capability()
 		// A capability that changes anything needs a person to name it, not a
-		// sentence that seems to. One with tiers or host steps is for jarvis run.
-		if !catalogParametersMatchStrict(cap.Parameters, inputs) || !isReadOnlyCapability(cap) || !desktopOnly(cap) {
+		// sentence that seems to.
+		if !catalogParametersMatchStrict(cap.Parameters, inputs) || !isReadOnlyCapability(cap) {
 			continue
 		}
 		if catalogTaskMatchesStrict(task, cap) {
@@ -218,7 +222,7 @@ func reuseCatalogSteps(capability workflow.Capability, startAction int) (compile
 		return compiledDiscoveryPlan{}, fmt.Errorf("%d action limit reached", discoveryMaxActions)
 	}
 	prefix := fmt.Sprintf("reuse_%02d_", startAction+1)
-	reused := compiledDiscoveryPlan{Targets: map[string]workflow.Selector{}, ActionCount: len(steps)}
+	reused := compiledDiscoveryPlan{Targets: map[string]workflow.Selector{}, ActionCount: len(steps), ReusePrefix: prefix}
 	for i, step := range steps {
 		next := ""
 		if i+1 < len(steps) {
@@ -412,4 +416,61 @@ func concludesInSuccess(c workflow.Capability) bool {
 		}
 	}
 	return false
+}
+
+// remapRuntimeHints copies hints for a reused capability whose target names
+// carry prefix (e.g. "reuse_01_"). StartupSettleMillis is cleared because the
+// target window is already open during mid-discovery capability_invoke.
+func remapRuntimeHints(hints *computer.RuntimeHints, prefix string) *computer.RuntimeHints {
+	if hints == nil {
+		return nil
+	}
+	out := &computer.RuntimeHints{
+		MemoryDigest:      hints.MemoryDigest,
+		TargetOrder:       make(map[string][]int, len(hints.TargetOrder)),
+		FallbackSelectors: make(map[string][]workflow.Selector, len(hints.FallbackSelectors)),
+		AutoRecoveries:    slices.Clone(hints.AutoRecoveries),
+	}
+	for name, order := range hints.TargetOrder {
+		out.TargetOrder[prefix+name] = slices.Clone(order)
+	}
+	for name, selectors := range hints.FallbackSelectors {
+		cloned := make([]workflow.Selector, len(selectors))
+		for i, sel := range selectors {
+			cloned[i] = sel.Clone()
+		}
+		out.FallbackSelectors[prefix+name] = cloned
+	}
+	if len(out.TargetOrder) == 0 && len(out.FallbackSelectors) == 0 && len(out.AutoRecoveries) == 0 {
+		return nil
+	}
+	return out
+}
+
+// stripReusePrefixUpdate turns observations from a capability_invoke run into a
+// HintUpdate keyed by the original capability's target names. SettleMillis is
+// left 0 because the window was already open.
+func stripReusePrefixUpdate(l runLearning, prefix string) HintUpdate {
+	u := HintUpdate{Verified: true}
+	for name, rung := range l.rungs {
+		orig, ok := strings.CutPrefix(name, prefix)
+		if !ok || orig == "" {
+			continue
+		}
+		if u.Rungs == nil {
+			u.Rungs = map[string]int{}
+		}
+		u.Rungs[orig] = rung
+	}
+	for name, path := range l.paths {
+		orig, ok := strings.CutPrefix(name, prefix)
+		if !ok || orig == "" || len(path) == 0 {
+			continue
+		}
+		if u.NativePaths == nil {
+			u.NativePaths = map[string][]uint32{}
+		}
+		u.NativePaths[orig] = slices.Clone(path)
+	}
+	return u
 }

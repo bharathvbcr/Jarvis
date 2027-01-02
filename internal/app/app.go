@@ -118,6 +118,12 @@ type StartRequest struct {
 	// Tier runs only this execution tier of the capability. Empty tries them
 	// best first by what earlier runs recorded.
 	Tier string `json:"tier,omitempty"`
+
+	// discoveryTask and clean are set when executeTiers is called for a
+	// catalog-routed discovery run, so UI tiers record done-proof.json before
+	// sealing the evidence bundle.
+	discoveryTask string
+	clean         func(string) string
 }
 type AssistanceReadiness struct {
 	Eligible        bool     `json:"eligible"`
@@ -1118,6 +1124,47 @@ func (a *App) executeTier(ctx context.Context, e *runEntry, p *workflow.Program,
 			timeWorkflow()
 			recorder.file.Close()
 			return err
+		}
+	}
+	if !headless && req.discoveryTask != "" && runErr == nil && (result.State.Phase == workflow.Completed || result.State.Phase == workflow.Concluded) {
+		cap := p.Capability()
+		verdict := verifyDoneProof(doneProofInput{
+			Task:             req.discoveryTask,
+			FinalObservation: run.Observation(),
+			Steps:            cap.Steps,
+			Targets:          cap.Targets,
+		})
+		if req.clean != nil {
+			for i := range verdict.Checks {
+				verdict.Checks[i].Detail = req.clean(verdict.Checks[i].Detail)
+			}
+			for i := range verdict.Failures {
+				verdict.Failures[i] = req.clean(verdict.Failures[i])
+			}
+		}
+		if err = recorder.RecordDoneProof(verdict); err != nil {
+			timeWorkflow()
+			recorder.file.Close()
+			return err
+		}
+		view := ownedCopy(verdict)
+		e.mu.Lock()
+		e.view.DoneProof = &view
+		e.mu.Unlock()
+		if err = onRecord(computer.Record{
+			Kind:     "done_proof",
+			Stage:    "discovery_done_proof",
+			ActionID: recorder.lastActionID(),
+			Actor:    "coordinator",
+			Epoch:    session.Epoch,
+			Reason:   strings.Join(append([]string{verdict.Status}, verdict.Failures...), "; "),
+		}); err != nil {
+			timeWorkflow()
+			recorder.file.Close()
+			return err
+		}
+		if proofErr := verdict.err(); proofErr != nil {
+			runErr = proofErr
 		}
 	}
 	if err = recorder.Finish(result, run.Interventions()); err != nil {

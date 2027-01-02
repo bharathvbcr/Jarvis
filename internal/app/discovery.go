@@ -160,13 +160,25 @@ func (a *App) DiscoverWithOperator(req DiscoveryRequest, operator string) (strin
 		// Only a run that will ask the model needs its key.
 		return "", keyErr
 	}
-	ctx, e, inputs, err := a.admitRun(runAdmission{
+	admit := runAdmission{
 		phase:    "discovering",
 		timeout:  timeout,
 		inputs:   req.Inputs,
 		operator: operator,
 		mode:     req.Mode,
-	})
+	}
+	if route.Exact != nil && req.Mode.AllowsInput() {
+		plans, err := a.planTiers(route.Exact.Program, req.Tenant, "", false)
+		if err != nil {
+			return "", err
+		}
+		route.Plans = plans
+		admit.headless = !plans[0].program.HasUISteps()
+		admit.executionTier = plans[0].name
+		admit.program = plans[0].program
+		admit.programGeneration = 1
+	}
+	ctx, e, inputs, err := a.admitRun(admit)
 	if err != nil {
 		return "", err
 	}
@@ -240,6 +252,12 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		failure = err
 		return
 	}
+	scrubber := a.newScrubber()
+	llmrouter.WatchKeyEnv(scrubber, planner.KeyEnv)
+	basePrivacy := bankPrivacy(binding.Policy, req.Inputs)
+	clean = func(text string) string {
+		return redactWatched(scrubber.Clean(text), basePrivacy.Watched)
+	}
 	var recorder *Recorder
 	acts := req.Mode.AllowsInput()
 	defer func() {
@@ -247,6 +265,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 			a.rememberRun(ctx, e, binding, "discovery", recorder, failure)
 		}
 	}()
+	if route.Exact != nil && acts {
+		recorder, failure = a.discoverExactReplay(ctx, e, req, planner, binding, contract, *route.Exact, route.Plans, clean)
+		return
+	}
 	recorder, err = newDiscoveryRecorder(e.view.EvidenceDir, binding, contract, computer.Session{RunID: e.view.RunID}, a.runOperator(e))
 	if err != nil {
 		failure = err
@@ -342,9 +364,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 	e.expected, e.lock = pinned.request(e.view.EvidenceDir, digest(contract), capabilitySHA, s, s.Epoch)
 	e.mu.Unlock()
 	unattended := a.actsForAgent(a.runOperator(e))
-	scrubber := a.newScrubber()
-	llmrouter.WatchKeyEnv(scrubber, planner.KeyEnv)
-	privacy := capture.Scope(bankPrivacy(binding.Policy, req.Inputs), s)
+	privacy := capture.Scope(basePrivacy, s)
 	e.mu.Lock()
 	e.privacy = privacy
 	e.mu.Unlock()
@@ -423,6 +443,12 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		find: func(id, revision string) (catalogRouteMatch, error) {
 			return a.findApprovedCapability(binding, id, revision, unattended)
 		},
+		loadHints: func(matched catalogRouteMatch) (*computer.RuntimeHints, error) {
+			return a.runHints(e, hintKeyFor(matched.Program, matched.Binding.Profile.Tenant), matched.Program, matched.Binding.Policy, false, StartRequest{PID: 1})
+		},
+		recordHints: func(matched catalogRouteMatch, update HintUpdate) {
+			_, _ = a.hints.Record(hintKeyFor(matched.Program, matched.Binding.Profile.Tenant), matched.Program, matched.Binding.Policy, update)
+		},
 		repeat:    &a.instantRepeat,
 		frameGate: newLumaFrameGate(),
 		targets:   map[string]workflow.Selector{},
@@ -498,31 +524,6 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		if err = writeAtomic(filepath.Join(e.view.EvidenceDir, plannedCapabilityFile), route.Exact.Program.Bytes()); err != nil {
 			failure = err
 			return
-		}
-	case route.Exact != nil:
-		exact := *route.Exact
-		readOnly := isReadOnlyCapability(exact.Program.Capability())
-		if readOnly {
-			// Nobody has to be watching: a control that is gone ends the run.
-			defer stopOnDrift(e)()
-		}
-		result, err := exec.runApproved(ctx, exact.Program)
-		if err != nil && readOnly && a.rememberDrift(req, binding.Profile, e, exact.Entry) {
-			err = fmt.Errorf("replay of %s revision %s could not find one of its controls; the next discovery of this task asks the planner: %w", exact.Entry.ID, exact.Entry.Revision, err)
-		}
-		if err == nil {
-			err = verify(ctx, exact.Program, exec.session, result)
-		}
-		if err == nil {
-			err = writeAtomic(filepath.Join(e.view.EvidenceDir, "discovered-capability.json"), exact.Program.Bytes())
-		}
-		if err != nil {
-			failure = err
-		} else {
-			publishedResult = &result
-			e.mu.Lock()
-			e.view.Capability = exact.Program.Capability()
-			e.mu.Unlock()
 		}
 	default:
 		opened, err = openPlannerProvider(planner, req.Fixture, a.credentials, auth, clean)
@@ -695,6 +696,183 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 	if _, err := session.RestoreLog(log.Events()); err != nil && failure == nil {
 		failure = err
 	}
+}
+
+// discoverExactReplay delegates a live catalog-routed discovery to executeTiers
+// so it runs off_desktop, hybrid, and ui tiers with learned RuntimeHints,
+// ReadOnlyAllowlist, ScriptRunner, OffDesktop, TierHealth, and TaskStability
+// while preserving discovery-specific outputs.
+func (a *App) discoverExactReplay(
+	ctx context.Context,
+	e *runEntry,
+	req DiscoveryRequest,
+	planner PlannerConfig,
+	binding tenantBinding,
+	contract []byte,
+	admitted catalogRouteMatch,
+	plans []tierPlan,
+	clean func(string) string,
+) (*Recorder, error) {
+	ledger, err := openCampaignLedger(ctx, a.cfg.Root)
+	if err != nil {
+		return nil, err
+	}
+	if summary, ok := refreshDiscoveryBudget(ctx, ledger); ok {
+		e.mu.Lock()
+		if e.view.DiscoveryProgress != nil {
+			e.view.DiscoveryProgress.Budget = summary
+			e.view.DiscoveryProgress.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+		}
+		e.mu.Unlock()
+	}
+	unattended := a.actsForAgent(a.runOperator(e))
+	// Look the entry up again: it may have been revoked since admission.
+	exact, err := a.findApprovedCapability(binding, admitted.Entry.ID, admitted.Entry.Revision, unattended)
+	if err == nil && exact.Entry.SHA256 != admitted.Entry.SHA256 {
+		err = errors.New("catalog digest changed since admission")
+	}
+	if err == nil {
+		err = exact.Program.ValidateInputs(req.Inputs)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(plans) == 0 {
+		plans, err = a.planTiers(exact.Program, req.Tenant, "", false)
+		if err != nil {
+			return nil, err
+		}
+	}
+	readOnly := isReadOnlyCapability(exact.Program.Capability())
+	if readOnly {
+		// Nobody has to be watching: a control that is gone ends the run.
+		defer stopOnDrift(e)()
+	}
+	startReq := StartRequest{
+		Tenant:        req.Tenant,
+		Inputs:        req.Inputs,
+		PID:           req.PID,
+		Mode:          req.Mode,
+		TimeoutMS:     req.TimeoutMS,
+		discoveryTask: req.Task,
+		clean:         clean,
+	}
+	var out tierOutput
+	failure := a.executeTiers(ctx, e, plans, exact.Binding, contract, startReq, &out)
+	e.mu.Lock()
+	view := e.view
+	t := out.timings
+	e.view.Timings = &t
+	e.mu.Unlock()
+	if failure != nil {
+		view.Error = failure.Error()
+	}
+	a.recordReplayOutcome(plans[0].program, view)
+	if failure == nil {
+		if view.State.Phase != workflow.Completed && view.State.Phase != workflow.Concluded {
+			failure = fmt.Errorf("replay of %s revision %s ended %s: %s", exact.Entry.ID, exact.Entry.Revision, view.State.Phase, view.State.Reason)
+		} else if view.Report == nil || !view.Report.OK {
+			failure = errors.New("discovery verification report not ok")
+		} else if view.Report.Verdict != "passed" {
+			failure = fmt.Errorf("discovery verification %s", view.Report.Verdict)
+		}
+	}
+	if failure != nil && readOnly && a.rememberDrift(req, binding.Profile, e, exact.Entry) {
+		failure = fmt.Errorf("replay of %s revision %s could not find one of its controls; the next discovery of this task asks the planner: %w", exact.Entry.ID, exact.Entry.Revision, failure)
+	}
+	published := false
+	if failure == nil {
+		if err := writeAtomic(filepath.Join(view.EvidenceDir, "discovered-capability.json"), exact.Program.Bytes()); err != nil {
+			failure = err
+		} else {
+			published = true
+		}
+	}
+	snapshot, snapErr := ledger.Snapshot(context.WithoutCancel(ctx))
+	if snapErr != nil && failure == nil {
+		failure = snapErr
+	}
+	e.mu.Lock()
+	if p := e.view.DiscoveryProgress; p != nil {
+		p.ActiveTool = ""
+		p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+		if snapErr == nil {
+			p.Budget = discoveryBudgetSummary(snapshot)
+		}
+	}
+	e.mu.Unlock()
+	identity := discoveryIdentity(planner, plannerProvider{}, true, false)
+	outcomeBasis, acceptance := "", "caller"
+	if published {
+		outcomeBasis = "observed"
+	}
+	if req.ContractPath == "" {
+		acceptance = "default"
+	}
+	metadata := struct {
+		Role                ModelRole       `json:"role"`
+		Model               string          `json:"model"`
+		PromptRevision      string          `json:"prompt_revision"`
+		Provider            string          `json:"provider"`
+		Mode                string          `json:"mode"`
+		Live                bool            `json:"live"`
+		EvidenceClass       string          `json:"evidence_class"`
+		Published           bool            `json:"published"`
+		CatalogRouted       bool            `json:"catalog_routed,omitempty"`
+		CatalogCapabilityID string          `json:"catalog_capability_id,omitempty"`
+		OutcomeBasis        string          `json:"outcome_basis,omitempty"`
+		AcceptanceContract  string          `json:"acceptance_contract"`
+		Steps               int             `json:"model_steps"`
+		ToolCalls           int             `json:"tool_calls"`
+		Usage               llm.Usage       `json:"usage"`
+		Budget              budget.Snapshot `json:"budget"`
+		PriceRevision       string          `json:"price_revision"`
+		DeciderUsage        llm.Usage       `json:"decider_usage"`
+	}{
+		Role:                RolePlanner,
+		Model:               identity.Model,
+		PromptRevision:      DiscoveryPromptRevision,
+		Provider:            identity.Provider,
+		Mode:                string(req.Mode),
+		Live:                identity.Live,
+		EvidenceClass:       identity.EvidenceClass,
+		Published:           published,
+		CatalogRouted:       true,
+		CatalogCapabilityID: exact.Entry.ID,
+		OutcomeBasis:        outcomeBasis,
+		AcceptanceContract:  acceptance,
+		Budget:              snapshot,
+		PriceRevision:       identity.PriceRevision,
+	}
+	if err := writeJSON(filepath.Join(view.EvidenceDir, "discovery.json"), metadata); err != nil && failure == nil {
+		failure = err
+	}
+	log := session.NewLog()
+	log.SetSensitiveScrubber(clean)
+	public, publicErr := log.PublicEvents()
+	if publicErr != nil && failure == nil {
+		failure = publicErr
+	}
+	if publicErr == nil {
+		sessionArtifact := struct {
+			Provider      string          `json:"provider"`
+			Model         string          `json:"model"`
+			PriceRevision string          `json:"price_revision"`
+			Events        []session.Event `json:"events"`
+		}{
+			Provider:      identity.Provider,
+			Model:         identity.Model,
+			PriceRevision: identity.PriceRevision,
+			Events:        public,
+		}
+		if err := writeJSON(filepath.Join(view.EvidenceDir, "model-session.json"), sessionArtifact); err != nil && failure == nil {
+			failure = err
+		}
+	}
+	if err := writeJSON(filepath.Join(a.cfg.Root, ".local", "discovery", e.view.RunID, "session.json"), log.Events()); err != nil && failure == nil {
+		failure = err
+	}
+	return out.recorder, failure
 }
 
 // registerDiscoveryTools offers the executor's tools, and the line_command tool
