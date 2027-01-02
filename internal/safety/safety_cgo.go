@@ -251,6 +251,31 @@ func ReadbackCrop(ctx context.Context, req ReadbackCropRequest) (ReadbackCropRes
 	}, nil
 }
 
+// RuleCheck evaluates stateless platform-aware desktop and shell safety rules
+// (chords, held-modifier typing, menus, non-text Delete, Windows Defender
+// tampering, continuation-joined shell commands, and Jarvis self-invocation).
+func RuleCheck(ctx context.Context, req RuleCheckRequest) (RuleCheckResponse, error) {
+	cmd := req.Command
+	resp, err := call(ctx, requestEnvelope{
+		Op:       "rule_check",
+		Platform: req.Platform,
+		Command:  &cmd,
+		HeldKeys: req.HeldKeys,
+		Focused:  req.Focused,
+		Mode:     req.Mode,
+	})
+	if err != nil {
+		return RuleCheckResponse{Action: "deny", Reason: err.Error()}, err
+	}
+	if resp.Kind != "rule_check" || resp.Action == "" {
+		return RuleCheckResponse{Action: "deny", Reason: "unexpected response"}, fmt.Errorf("jarvis.safety: response kind %q carries no rule verdict", resp.Kind)
+	}
+	return RuleCheckResponse{
+		Action: resp.Action,
+		Reason: resp.Reason,
+	}, nil
+}
+
 // SelfTest exercises the jarvis.safety Gusset component opcode end-to-end:
 // fail-closed deny scanning, grapheme chunking, pre-encode privacy planning
 // and pixel blackout, and non-panicking readback error handling.
@@ -345,6 +370,18 @@ func SelfTest(ctx context.Context) error {
 	})
 	if err == nil {
 		return errors.New("readback_crop unexpectedly accepted truncated staging buffer")
+	}
+
+	// 6. Stateless rule engine enforces destructive chords and continuations.
+	ruleResp, err := RuleCheck(ctx, RuleCheckRequest{
+		Platform: "macos",
+		Command:  RuleCommand{Verb: "press", Keys: []string{"cmd", "q"}},
+	})
+	if err != nil {
+		return fmt.Errorf("rule_check: %w", err)
+	}
+	if ruleResp.Action != "confirm" {
+		return fmt.Errorf("rule_check cmd+q = %q, want confirm", ruleResp.Action)
 	}
 	return nil
 }

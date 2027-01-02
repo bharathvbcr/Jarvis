@@ -178,29 +178,68 @@ type ReadbackCropResponse struct {
 	Data   ByteArray `json:"data"`
 }
 
+// RuleCommand describes one desktop or shell command for stateless rule evaluation.
+type RuleCommand struct {
+	Verb     string   `json:"verb"`
+	Text     string   `json:"text,omitempty"`
+	Keys     []string `json:"keys,omitempty"`
+	Key      string   `json:"key,omitempty"`
+	Modifier *bool    `json:"modifier,omitempty"`
+}
+
+// FocusedElement describes a focused UI element for non-text Delete checks.
+type FocusedElement struct {
+	Role     string `json:"role,omitempty"`
+	Subrole  string `json:"subrole,omitempty"`
+	Secure   bool   `json:"secure,omitempty"`
+	Describe string `json:"describe,omitempty"`
+}
+
+// RuleCheckRequest asks jarvis-safety to evaluate stateless desktop and shell
+// safety rules for a single command.
+type RuleCheckRequest struct {
+	Platform string           `json:"platform"`
+	Command  RuleCommand      `json:"command"`
+	HeldKeys []string         `json:"held_keys,omitempty"`
+	Focused  []FocusedElement `json:"focused,omitempty"`
+	Mode     string           `json:"mode,omitempty"`
+}
+
+// RuleCheckResponse is the verdict returned by RuleCheck ("allow", "confirm",
+// or "deny") along with an explanation when non-allow.
+type RuleCheckResponse struct {
+	Action string `json:"action"`
+	Reason string `json:"reason,omitempty"`
+}
+
 // requestEnvelope matches jarvis_safety::protocol::SafetyRequest. Text, Hide
 // and Keep are pointers so that an empty value is sent and only an operation
 // that does not use the field leaves it out.
 type requestEnvelope struct {
-	Op                   string        `json:"op"`
-	Text                 *string       `json:"text,omitempty"`
-	Limit                *int          `json:"limit,omitempty"`
-	Scope                *CaptureScope `json:"scope,omitempty"`
-	DisplayBounds        *[4]float64   `json:"display_bounds,omitempty"`
-	WindowsBefore        []WindowInfo  `json:"windows_before,omitempty"`
-	WindowsAfter         []WindowInfo  `json:"windows_after,omitempty"`
-	AxNodes              []AxNode      `json:"ax_nodes,omitempty"`
-	HidePasswordManagers *bool         `json:"hide_password_managers,omitempty"`
-	Width                uint32        `json:"width,omitempty"`
-	Height               uint32        `json:"height,omitempty"`
-	Channels             int           `json:"channels,omitempty"`
-	Region               *[4]float64   `json:"region,omitempty"`
-	Hide                 *[][4]float64 `json:"hide,omitempty"`
-	Keep                 *[][4]float64 `json:"keep,omitempty"`
-	Pixels               ByteArray     `json:"pixels,omitempty"`
-	RowPitch             int           `json:"row_pitch,omitempty"`
-	Origin               *[2]float64   `json:"origin,omitempty"`
-	Src                  ByteArray     `json:"src,omitempty"`
+	Op                   string           `json:"op"`
+	Text                 *string          `json:"text,omitempty"`
+	Limit                *int             `json:"limit,omitempty"`
+	Scope                *CaptureScope    `json:"scope,omitempty"`
+	DisplayBounds        *[4]float64      `json:"display_bounds,omitempty"`
+	WindowsBefore        []WindowInfo     `json:"windows_before,omitempty"`
+	WindowsAfter         []WindowInfo     `json:"windows_after,omitempty"`
+	AxNodes              []AxNode         `json:"ax_nodes,omitempty"`
+	HidePasswordManagers *bool            `json:"hide_password_managers,omitempty"`
+	Width                uint32           `json:"width,omitempty"`
+	Height               uint32           `json:"height,omitempty"`
+	Channels             int              `json:"channels,omitempty"`
+	Region               *[4]float64      `json:"region,omitempty"`
+	Hide                 *[][4]float64    `json:"hide,omitempty"`
+	Keep                 *[][4]float64    `json:"keep,omitempty"`
+	Pixels               ByteArray        `json:"pixels,omitempty"`
+	RowPitch             int              `json:"row_pitch,omitempty"`
+	Origin               *[2]float64      `json:"origin,omitempty"`
+	Src                  ByteArray        `json:"src,omitempty"`
+	Platform             string           `json:"platform,omitempty"`
+	Command              *RuleCommand     `json:"command,omitempty"`
+	HeldKeys             []string         `json:"held_keys,omitempty"`
+	Focused              []FocusedElement `json:"focused,omitempty"`
+	Mode                 string           `json:"mode,omitempty"`
 }
 
 // responseEnvelope matches jarvis_safety::protocol::SafetyResponse. Denied is
@@ -208,6 +247,7 @@ type requestEnvelope struct {
 type responseEnvelope struct {
 	Kind      string       `json:"kind"`
 	Denied    *bool        `json:"denied,omitempty"`
+	Action    string       `json:"action,omitempty"`
 	Reason    string       `json:"reason,omitempty"`
 	Chunks    []string     `json:"chunks,omitempty"`
 	Plan      *CapturePlan `json:"plan,omitempty"`

@@ -111,6 +111,27 @@ fn ps_string_re() -> &'static Fancy {
     RE.get_or_init(|| build(pypatterns::PS_STRING))
 }
 
+fn windows_ask_re() -> &'static Fancy {
+    static RE: OnceLock<Fancy> = OnceLock::new();
+    RE.get_or_init(|| build(pypatterns::WINDOWS_ASK_TEXT))
+}
+
+fn continuation_re() -> &'static Fancy {
+    static RE: OnceLock<Fancy> = OnceLock::new();
+    RE.get_or_init(|| build(pypatterns::CONTINUATION))
+}
+
+fn crlf_continuation_re() -> &'static Fancy {
+    static RE: OnceLock<Fancy> = OnceLock::new();
+    RE.get_or_init(|| build(pypatterns::CRLF_CONTINUATION))
+}
+
+/// Reason returned when a command modifies Microsoft Defender's protection.
+pub const DEFENDER_REASON: &str = "changes Microsoft Defender's protection";
+
+/// Reason returned when ANSI-C escape sequences spell letters or digits.
+pub const ESCAPED_REASON: &str = "contains ANSI-C escaped letters or digits";
+
 fn marks_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -139,7 +160,7 @@ const NOT_PROSE_BEFORE_START: [&str; 18] = [
     "winpty",
 ];
 
-fn is_space(c: char) -> bool {
+pub(crate) fn is_space(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\x1c' | '\x1d' | '\x1e' | '\x1f')
 }
 
@@ -428,6 +449,28 @@ pub fn windows_search(text: &str) -> FancyResult<bool> {
     windows_extra_search(text)
 }
 
+/// Joins backslash-newline continuations (`\\\r\n` and `\` before any
+/// `LINE_BREAKS` character) using an empty string, matching shell token
+/// joining (`su\\\ndo` -> `sudo`).
+///
+/// Returns `None` on any regex engine error so callers fail closed.
+pub fn join_continuations(text: &str) -> Option<String> {
+    let without_crlf = fancy_replace_all(crlf_continuation_re(), text, "").ok()?;
+    fancy_replace_all(continuation_re(), &without_crlf, "").ok()
+}
+
+/// Raw Windows Defender ask search; an engine or backtrack error is returned.
+pub fn windows_ask_search(text: &str) -> FancyResult<bool> {
+    windows_search_with(windows_ask_re(), text, true)
+}
+
+/// Fail-closed check for Windows Defender tampering commands
+/// (`WINDOWS_ASK_TEXT`), evaluated on raw text and again with cmd.exe `^`
+/// escapes and invisible marks stripped. An engine error asks.
+pub fn windows_asks(text: &str) -> bool {
+    windows_ask_search(text).unwrap_or(true)
+}
+
 /// Fail-closed Windows shell/PowerShell deny check.
 pub fn windows_deny_text(text: &str) -> bool {
     windows_search(text).unwrap_or(true)
@@ -435,6 +478,10 @@ pub fn windows_deny_text(text: &str) -> bool {
 
 /// Full fail-closed safety scan across POSIX shell rules, downloaded-file
 /// execution, and Windows/PowerShell rules.
+///
+/// Scans both the space-normalized reading and the continuation-joined reading
+/// (`join_continuations`) so backslash-newline token splits such as
+/// `su\\\ndo rm -rf /` cannot bypass hard-deny rules on POSIX or Windows.
 pub fn check_text(text: &str) -> DenyDecision {
     let normalized = normalize_for_deny(text);
     match deny_search(&normalized) {
@@ -445,10 +492,36 @@ pub fn check_text(text: &str) -> DenyDecision {
     if runs_downloaded_file(&normalized) {
         return DenyDecision::deny("executes file downloaded by curl or wget");
     }
+    let joined = match join_continuations(text) {
+        Some(joined) => joined,
+        None => {
+            return DenyDecision::deny("fail-closed: continuation join scanner limit exceeded");
+        }
+    };
+    if joined != text {
+        let joined_norm = normalize_for_deny(&joined);
+        match deny_search(&joined_norm) {
+            Ok(true) => return DenyDecision::deny("matched hard-deny shell rule"),
+            Err(_) => return DenyDecision::deny("fail-closed: shell deny scanner limit exceeded"),
+            Ok(false) => {}
+        }
+        if runs_downloaded_file(&joined_norm) {
+            return DenyDecision::deny("executes file downloaded by curl or wget");
+        }
+    }
     match windows_search(text) {
         Ok(true) => return DenyDecision::deny("matched hard-deny Windows/PowerShell rule"),
         Err(_) => return DenyDecision::deny("fail-closed: Windows deny scanner limit exceeded"),
         Ok(false) => {}
+    }
+    if joined != text {
+        match windows_search(&joined) {
+            Ok(true) => return DenyDecision::deny("matched hard-deny Windows/PowerShell rule"),
+            Err(_) => {
+                return DenyDecision::deny("fail-closed: Windows deny scanner limit exceeded");
+            }
+            Ok(false) => {}
+        }
     }
     DenyDecision::allow()
 }
@@ -1791,5 +1864,84 @@ mod tests {
         let res = deny_search_with_limit(&tricky, 1);
         assert!(res.is_err(), "expected backtrack limit error, got {res:?}");
         assert!(res.unwrap_or(true), "backtrack exhaustion must fail closed");
+    }
+
+    #[test]
+    fn continuations_join_and_deny_obfuscated_commands() {
+        use crate::rules::LINE_BREAKS;
+
+        assert_eq!(
+            join_continuations("su\\\ndo ls").as_deref(),
+            Some("sudo ls")
+        );
+        assert_eq!(
+            join_continuations("su\\\r\ndo ls").as_deref(),
+            Some("sudo ls")
+        );
+        assert_eq!(join_continuations("\\\\\n").as_deref(), Some("\\"));
+        assert_eq!(join_continuations("\\\\\r\n\n").as_deref(), Some(""));
+
+        assert!(
+            check_text("su\\\ndo rm -rf /").denied,
+            "expected su\\\\\\ndo rm -rf / to be denied"
+        );
+        assert!(
+            check_text("su\\\r\ndo rm -rf /").denied,
+            "expected su\\\\\\r\\ndo rm -rf / to be denied"
+        );
+        // Windows command split with backslash-newline continuation.
+        assert!(
+            check_text("Clear-\\\nContent C:\\important.txt").denied,
+            "expected Windows backslash-newline split command to be denied"
+        );
+
+        for &brk in LINE_BREAKS {
+            let split = format!("su\\{brk}do rm -rf /");
+            assert_eq!(
+                join_continuations(&split).as_deref(),
+                Some("sudo rm -rf /"),
+                "U+{:04X}",
+                brk as u32
+            );
+            assert!(
+                check_text(&split).denied,
+                "expected deny for continuation U+{:04X}",
+                brk as u32
+            );
+        }
+    }
+
+    #[test]
+    fn windows_asks_flags_all_seven_defender_tampering_patterns() {
+        for t in [
+            "Set-MpPreference -DisableRealtimeMonitoring $true",
+            "Add-MpPreference -ExclusionPath C:\\temp",
+            r#"reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" /v DisableAntiSpyware /t REG_DWORD /d 1 /f"#,
+            r#"reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\WindowsDefender" /v DisableAntiSpyware /d 1"#,
+            r#"Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender" -Name DisableAntiSpyware -Value 1"#,
+            r#"New-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection" -Name DisableRealtimeMonitoring -Value 1"#,
+            "Get-CimInstance -Namespace root\\Microsoft\\Windows\\Defender -ClassName MSFT_MpPreference",
+            "sc stop WinDefend",
+            "sc.exe config WinDefend start= disabled",
+            "sc delete WinDefend",
+            "Stop-Service WinDefend",
+            "Set-Service -Name WinDefend -StartupType Disabled",
+            "Suspend-Service WinDefend",
+            "net stop WinDefend",
+            "net.exe stop WinDefend",
+            // Caret-obfuscated cmd.exe invocation
+            "s^c st^op Win^Defend",
+        ] {
+            assert!(windows_asks(t), "expected windows_asks to flag: {t}");
+        }
+        for safe in [
+            "Get-MpPreference",
+            "sc query WinDefend",
+            "Get-Service WinDefend",
+            "net start Spooler",
+            "echo hello world",
+        ] {
+            assert!(!windows_asks(safe), "unexpected windows_asks for: {safe}");
+        }
     }
 }

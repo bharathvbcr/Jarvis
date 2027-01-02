@@ -14,6 +14,7 @@ use crate::privacy::{
     AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo, black_out, plan_capture,
     visible_parts, visible_password_manager_rects,
 };
+use crate::rules::{Command, Focused, Platform, Verdict, evaluate};
 use crate::typing::{TYPE_CHUNK, type_chunks};
 
 /// Request envelope dispatched over the `jarvis.safety` Gusset opcode.
@@ -63,6 +64,17 @@ pub enum SafetyRequest {
         origin: [f64; 2],
         region: [f64; 4],
         src: Vec<u8>,
+    },
+    /// Stateless platform-aware desktop and shell rule evaluation.
+    RuleCheck {
+        platform: Platform,
+        command: Command,
+        #[serde(default)]
+        held_keys: Vec<String>,
+        #[serde(default)]
+        focused: Vec<Focused>,
+        #[serde(default)]
+        mode: Option<String>,
     },
 }
 
@@ -118,6 +130,7 @@ pub enum SafetyResponse {
         height: u32,
         data: Vec<u8>,
     },
+    RuleCheck(Verdict),
 }
 
 /// Dispatches a serialized [`SafetyRequest`] and returns serialized [`SafetyResponse`] bytes.
@@ -219,6 +232,15 @@ pub fn handle(req: SafetyRequest) -> Result<SafetyResponse, String> {
                 data: cropped.data,
             })
         }
+        SafetyRequest::RuleCheck {
+            platform,
+            command,
+            held_keys,
+            focused,
+            mode,
+        } => Ok(SafetyResponse::RuleCheck(evaluate(
+            platform, &command, &held_keys, &focused, mode,
+        ))),
     }
 }
 
@@ -340,5 +362,51 @@ mod tests {
         };
         assert!(handle(request([1.0, 1.0, 2.0, 2.0])).is_ok());
         assert!(handle(request([f64::NAN, 1.0, 2.0, 2.0])).is_err());
+    }
+
+    #[test]
+    fn dispatch_round_trips_rule_check() {
+        use crate::rules::Action;
+
+        let req = serde_json::to_vec(&SafetyRequest::RuleCheck {
+            platform: Platform::Macos,
+            command: Command {
+                verb: "type".into(),
+                text: Some("su\\\ndo rm -rf /".into()),
+                ..Command::default()
+            },
+            held_keys: vec![],
+            focused: vec![],
+            mode: None,
+        })
+        .unwrap();
+        let raw = dispatch(&req).unwrap();
+        let resp: SafetyResponse = serde_json::from_slice(&raw).unwrap();
+        match resp {
+            SafetyResponse::RuleCheck(v) => assert_eq!(v.action, Action::Deny),
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let req = serde_json::to_vec(&SafetyRequest::RuleCheck {
+            platform: Platform::Macos,
+            command: Command {
+                verb: "type".into(),
+                text: Some("q".into()),
+                ..Command::default()
+            },
+            held_keys: vec!["cmd".into()],
+            focused: vec![],
+            mode: None,
+        })
+        .unwrap();
+        let raw = dispatch(&req).unwrap();
+        let resp: SafetyResponse = serde_json::from_slice(&raw).unwrap();
+        match resp {
+            SafetyResponse::RuleCheck(v) => {
+                assert_eq!(v.action, Action::Confirm);
+                assert!(v.reason.contains("quits or closes"), "{v:?}");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
     }
 }

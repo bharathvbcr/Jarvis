@@ -41,6 +41,11 @@ func ReadbackCrop(_ context.Context, _ ReadbackCropRequest) (ReadbackCropRespons
 	return ReadbackCropResponse{}, ErrNotLinked
 }
 
+// RuleCheck fails closed with ErrNotLinked when CGO_ENABLED=0 omits the engine.
+func RuleCheck(_ context.Context, _ RuleCheckRequest) (RuleCheckResponse, error) {
+	return RuleCheckResponse{Action: "deny", Reason: ErrNotLinked.Error()}, ErrNotLinked
+}
+
 // SelfTest returns ErrNotLinked when CGO_ENABLED=0 omits the engine.
 func SelfTest(_ context.Context) error {
 	return ErrNotLinked
