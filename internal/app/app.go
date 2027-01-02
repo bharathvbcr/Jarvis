@@ -47,6 +47,9 @@ type Config struct {
 	// configuration. When nil, App loads .local/model-profile.json or falls back
 	// to DefaultModelProfile().
 	ModelProfile *ModelProfile
+	// CampaignBudgetCapNanoUSD optionally tightens the campaign ledger soft cap
+	// below CampaignLedgerSoftCap for this host instance (0 uses the default).
+	CampaignBudgetCapNanoUSD int64
 }
 
 // maxRetainedRuns bounds the runs a host remembers. A new run evicts the
@@ -398,6 +401,9 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	cfg.Root = root
 	if err := validOperator(cfg.Operator); err != nil {
 		return nil, err
+	}
+	if cfg.CampaignBudgetCapNanoUSD < 0 || cfg.CampaignBudgetCapNanoUSD > CampaignLedgerSoftCap {
+		return nil, fmt.Errorf("campaign_budget_cap_nano_usd must be between 0 and %d", CampaignLedgerSoftCap)
 	}
 	suffix := ""
 	if runtime.GOOS == "windows" {

@@ -291,7 +291,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		}
 	}()
 	record := a.discoverySink(recorder, e)
-	ledger, err := openCampaignLedger(ctx, a.cfg.Root)
+	ledger, err := a.openCampaignLedger(ctx)
 	if err != nil {
 		failure = err
 		return
@@ -626,6 +626,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		Usage               llm.Usage       `json:"usage"`
 		Budget              budget.Snapshot `json:"budget"`
 		PriceRevision       string          `json:"price_revision"`
+		PromptCacheKey      string          `json:"prompt_cache_key,omitempty"`
 
 		StreamRetries  int                  `json:"stream_retries,omitempty"`
 		DoneModel      string               `json:"done_model,omitempty"`
@@ -654,6 +655,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		Usage:               outcome.Usage,
 		Budget:              snapshot,
 		PriceRevision:       identity.PriceRevision,
+		PromptCacheKey:      discoveryPromptCacheKey(e.view.RunID),
 		StreamRetries:       countStreamRetries(log.Events()),
 		DeciderUsage:        exec.splitter.usage(),
 		SplitDecider:        exec.splitter.snapshot(),

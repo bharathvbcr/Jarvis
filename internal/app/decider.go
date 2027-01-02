@@ -741,7 +741,7 @@ func (a *App) buildDeciderBackend(ctx context.Context, cfg DeciderBackendConfig,
 	}
 	var auth budget.Authorizer
 	if !llmrouter.PriceOf(norm.target()).ZeroCost {
-		campaign, err := openCampaignLedger(ctx, a.cfg.Root)
+		campaign, err := a.openCampaignLedger(ctx)
 		if err != nil {
 			return nil, err
 		}

@@ -288,7 +288,7 @@ func (a *App) connectVoice(ctx context.Context, req VoiceStartRequest) (voice.Li
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve gemini credential: %w", err)
 	}
-	ledger, err := openCampaignLedger(ctx, a.cfg.Root)
+	ledger, err := a.openCampaignLedger(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open campaign ledger: %w", err)
 	}

@@ -14,11 +14,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/qualifybridge"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
@@ -136,27 +138,104 @@ type stageOutcome struct {
 	IncompleteReason string `json:"incomplete_reason,omitempty"`
 }
 
+type campaignBudgetSettlement struct {
+	PriceRevision               string `json:"price_revision"`
+	SoftCapNanoUSD              int64  `json:"soft_cap_nano_usd"`
+	SoftCapUSD                  string `json:"soft_cap_usd"`
+	BeforeSpentNanoUSD          int64  `json:"before_spent_nano_usd"`
+	AfterSpentNanoUSD           int64  `json:"after_spent_nano_usd"`
+	DeltaSpentNanoUSD           int64  `json:"delta_spent_nano_usd"`
+	BeforeCommittedNanoUSD      int64  `json:"before_committed_nano_usd"`
+	AfterCommittedNanoUSD       int64  `json:"after_committed_nano_usd"`
+	DeltaCommittedNanoUSD       int64  `json:"delta_committed_nano_usd"`
+	BeforeSettledAttempts       int64  `json:"before_settled_attempts"`
+	AfterSettledAttempts        int64  `json:"after_settled_attempts"`
+	BeforeRetainedAttempts      int64  `json:"before_retained_attempts"`
+	AfterRetainedAttempts       int64  `json:"after_retained_attempts"`
+	PricePolicyInputNanoUSD     int64  `json:"price_policy_input_nano_usd"`
+	PricePolicyOutputNanoUSD    int64  `json:"price_policy_output_nano_usd"`
+	PricePolicyCacheReadNanoUSD int64  `json:"price_policy_cache_read_nano_usd"`
+}
+
+func summarizeBudgetSettlement(before, after app.CampaignBudget) *campaignBudgetSettlement {
+	prices := app.CampaignLedgerPrices()
+	priceRev := after.PriceRevision
+	if priceRev == "" {
+		priceRev = before.PriceRevision
+	}
+	if priceRev == "" {
+		priceRev = app.CampaignPriceRevision
+	}
+	softCap := after.SoftCapNanoUSD
+	softCapUSD := after.SoftCapUSD
+	if softCap == 0 {
+		softCap = before.SoftCapNanoUSD
+		softCapUSD = before.SoftCapUSD
+	}
+	return &campaignBudgetSettlement{
+		PriceRevision:               priceRev,
+		SoftCapNanoUSD:              softCap,
+		SoftCapUSD:                  softCapUSD,
+		BeforeSpentNanoUSD:          before.SpentNanoUSD,
+		AfterSpentNanoUSD:           after.SpentNanoUSD,
+		DeltaSpentNanoUSD:           max(after.SpentNanoUSD-before.SpentNanoUSD, 0),
+		BeforeCommittedNanoUSD:      before.CommittedNanoUSD,
+		AfterCommittedNanoUSD:       after.CommittedNanoUSD,
+		DeltaCommittedNanoUSD:       max(after.CommittedNanoUSD-before.CommittedNanoUSD, 0),
+		BeforeSettledAttempts:       before.SettledAttempts,
+		AfterSettledAttempts:        after.SettledAttempts,
+		BeforeRetainedAttempts:      before.RetainedAttempts,
+		AfterRetainedAttempts:       after.RetainedAttempts,
+		PricePolicyInputNanoUSD:     prices.Input,
+		PricePolicyOutputNanoUSD:    prices.Output,
+		PricePolicyCacheReadNanoUSD: prices.CacheRead,
+	}
+}
+
+type promptCacheUsage struct {
+	Keys             []string `json:"keys,omitempty"`
+	InputTokens      int      `json:"input_tokens,omitempty"`
+	CacheReadTokens  int      `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int      `json:"cache_write_tokens,omitempty"`
+	CacheHitRate     float64  `json:"cache_hit_rate,omitempty"`
+}
+
+func (u *promptCacheUsage) add(key string, usage llm.Usage) {
+	if key != "" && !slices.Contains(u.Keys, key) {
+		u.Keys = append(u.Keys, key)
+	}
+	u.InputTokens += usage.InputTokens
+	u.CacheReadTokens += usage.CacheReadTokens
+	u.CacheWriteTokens += usage.CacheWriteTokens
+	if u.InputTokens > 0 && u.CacheReadTokens > 0 {
+		u.CacheHitRate = min(1.0, float64(u.CacheReadTokens)/float64(u.InputTokens))
+	}
+}
+
 type geminiLiveReport struct {
-	Tenant           string         `json:"tenant"`
-	Status           string         `json:"status"` // "qualified", "incomplete", "failed"
-	Qualified        bool           `json:"qualified"`
-	IncompleteReason string         `json:"incomplete_reason,omitempty"`
-	ModelRequests    int            `json:"model_requests"`
-	CostNanoUSD      int64          `json:"cost_nano_usd"`
-	SanitizedDir     string         `json:"sanitized_dir,omitempty"`
-	Stages           []stageOutcome `json:"stages"`
+	Tenant           string                    `json:"tenant"`
+	Status           string                    `json:"status"` // "qualified", "incomplete", "failed"
+	Qualified        bool                      `json:"qualified"`
+	IncompleteReason string                    `json:"incomplete_reason,omitempty"`
+	ModelRequests    int                       `json:"model_requests"`
+	CostNanoUSD      int64                     `json:"cost_nano_usd"`
+	SanitizedDir     string                    `json:"sanitized_dir,omitempty"`
+	BudgetSettlement *campaignBudgetSettlement `json:"budget_settlement,omitempty"`
+	PromptCache      *promptCacheUsage         `json:"prompt_cache,omitempty"`
+	Stages           []stageOutcome            `json:"stages"`
 }
 
 type geminiAssistReport struct {
-	Tenant           string         `json:"tenant"`
-	Status           string         `json:"status"` // "qualified", "incomplete", "failed"
-	Qualified        bool           `json:"qualified"`
-	IncompleteReason string         `json:"incomplete_reason,omitempty"`
-	RunID            string         `json:"run_id,omitempty"`
-	EvidenceDir      string         `json:"evidence_dir,omitempty"`
-	ModelRequests    int            `json:"model_requests"`
-	CostNanoUSD      int64          `json:"cost_nano_usd"`
-	Stages           []stageOutcome `json:"stages"`
+	Tenant           string                    `json:"tenant"`
+	Status           string                    `json:"status"` // "qualified", "incomplete", "failed"
+	Qualified        bool                      `json:"qualified"`
+	IncompleteReason string                    `json:"incomplete_reason,omitempty"`
+	RunID            string                    `json:"run_id,omitempty"`
+	EvidenceDir      string                    `json:"evidence_dir,omitempty"`
+	ModelRequests    int                       `json:"model_requests"`
+	CostNanoUSD      int64                     `json:"cost_nano_usd"`
+	BudgetSettlement *campaignBudgetSettlement `json:"budget_settlement,omitempty"`
+	Stages           []stageOutcome            `json:"stages"`
 }
 
 type discoveryMetadata struct {
@@ -172,6 +251,7 @@ type discoveryMetadata struct {
 	Usage          llm.Usage       `json:"usage"`
 	Budget         budget.Snapshot `json:"budget"`
 	PriceRevision  string          `json:"price_revision"`
+	PromptCacheKey string          `json:"prompt_cache_key,omitempty"`
 }
 
 type geminiHost interface {
@@ -253,6 +333,7 @@ type geminiAssistOptions struct {
 	Tenant     string
 	Timeout    time.Duration
 	Approver   approver
+	Bridge     *qualifybridge.Server
 	Provenance provenance
 	Secrets    []string
 }
@@ -287,23 +368,23 @@ func checkCampaignBudgetPreflight(ctx context.Context, host geminiHost) (app.Cam
 }
 
 func (r *geminiLiveReport) meter(ctx context.Context, host geminiHost, before app.CampaignBudget) {
-	meterCampaign(ctx, host, before, &r.ModelRequests, &r.CostNanoUSD, r.Stages)
+	r.BudgetSettlement = meterCampaign(ctx, host, before, &r.ModelRequests, &r.CostNanoUSD, r.Stages)
 }
 
 func (r *geminiAssistReport) meter(ctx context.Context, host geminiHost, before app.CampaignBudget) {
-	meterCampaign(ctx, host, before, &r.ModelRequests, &r.CostNanoUSD, r.Stages)
+	r.BudgetSettlement = meterCampaign(ctx, host, before, &r.ModelRequests, &r.CostNanoUSD, r.Stages)
 }
 
 // meterCampaign fills in what a campaign cost, however it ended: a failed one was
 // paid for too. The cost is what the ledger committed, which counts an attempt
 // whose charge is not settled. requests is left as it is when the evidence
 // already gave it.
-func meterCampaign(ctx context.Context, host geminiHost, before app.CampaignBudget, requests *int, cost *int64, stages []stageOutcome) {
+func meterCampaign(ctx context.Context, host geminiHost, before app.CampaignBudget, requests *int, cost *int64, stages []stageOutcome) *campaignBudgetSettlement {
 	after, err := host.CampaignBudget(context.WithoutCancel(ctx))
 	if err != nil {
 		last := &stages[len(stages)-1]
 		last.Error = strings.TrimPrefix(last.Error+"; the cost is not known: "+err.Error(), "; ")
-		return
+		return nil
 	}
 	*cost = max(after.CommittedNanoUSD-before.CommittedNanoUSD, 0)
 	if *requests == 0 {
@@ -312,6 +393,7 @@ func meterCampaign(ctx context.Context, host geminiHost, before app.CampaignBudg
 		}
 		*requests = int(max(attempts(after)-attempts(before), 0))
 	}
+	return summarizeBudgetSettlement(before, after)
 }
 
 func runGeminiLiveQualification(ctx context.Context, host geminiHost, opts geminiLiveOptions) (rep geminiLiveReport) {
@@ -552,6 +634,12 @@ func runGeminiLiveQualification(ctx context.Context, host geminiHost, opts gemin
 	})
 
 	rep.ModelRequests = stage2Meta.Steps + stage3Meta.Steps
+	cacheUsage := &promptCacheUsage{}
+	cacheUsage.add(stage2Meta.PromptCacheKey, stage2Meta.Usage)
+	cacheUsage.add(stage3Meta.PromptCacheKey, stage3Meta.Usage)
+	if len(cacheUsage.Keys) > 0 || cacheUsage.InputTokens > 0 || cacheUsage.CacheReadTokens > 0 || cacheUsage.CacheWriteTokens > 0 {
+		rep.PromptCache = cacheUsage
+	}
 	rep.Status = "qualified"
 	rep.Qualified = true
 	return rep
@@ -694,7 +782,11 @@ func runGeminiAssistQualification(ctx context.Context, host geminiHost, opts gem
 		_, _ = cancelTrial(host, runID, afterAssistView, err)
 		return recordFail("assist_resume", runID, afterAssistView.EvidenceDir, err)
 	}
-	finalView, _, waitErr := waitTrialWithApproval(runCtx, host, runID, opts.Approver, expectedForm{Tenant: opts.Tenant, MemberID: "M-1001", SubaccountName: "Qualification"})
+	expected := expectedForm{Tenant: opts.Tenant, MemberID: "M-1001", SubaccountName: "Qualification"}
+	if opts.Bridge != nil {
+		opts.Bridge.SetTrial(runID, expected)
+	}
+	finalView, _, waitErr := waitTrialWithBridge(runCtx, host, runID, opts.Approver, opts.Bridge, expected)
 	if waitErr != nil {
 		return recordFail("assist_resume", runID, finalView.EvidenceDir, waitErr)
 	}
@@ -1173,6 +1265,72 @@ func scanForLeaks(name string, raw []byte, watched, secrets []string) error {
 	for _, tok := range forbiddenSanitizedTokens {
 		if strings.Contains(text, tok) {
 			return fmt.Errorf("leaked provider-private continuation token %q in %s", tok, name)
+		}
+	}
+	return nil
+}
+
+// verifySanitizedArtifacts enforces refuseExposedCredentials on root and scans
+// every file under dirs for leaked credentials, watched member inputs,
+// forbidden provider-private continuation tokens, or private session.json files.
+func verifySanitizedArtifacts(root string, dirs []string, watched []string, getenv func(string) string) error {
+	if err := refuseExposedCredentials(nil, root, getenv); err != nil {
+		return err
+	}
+	secrets := activeGeminiSecrets(getenv)
+	for _, dir := range dirs {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		target := dir
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(root, target)
+		}
+		info, err := os.Stat(target)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("stat sanitized artifact path %s: %w", dir, err)
+		}
+		checkFile := func(path string) error {
+			if filepath.Base(path) == "session.json" {
+				return fmt.Errorf("private continuation session.json must not be present in sanitized artifacts: %s", path)
+			}
+			fi, err := os.Stat(path)
+			if err != nil {
+				return err
+			}
+			if !fi.Mode().IsRegular() || fi.Size() == 0 || fi.Size() > 16<<20 {
+				return nil
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			rel, relErr := filepath.Rel(root, path)
+			if relErr != nil {
+				rel = path
+			}
+			return scanForLeaks(rel, raw, watched, secrets)
+		}
+		if !info.IsDir() {
+			if err := checkFile(target); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := filepath.WalkDir(target, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			return checkFile(path)
+		}); err != nil {
+			return err
 		}
 	}
 	return nil
