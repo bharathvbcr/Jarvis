@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 )
 
 // Bounded DOM traversal limits aligned with vani/extension/src/composeddom.ts
@@ -452,4 +454,218 @@ func (g *PolicyGatedBrowserBridge) EvaluateFlowState(ctx context.Context, expect
 		}
 	}
 	return snap, nil
+}
+
+// BrokerBrowserDOMAdapter adapts a Manvi computer.BrowserAdapter (such as
+// *computer.BrokerBrowserAdapter returned by computer.Client.BrowserAdapter)
+// to Jarvis's BrowserDOMAdapter contract so PolicyGatedBrowserBridge enforces
+// all Jarvis policy gates in front of every broker RPC.
+type BrokerBrowserDOMAdapter struct {
+	adapter computer.BrowserAdapter
+}
+
+var _ BrowserDOMAdapter = (*BrokerBrowserDOMAdapter)(nil)
+
+// NewBrokerBrowserDOMAdapter wraps a Manvi computer.BrowserAdapter.
+func NewBrokerBrowserDOMAdapter(adapter computer.BrowserAdapter) (*BrokerBrowserDOMAdapter, error) {
+	if adapter == nil {
+		return nil, errors.New("manvi browser adapter is required")
+	}
+	return &BrokerBrowserDOMAdapter{adapter: adapter}, nil
+}
+
+// NewBrokerPolicyGatedBrowserBridge enforces SelectBrowserTransport fail-closed
+// rules (refusing interactive sessions without an extension bridge with
+// ErrExtensionTransportUnavailable) and wraps computer.Client's browser adapter
+// in PolicyGatedBrowserBridge.
+func NewBrokerPolicyGatedBrowserBridge(
+	policy PolicyDocument,
+	client *computer.Client,
+	session computer.Session,
+	req TransportSelectionRequest,
+) (*PolicyGatedBrowserBridge, error) {
+	if client == nil {
+		return nil, errors.New("manvi broker client is required")
+	}
+	transport, err := SelectBrowserTransport(req, policy)
+	if err != nil {
+		return nil, err
+	}
+	adapter, err := NewBrokerBrowserDOMAdapter(client.BrowserAdapter(session, computer.BrowserTransportKind(transport)))
+	if err != nil {
+		return nil, err
+	}
+	return NewPolicyGatedBrowserBridge(policy, adapter)
+}
+
+func mapComputerBrowserErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, computer.ErrExtensionTransportUnavailable) {
+		return fmt.Errorf("%w: %w", ErrExtensionTransportUnavailable, err)
+	}
+	if errors.Is(err, computer.ErrHeadlessTransportUnavailable) {
+		return fmt.Errorf("%w: %w", ErrHeadlessTransportUnavailable, err)
+	}
+	return err
+}
+
+func (a *BrokerBrowserDOMAdapter) Transport() BrowserTransportKind {
+	return BrowserTransportKind(a.adapter.Transport())
+}
+
+func (a *BrokerBrowserDOMAdapter) CurrentOrigin(ctx context.Context) (string, error) {
+	origin, err := a.adapter.CurrentOrigin(ctx)
+	return origin, mapComputerBrowserErr(err)
+}
+
+func (a *BrokerBrowserDOMAdapter) CurrentURL(ctx context.Context) (string, error) {
+	u, err := a.adapter.CurrentURL(ctx)
+	return u, mapComputerBrowserErr(err)
+}
+
+func (a *BrokerBrowserDOMAdapter) QueryDOM(ctx context.Context, req DOMQueryRequest) (DOMQueryResult, error) {
+	res, err := a.adapter.QueryDOM(ctx, computer.DOMQueryRequest{
+		ExpectedOrigin: req.ExpectedOrigin,
+		Selector:       toComputerDOMSelector(req.Selector),
+		Budget:         toComputerDOMBudget(req.Budget),
+	})
+	if err != nil {
+		return DOMQueryResult{}, mapComputerBrowserErr(err)
+	}
+	nodes := make([]DOMNode, len(res.Nodes))
+	for i, n := range res.Nodes {
+		nodes[i] = DOMNode{
+			ID:             n.ID,
+			Tag:            n.Tag,
+			Role:           n.Role,
+			Name:           n.Name,
+			Value:          n.Value,
+			ShadowDepth:    n.ShadowDepth,
+			InClosedShadow: n.InClosedShadow,
+			FrameID:        n.FrameID,
+			FrameOrigin:    n.FrameOrigin,
+			Editable:       n.Editable,
+			Disabled:       n.Disabled,
+		}
+	}
+	return DOMQueryResult{
+		Origin:       res.Origin,
+		URL:          res.URL,
+		Nodes:        nodes,
+		ScannedNodes: res.ScannedNodes,
+		Truncated:    res.Truncated,
+		HaltReason:   FlowHaltReason(res.HaltReason),
+	}, nil
+}
+
+func (a *BrokerBrowserDOMAdapter) WriteDOM(ctx context.Context, req DOMWriteRequest) (DOMWriteResult, error) {
+	res, err := a.adapter.WriteDOM(ctx, computer.DOMWriteRequest{
+		ExpectedOrigin: req.ExpectedOrigin,
+		Selector:       toComputerDOMSelector(req.Selector),
+		Value:          req.Value,
+		VerifyReadback: req.VerifyReadback,
+		Budget:         toComputerDOMBudget(req.Budget),
+	})
+	if err != nil {
+		return DOMWriteResult{}, mapComputerBrowserErr(err)
+	}
+	return DOMWriteResult{
+		Origin:       res.Origin,
+		URL:          res.URL,
+		Written:      res.Written,
+		ReadbackHeld: res.ReadbackHeld,
+		Checks:       fromComputerReadbackChecks(res.Checks),
+		HaltReason:   FlowHaltReason(res.HaltReason),
+	}, nil
+}
+
+func (a *BrokerBrowserDOMAdapter) VerifyReadback(ctx context.Context, expectedOrigin string) (ReadbackResult, error) {
+	res, err := a.adapter.VerifyReadback(ctx, expectedOrigin)
+	if err != nil {
+		return ReadbackResult{}, mapComputerBrowserErr(err)
+	}
+	return ReadbackResult{
+		Origin:     res.Origin,
+		URL:        res.URL,
+		AllHeld:    res.AllHeld,
+		Checks:     fromComputerReadbackChecks(res.Checks),
+		HaltReason: FlowHaltReason(res.HaltReason),
+	}, nil
+}
+
+func (a *BrokerBrowserDOMAdapter) EvaluateFlowState(ctx context.Context, expectedOrigin string) (FlowStateSnapshot, error) {
+	snap, err := a.adapter.EvaluateFlowState(ctx, expectedOrigin)
+	if err != nil {
+		return FlowStateSnapshot{}, mapComputerBrowserErr(err)
+	}
+	frames := make([]FrameStepEvaluation, len(snap.Frames))
+	for i, f := range snap.Frames {
+		frames[i] = FrameStepEvaluation{
+			FrameID:         f.FrameID,
+			Origin:          f.Origin,
+			MissedCount:     f.MissedCount,
+			FileMissing:     f.FileMissing,
+			ValidationError: f.ValidationError,
+			AuthGate:        f.AuthGate,
+			HasFinalSubmit:  f.HasFinalSubmit,
+			AdvanceCount:    f.AdvanceCount,
+			AdvanceLabel:    f.AdvanceLabel,
+			StepSignature:   f.StepSignature,
+			HasFields:       f.HasFields,
+		}
+	}
+	return FlowStateSnapshot{
+		Transport:  BrowserTransportKind(snap.Transport),
+		Origin:     snap.Origin,
+		URL:        snap.URL,
+		StepCount:  snap.StepCount,
+		MaxSteps:   snap.MaxSteps,
+		Frames:     frames,
+		HaltReason: FlowHaltReason(snap.HaltReason),
+		HaltDetail: snap.HaltDetail,
+	}, nil
+}
+
+func (a *BrokerBrowserDOMAdapter) Close() error {
+	return a.adapter.Close()
+}
+
+func toComputerDOMSelector(s DOMSelector) computer.DOMSelector {
+	return computer.DOMSelector{
+		CSSSelector: s.CSSSelector,
+		ShadowPath:  append([]string(nil), s.ShadowPath...),
+		FrameID:     s.FrameID,
+		FrameOrigin: s.FrameOrigin,
+		Role:        s.Role,
+		Name:        s.Name,
+		Identifier:  s.Identifier,
+	}
+}
+
+func toComputerDOMBudget(b DOMBudget) computer.DOMBudget {
+	clamped := b.Clamped()
+	return computer.DOMBudget{
+		MaxDepth: clamped.MaxDepth,
+		MaxNodes: clamped.MaxNodes,
+		MaxMs:    clamped.MaxMs,
+	}
+}
+
+func fromComputerReadbackChecks(in []computer.ReadbackCheck) []ReadbackCheck {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ReadbackCheck, len(in))
+	for i, c := range in {
+		out[i] = ReadbackCheck{
+			Label:         c.Label,
+			Held:          c.Held,
+			ExpectedValue: c.ExpectedValue,
+			ActualValue:   c.ActualValue,
+			UserEdited:    c.UserEdited,
+		}
+	}
+	return out
 }

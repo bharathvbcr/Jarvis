@@ -669,14 +669,27 @@ func (g runnerGate) CheckCommand(ctx context.Context, req computer.CommandPolicy
 	return decision, nil
 }
 
+// BrowserScriptBroker executes a bounded browser script on the Manvi native
+// broker. *computer.Client satisfies this interface.
+type BrowserScriptBroker interface {
+	RunBrowserScript(ctx context.Context, s computer.Session, req computer.BrowserScriptRequest) (computer.BrowserScriptResult, error)
+}
+
+type browserScriptTarget struct {
+	broker  BrowserScriptBroker
+	session computer.Session
+}
+
 // newScriptRunner runs the run_* steps of a policy. It is nil without a script
-// policy, and the runner then refuses all of them.
-func (p PolicyDocument) newScriptRunner(productRoot string) *computer.ScriptRunner {
+// policy, and the runner then refuses all of them. When a broker target is
+// provided, BrowserScriptExec is bound to computer.Client.RunBrowserScript
+// behind Jarvis's origin allowlist check.
+func (p PolicyDocument) newScriptRunner(productRoot string, targets ...browserScriptTarget) *computer.ScriptRunner {
 	sp := p.ScriptPolicy
 	if sp == nil {
 		return nil
 	}
-	return computer.NewScriptRunner(computer.ScriptPolicyConfig{
+	runner := computer.NewScriptRunner(computer.ScriptPolicyConfig{
 		AllowedBinaries:       slices.Clone(sp.AllowedBinaries),
 		AllowedArgvPatterns:   slices.Clone(sp.AllowedArgvPatterns),
 		AllowedRoots:          slices.Clone(sp.AllowedRoots),
@@ -687,6 +700,29 @@ func (p PolicyDocument) newScriptRunner(productRoot string) *computer.ScriptRunn
 		MaxOutputBytes:        sp.MaxOutputBytes,
 		TimeoutSeconds:        sp.TimeoutSeconds,
 	}, runnerGate{newCommandGate(), privateLocations(productRoot)})
+	if len(targets) > 0 && targets[0].broker != nil {
+		broker := targets[0].broker
+		session := targets[0].session
+		runner.BrowserScriptExec = func(ctx context.Context, origin, script, root string, maxOutputBytes int) ([]byte, []byte, int, error) {
+			if !p.AllowsOrigin(origin) {
+				return nil, nil, -1, fmt.Errorf("%w: %q", ErrOriginDisallowedByPolicy, origin)
+			}
+			res, err := broker.RunBrowserScript(ctx, session, computer.BrowserScriptRequest{
+				Origin:         origin,
+				Script:         script,
+				Root:           root,
+				MaxOutputBytes: maxOutputBytes,
+			})
+			if err != nil {
+				if errors.Is(err, computer.ErrExtensionTransportUnavailable) {
+					return nil, nil, -1, fmt.Errorf("%w: %w", ErrExtensionTransportUnavailable, err)
+				}
+				return nil, nil, -1, err
+			}
+			return []byte(res.Stdout), []byte(res.Stderr), res.ExitCode, nil
+		}
+	}
+	return runner
 }
 
 // offDesktopPolicy bounds http_request and exec_script. It is nil without a
