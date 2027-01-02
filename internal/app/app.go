@@ -21,6 +21,7 @@ import (
 
 	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Jarvis/internal/childenv"
+	"github.com/bharathvbcr/Jarvis/internal/decide"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Jarvis/internal/instant"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
@@ -82,10 +83,13 @@ type App struct {
 	stabilityMu    sync.Mutex // serializes read-fold-write of stability
 	publishMu      sync.Mutex // serializes revision allocation
 	tasks          taskRegistry
+	queues         queueRegistry
 	background     backgroundWork
-	// The two hooks stand in for a real run in tests.
+	// The hooks below stand in for real runs/observations/routers in tests.
 	routerReplayHook      func(context.Context, StartRequest) (RunView, error)
 	routerDiscoveryHook   func(context.Context, DiscoveryRequest) (RunView, error)
+	decideObserveHook     func(context.Context, string, uint32) (computer.Observation, error)
+	decideRouterHook      func(context.Context, DecideRequest) (*decide.Router, error)
 	onQualificationNeeded func(catalog.Entry)
 	voice                 voiceState
 	instantRepeat         instant.RepeatState // the last scroll of the fast path, for "again"
@@ -575,7 +579,7 @@ func (a *App) ActiveCount() int {
 			active++
 		}
 	}
-	return active + a.jobs.activeCount() + a.tasks.activeCount() + a.voice.activeCount()
+	return active + a.jobs.activeCount() + a.tasks.activeCount() + a.activeQueueCount() + a.voice.activeCount()
 }
 func (a *App) Catalog() catalog.Store {
 	return catalog.Store{Root: filepath.Join(a.cfg.Root, ".local", "catalog")}

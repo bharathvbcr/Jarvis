@@ -145,9 +145,14 @@ var agentOps = map[string]opPolicy{
 	"jarvis.job.cancel":        {class: OpProcessScoped},
 	"jarvis.discovery.start":   {class: OpProcessScoped, paths: []string{"fixture", "resume_session", "contract_path"}, personal: []string{"base_url", "provider"}},
 	"jarvis.discovery.get":     {class: OpProcessScoped},
+	"jarvis.decide":            {class: OpProcessScoped, async: true, personal: []string{"base_url", "provider"}},
 	"jarvis.task.run":          {class: OpProcessScoped, paths: []string{"fixture", "contract_path", "capability_path"}, personal: []string{"base_url", "provider"}},
 	"jarvis.task.get":          {class: OpProcessScoped},
 	"jarvis.task.cancel":       {class: OpProcessScoped},
+	"jarvis.task.list":         {class: OpProcessScoped},
+	"jarvis.queue.start":       {class: OpProcessScoped, paths: []string{"fixture", "contract_path", "capability_path"}, personal: []string{"base_url", "provider"}},
+	"jarvis.queue.get":         {class: OpProcessScoped},
+	"jarvis.queue.cancel":      {class: OpProcessScoped},
 	"jarvis.voice.start":       {class: OpHumanOnly, live: true},
 	// Both answer with the last transcript, which is what a person said aloud.
 	"jarvis.voice.stop":       {class: OpHumanOnly, live: true},
@@ -194,7 +199,7 @@ func AgentOps(served []string) []OpInfo {
 				info.Note = "only control kinds " + strings.Join(safeControls, ", ") + " are non-human controls; all other kinds are human-only (in yolo mode answer them on replay/discover --events --yolo stdin)"
 			case strings.HasPrefix(op, "jarvis.session."):
 				info.Note = "drive mode, live voice and approvals are human-only (or yolo mode); an agent reaches only sessions an agent opened"
-			case op == "jarvis.discovery.start" || op == "jarvis.task.run":
+			case op == "jarvis.discovery.start" || op == "jarvis.task.run" || op == "jarvis.queue.start":
 				info.Note = "drive mode is human-only (or yolo mode)"
 			case p.live:
 				info.Note = "needs a live run or credential; in yolo mode use replay/discover --events --yolo or jarvis mcp --yolo"
@@ -294,6 +299,43 @@ func (a *App) admitAgent(op string, params json.RawMessage, inline bool, mode Ag
 			}
 			if err := a.agentPath(path); err != nil {
 				return refuse(ErrAgentRefused, "%s param %q: %v", op, key, err)
+			}
+		}
+		if op == "jarvis.queue.start" && strings.EqualFold(key, "items") {
+			if err := a.admitQueueItemPaths(op, value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (a *App) admitQueueItemPaths(op string, raw json.RawMessage) *serve.Error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var items []json.RawMessage
+	if err := workflow.DecodeStrict(raw, &items); err != nil {
+		return refuse(serve.ErrBadRequest, "%s param \"items\" must be a JSON array", op)
+	}
+	for i, itemRaw := range items {
+		itemFields, err := objectFields(itemRaw)
+		if err != nil {
+			return refuse(serve.ErrBadRequest, "%s param \"items[%d]\": %v", op, i, err)
+		}
+		for k, v := range itemFields {
+			if !strings.EqualFold(k, "contract_path") && !strings.EqualFold(k, "capability_path") {
+				continue
+			}
+			var path string
+			if err := json.Unmarshal(v, &path); err != nil {
+				return refuse(serve.ErrBadRequest, "%s param \"items[%d].%s\" must be a string", op, i, k)
+			}
+			if strings.TrimSpace(path) == "" {
+				continue
+			}
+			if err := a.agentPath(path); err != nil {
+				return refuse(ErrAgentRefused, "%s param \"items[%d].%s\": %v", op, i, k, err)
 			}
 		}
 	}

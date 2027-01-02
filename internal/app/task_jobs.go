@@ -24,6 +24,7 @@ type TaskView struct {
 
 type taskJob struct {
 	view   TaskView
+	task   string
 	cancel context.CancelFunc
 }
 
@@ -53,10 +54,8 @@ func (a *App) StartTask(req TaskRunRequest) (TaskView, error) {
 	if err := a.ctx.Err(); err != nil {
 		return TaskView{}, err
 	}
-	for _, job := range r.jobs {
-		if job.view.Status == "running" {
-			return TaskView{}, errors.New("task " + job.view.TaskID + " is still running")
-		}
+	if err := a.checkTaskLaneFreeLocked(); err != nil {
+		return TaskView{}, err
 	}
 	for len(r.order) >= maxRetainedTasks {
 		delete(r.jobs, r.order[0])
@@ -66,7 +65,7 @@ func (a *App) StartTask(req TaskRunRequest) (TaskView, error) {
 		r.jobs = map[string]*taskJob{}
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
-	job := &taskJob{view: TaskView{TaskID: id, Status: "running"}, cancel: cancel}
+	job := &taskJob{view: TaskView{TaskID: id, Status: "running"}, task: req.Task, cancel: cancel}
 	r.jobs[id] = job
 	r.order = append(r.order, id)
 	ctx = context.WithValue(ctx, taskRunIDKey{}, func(run string) {
@@ -147,6 +146,31 @@ func (r *taskRegistry) activeCount() int {
 	return count
 }
 
+func (a *App) getTask(id string) (TaskView, error) {
+	a.tasks.mu.Lock()
+	defer a.tasks.mu.Unlock()
+	if job := a.tasks.jobs[id]; job != nil {
+		return job.view, nil // Result is written once and never changed after
+	}
+	if view, ok := a.getQueueTaskLocked(id); ok {
+		return view, nil
+	}
+	return TaskView{}, errors.New("unknown task")
+}
+
+func (a *App) cancelTask(id string) (TaskView, error) {
+	a.tasks.mu.Lock()
+	defer a.tasks.mu.Unlock()
+	if job := a.tasks.jobs[id]; job != nil {
+		job.cancel()
+		return job.view, nil
+	}
+	if view, ok := a.cancelQueueTaskLocked(id); ok {
+		return view, nil
+	}
+	return TaskView{}, errors.New("unknown task")
+}
+
 func (a *App) configureTaskRouter(register opRegistrar) error {
 	return errors.Join(
 		register("jarvis.task.run", handler(func(ctx context.Context, p TaskRunRequest) (TaskView, error) {
@@ -157,7 +181,17 @@ func (a *App) configureTaskRouter(register opRegistrar) error {
 			p.operator = a.requestOperator(ctx)
 			return a.StartTask(p)
 		})),
-		register("jarvis.task.get", handler(func(_ context.Context, p taskIDRequest) (TaskView, error) { return a.tasks.get(p.TaskID) })),
-		register("jarvis.task.cancel", handler(func(_ context.Context, p taskIDRequest) (TaskView, error) { return a.tasks.cancel(p.TaskID) })),
+		register("jarvis.task.get", handler(func(_ context.Context, p taskIDRequest) (TaskView, error) { return a.getTask(p.TaskID) })),
+		register("jarvis.task.cancel", handler(func(_ context.Context, p taskIDRequest) (TaskView, error) { return a.cancelTask(p.TaskID) })),
+		register("jarvis.task.list", handler(func(_ context.Context, p TaskListRequest) (TaskListView, error) { return a.ListTasks(p) })),
+		register("jarvis.queue.start", handler(func(ctx context.Context, p QueueStartRequest) (QueueView, error) {
+			if p.Fixture != "" {
+				p.Fixture = a.resolve(p.Fixture)
+			}
+			p.operator = a.requestOperator(ctx)
+			return a.StartQueue(p)
+		})),
+		register("jarvis.queue.get", handler(func(_ context.Context, p queueIDRequest) (QueueView, error) { return a.GetQueue(p.QueueID) })),
+		register("jarvis.queue.cancel", handler(func(_ context.Context, p queueIDRequest) (QueueView, error) { return a.CancelQueue(p.QueueID) })),
 	)
 }
