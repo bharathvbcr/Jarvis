@@ -23,6 +23,13 @@ const (
 	// required for Stage-2 semantic routing to select a cached capability.
 	DefaultSemanticThreshold = 0.55
 
+	// maxFingerprintBonus is the maximum similarity boost (+0.10) added by
+	// bestSemanticSimilarity when a live UI fingerprint matches a candidate.
+	maxFingerprintBonus = 0.10
+
+	// similarityEpsilon absorbs IEEE-754 rounding at threshold/margin boundaries.
+	similarityEpsilon = 1e-9
+
 	// Route constants reported in TaskRunResult.Route.
 	RouteReplayExact       = "replay_exact"
 	RouteReplaySemantic    = "replay_semantic"
@@ -31,6 +38,9 @@ const (
 	RouteBlockedApproval   = "blocked_approval"
 	RouteReplayNamed       = "replay_named" // the caller named the artifact
 )
+
+// routingObserveTimeout bounds a lazy read-only broker observation during routing.
+var routingObserveTimeout = 2 * time.Second
 
 // TaskRunRequest is the unified execution request for `jarvis run` and
 // `jarvis.task.run`. It orchestrates cache lookup, deterministic Manvi replay,
@@ -185,6 +195,10 @@ func (a *App) admitTask(req TaskRunRequest) (tenantBinding, error) {
 // Every candidate is validated against the tenant's Application, Parameters,
 // and PolicyDocument allowlists before being returned.
 func (a *App) MatchTask(req TaskRunRequest, obs *computer.Observation) (*TaskMatch, error) {
+	return a.matchTask(a.ctx, req, obs, false)
+}
+
+func (a *App) matchTask(ctx context.Context, req TaskRunRequest, obs *computer.Observation, lazyObserve bool) (*TaskMatch, error) {
 	binding, err := a.admitTask(req)
 	if err != nil {
 		return nil, err
@@ -209,7 +223,7 @@ func (a *App) MatchTask(req TaskRunRequest, obs *computer.Observation) (*TaskMat
 	}
 
 	var exactMatches []TaskMatch
-	var semanticMatches []TaskMatch
+	var stage2 []TaskMatch
 
 	for _, cand := range candidates {
 		if cand.Application != binding.Profile.Application {
@@ -250,13 +264,21 @@ func (a *App) MatchTask(req TaskRunRequest, obs *computer.Observation) (*TaskMat
 			continue
 		}
 		match.Stage = "semantic"
-		match.Similarity = bestSemanticSimilarity(scrubbedTask, cand.TaskDescriptions, obsFP, cand.WindowFingerprint)
-		if match.Similarity >= threshold {
-			semanticMatches = append(semanticMatches, match)
-		}
+		stage2 = append(stage2, match)
 	}
 
-	exactMatches, semanticMatches = preferReviewed(exactMatches, semanticMatches, req.Unattended)
+	scoreStage2 := func(fp UIFingerprint) []TaskMatch {
+		var matched []TaskMatch
+		for i := range stage2 {
+			stage2[i].Similarity = bestSemanticSimilarity(scrubbedTask, stage2[i].Entry.TaskDescriptions, fp, stage2[i].Entry.WindowFingerprint)
+			if stage2[i].Similarity >= threshold {
+				matched = append(matched, stage2[i])
+			}
+		}
+		return matched
+	}
+
+	exactOut, semanticOut := preferReviewed(slices.Clone(exactMatches), scoreStage2(obsFP), req.Unattended)
 
 	// The closest intent wins, then a revision a person approved; stability only
 	// chooses between candidates that fit about equally well.
@@ -272,22 +294,190 @@ func (a *App) MatchTask(req TaskRunRequest, obs *computer.Observation) (*TaskMat
 		})
 	}
 
-	if len(exactMatches) > 0 {
-		sortMatches(exactMatches)
+	if len(exactOut) > 0 {
+		sortMatches(exactOut)
 		// Revisions of one capability compete; two capabilities under one
 		// sentence are for the caller to tell apart.
-		if i := slices.IndexFunc(exactMatches, func(m TaskMatch) bool { return m.CapabilityID != exactMatches[0].CapabilityID }); i > 0 {
-			return nil, fmt.Errorf("the task matches both %s and %s; name one with capability_id (--capability-id)", exactMatches[0].CapabilityID, exactMatches[i].CapabilityID)
+		if i := slices.IndexFunc(exactOut, func(m TaskMatch) bool { return m.CapabilityID != exactOut[0].CapabilityID }); i > 0 {
+			return nil, fmt.Errorf("the task matches both %s and %s; name one with capability_id (--capability-id)", exactOut[0].CapabilityID, exactOut[i].CapabilityID)
 		}
-		m := exactMatches[0]
+		m := exactOut[0]
 		return &m, nil
 	}
-	if len(semanticMatches) > 0 {
-		sortMatches(semanticMatches)
-		m := semanticMatches[0]
+
+	if lazyObserve && obs == nil && needsLiveObservation(stage2, semanticOut, threshold) {
+		if liveObs := a.observeForRouter(ctx, req, binding); liveObs != nil {
+			liveFP := FingerprintFromObservation(liveObs, clean)
+			if liveFP.Digest != "" {
+				exactOut, semanticOut = preferReviewed(slices.Clone(exactMatches), scoreStage2(liveFP), req.Unattended)
+				if len(exactOut) > 0 {
+					sortMatches(exactOut)
+					if i := slices.IndexFunc(exactOut, func(m TaskMatch) bool { return m.CapabilityID != exactOut[0].CapabilityID }); i > 0 {
+						return nil, fmt.Errorf("the task matches both %s and %s; name one with capability_id (--capability-id)", exactOut[0].CapabilityID, exactOut[i].CapabilityID)
+					}
+					m := exactOut[0]
+					return &m, nil
+				}
+			}
+		}
+	}
+
+	if len(semanticOut) > 0 {
+		sortMatches(semanticOut)
+		m := semanticOut[0]
 		return &m, nil
 	}
 	return nil, nil
+}
+
+// needsLiveObservation reports whether a +0.10 UI fingerprint bonus from a live
+// desktop observation can promote a borderline candidate past threshold or
+// disambiguate between competing capabilities within 0.10 of the top score.
+func needsLiveObservation(stage2, semanticMatches []TaskMatch, threshold float64) bool {
+	if len(stage2) == 0 {
+		return false
+	}
+	if len(semanticMatches) == 0 {
+		for _, m := range stage2 {
+			if m.Similarity > 0 && m.Similarity+maxFingerprintBonus+similarityEpsilon >= threshold {
+				return true
+			}
+		}
+		return false
+	}
+	topIdx := 0
+	for i := 1; i < len(semanticMatches); i++ {
+		if semanticMatches[i].Similarity > semanticMatches[topIdx].Similarity {
+			topIdx = i
+		}
+	}
+	topSim := semanticMatches[topIdx].Similarity
+	topCapID := semanticMatches[topIdx].CapabilityID
+	for _, m := range stage2 {
+		if m.CapabilityID == topCapID {
+			continue
+		}
+		if m.Similarity > 0 && m.Similarity+maxFingerprintBonus+similarityEpsilon >= topSim {
+			return true
+		}
+	}
+	return false
+}
+
+// activeSessionObservation returns a copy of the latest observation from an
+// open interactive session matching the tenant, application, and PID (when
+// specified). Returns nil when no active session observation is available.
+func (a *App) activeSessionObservation(tenant, application string, pid uint32) *computer.Observation {
+	a.mu.Lock()
+	if len(a.sessions) == 0 {
+		a.mu.Unlock()
+		return nil
+	}
+	sessions := make([]*interactiveSession, 0, len(a.sessions))
+	for _, s := range a.sessions {
+		if s != nil {
+			sessions = append(sessions, s)
+		}
+	}
+	a.mu.Unlock()
+
+	var (
+		best        *computer.Observation
+		bestStarted time.Time
+		bestID      string
+	)
+	for _, s := range sessions {
+		s.mu.Lock()
+		closed := s.closed || s.closing != ""
+		s.mu.Unlock()
+		if closed || s.entry == nil {
+			continue
+		}
+		e := s.entry
+		e.mu.Lock()
+		obs := e.view.Observation
+		finished := e.view.Finished
+		eTenant := e.tenant
+		eApp := e.application
+		startedAt := e.startedAt
+		sessionPID := e.session.EffectiveSurface().PID
+		if sessionPID == 0 && obs != nil {
+			sessionPID = obs.Surface.PID
+		}
+		var obsCopy computer.Observation
+		if !finished && obs != nil && eTenant == tenant && (eApp == "" || eApp == application) && (pid == 0 || sessionPID == pid) {
+			obsCopy = *obs
+			obsCopy.Nodes = slices.Clone(obs.Nodes)
+		} else {
+			obs = nil
+		}
+		e.mu.Unlock()
+		if obs == nil {
+			continue
+		}
+		if best == nil || startedAt.After(bestStarted) || (startedAt.Equal(bestStarted) && s.id > bestID) {
+			c := obsCopy
+			best = &c
+			bestStarted = startedAt
+			bestID = s.id
+		}
+	}
+	return best
+}
+
+// observeForRouter captures one bounded read-only observation for semantic
+// routing, reusing an active session's latest observation when available.
+// When no active session exists and req.PID == 0, it returns nil without
+// spawning a synthetic bank process. Any probe error or timeout degrades
+// cleanly to nil (text-only routing).
+func (a *App) observeForRouter(ctx context.Context, req TaskRunRequest, binding tenantBinding) *computer.Observation {
+	if obs := a.activeSessionObservation(req.Tenant, binding.Profile.Application, req.PID); obs != nil {
+		return obs
+	}
+	if req.PID == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = a.ctx
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	obsCtx, cancel := context.WithTimeout(ctx, routingObserveTimeout)
+	defer cancel()
+
+	if a.routerObserveHook != nil {
+		obs, err := a.routerObserveHook(obsCtx, req)
+		if err != nil {
+			return nil
+		}
+		return obs
+	}
+
+	runID, err := identifier()
+	if err != nil {
+		return nil
+	}
+	as, err := a.openAppSession(obsCtx, appSessionOptions{
+		RunID:               runID,
+		Application:         binding.Profile.Application,
+		Tenant:              req.Tenant,
+		PID:                 req.PID,
+		Mode:                computer.ModeDryRun,
+		ReadOnlyTargets:     binding.Profile.ReadOnlyTargets,
+		WindowMatcher:       binding.Profile.windowMatcher(),
+		Sandbox:             binding.Policy.CompileSandboxManifest(),
+		IgnoreCleanupErrors: true,
+	})
+	if err != nil {
+		return nil
+	}
+	defer as.close(nil, nil)
+	obs, err := as.client.Observe(obsCtx, as.session)
+	if err != nil {
+		return nil
+	}
+	return &obs
 }
 
 func approvedFirst(x, y TaskMatch) int {
@@ -419,7 +609,7 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 	if named {
 		match, err = a.namedCapability(req, binding)
 	} else {
-		match, err = a.MatchTask(req, nil)
+		match, err = a.matchTask(ctx, req, nil, true)
 	}
 	if err != nil {
 		return TaskRunResult{}, err
