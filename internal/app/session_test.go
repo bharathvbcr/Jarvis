@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/memory"
 	"github.com/bharathvbcr/Jarvis/internal/voice"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -610,5 +611,170 @@ func TestSessionTransportFrameValidation(t *testing.T) {
 		if _, err := DecodeFrame(bytes.NewReader(raw)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+func assertNoSQLiteSecrets(t *testing.T, a *App, forbidden ...[]byte) {
+	t.Helper()
+	store, err := a.MemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Checkpoint(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := memory.DBPath(a.cfg.Root)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		data, err := os.ReadFile(dbPath + suffix)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			t.Fatal(err)
+		}
+		for _, payload := range forbidden {
+			if bytes.Contains(data, payload) {
+				t.Fatalf("SQLite file %s leaked forbidden payload %q", dbPath+suffix, string(payload))
+			}
+		}
+	}
+}
+
+func TestSessionIngestsMemoryOnClose(t *testing.T) {
+	const secretKey = "AIza-FAKE-TEST-KEY-9876543210abcdef"
+	a := diagnosticDiscoveryApp(t, "Diagnostic bank")
+	a.credentials.Set("gemini", credentials.NewSecret(secretKey, "test-session-memory"))
+	ctx := context.Background()
+
+	// 1. A session opened directly in drive mode persists interactive memory on close.
+	driveReq := sessionRequest()
+	driveReq.Mode = computer.ModeDrive
+	driveView := openTestSession(t, a, driveReq)
+	if _, err := a.StepSession(ctx, SessionStepRequest{SessionID: driveView.SessionID, Kind: "plan", Epoch: 1, Step: extractBalance()}); err != nil {
+		t.Fatal(err)
+	}
+	if view := settle(t, a, driveView.SessionID).Session; view.DispatchedCount != 1 || view.LastError != "" {
+		t.Fatalf("drive step: %+v", view)
+	}
+	if _, err := a.CloseSession(ctx, SessionCloseRequest{SessionID: driveView.SessionID, Reason: "done " + sessionSecret}); err != nil {
+		t.Fatal(err)
+	}
+	if view := settle(t, a, driveView.SessionID).Session; !view.Closed || view.LastError != "" {
+		t.Fatalf("drive close: %+v", view)
+	}
+	a.background.wait(10 * time.Second)
+
+	store, err := a.MemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs, err := store.ListRuns(ctx, memory.RunFilter{Application: BankApplication, Tenant: "north"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runs.TotalRuns != 1 || len(runs.Runs) != 1 {
+		t.Fatalf("expected 1 persisted run after drive session, got %+v", runs)
+	}
+	if r := runs.Runs[0]; r.RunID != driveView.SessionID || r.Kind != "interactive" || r.Phase != string(workflow.Completed) || !r.Finished || r.ErrorText != "" {
+		t.Fatalf("unexpected drive run record: %+v", r)
+	}
+	qRes, err := store.QueryContext(ctx, memory.QueryOptions{Application: BankApplication, Tenant: "north"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(qRes.UIPaths) == 0 {
+		t.Fatalf("expected ingested structural UI paths from drive session, got none: %+v", qRes)
+	}
+	selectors, err := store.ListSelectors(ctx, memory.SelectorFilter{Application: BankApplication, Tenant: "north"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(selectors) == 0 {
+		t.Fatalf("expected ingested locator hits from drive session, got none")
+	}
+
+	// 2. A dry_run session switched into an input-allowing mode via SwitchSessionMode also ingests on close.
+	switchedView := openTestSession(t, a, sessionRequest())
+	if switchedView.Mode != computer.ModeDryRun {
+		t.Fatalf("expected dry_run default, got %s", switchedView.Mode)
+	}
+	if _, err := a.SwitchSessionMode(ctx, SessionModeRequest{SessionID: switchedView.SessionID, Mode: computer.ModeBackground, Epoch: 1, Reason: "switch " + sessionSecret}); err != nil {
+		t.Fatal(err)
+	}
+	if view := settle(t, a, switchedView.SessionID).Session; view.Mode != computer.ModeBackground || view.LastError != "" {
+		t.Fatalf("switch mode: %+v", view)
+	}
+	if _, err := a.StepSession(ctx, SessionStepRequest{SessionID: switchedView.SessionID, Kind: "plan", Epoch: 2, Step: extractBalance()}); err != nil {
+		t.Fatal(err)
+	}
+	if view := settle(t, a, switchedView.SessionID).Session; view.DispatchedCount != 1 || view.LastError != "" {
+		t.Fatalf("switched step: %+v", view)
+	}
+	if _, err := a.CloseSession(ctx, SessionCloseRequest{SessionID: switchedView.SessionID}); err != nil {
+		t.Fatal(err)
+	}
+	if view := settle(t, a, switchedView.SessionID).Session; !view.Closed || view.LastError != "" {
+		t.Fatalf("switched close: %+v", view)
+	}
+	a.background.wait(10 * time.Second)
+
+	runs, err = store.ListRuns(ctx, memory.RunFilter{Application: BankApplication, Tenant: "north"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runs.TotalRuns != 2 || len(runs.Runs) != 2 {
+		t.Fatalf("expected 2 persisted runs after switched session, got %+v", runs)
+	}
+	foundSwitched := false
+	for _, r := range runs.Runs {
+		if r.Kind != "interactive" || r.Phase != string(workflow.Completed) || !r.Finished {
+			t.Fatalf("unexpected persisted interactive run: %+v", r)
+		}
+		if r.RunID == switchedView.SessionID {
+			foundSwitched = true
+		}
+	}
+	if !foundSwitched {
+		t.Fatalf("switched session %s missing from persisted runs: %+v", switchedView.SessionID, runs.Runs)
+	}
+
+	assertNoSQLiteSecrets(t, a,
+		[]byte(sessionSecret),
+		[]byte(secretKey),
+		[]byte("\x89PNG\r\n\x1a\n"),
+		[]byte("iVBORw0KGgo"),
+	)
+}
+
+func TestSessionDryRunSkipsMemoryIngestion(t *testing.T) {
+	a := diagnosticDiscoveryApp(t, "Diagnostic bank")
+	ctx := context.Background()
+	view := openTestSession(t, a, sessionRequest())
+	if _, err := a.StepSession(ctx, SessionStepRequest{SessionID: view.SessionID, Kind: "observe", Epoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, a, view.SessionID)
+	if _, err := a.StepSession(ctx, SessionStepRequest{SessionID: view.SessionID, Kind: "plan", Epoch: 1, Step: pressSearch()}); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, a, view.SessionID)
+	if _, err := a.CloseSession(ctx, SessionCloseRequest{SessionID: view.SessionID}); err != nil {
+		t.Fatal(err)
+	}
+	if closed := settle(t, a, view.SessionID).Session; !closed.Closed || closed.LastError != "" {
+		t.Fatalf("dry_run close: %+v", closed)
+	}
+	a.background.wait(10 * time.Second)
+
+	store, err := a.MemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs, err := store.ListRuns(ctx, memory.RunFilter{Application: BankApplication, Tenant: "north"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runs.TotalRuns != 0 || len(runs.Runs) != 0 {
+		t.Fatalf("pure dry_run session should skip memory ingestion, got %+v", runs)
 	}
 }

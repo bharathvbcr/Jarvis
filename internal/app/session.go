@@ -157,20 +157,21 @@ type interactiveSession struct {
 	desktop *appSession
 	exec    *discoveryExecutor
 
-	mu         sync.Mutex
-	mode       computer.SessionMode
-	epoch      uint64
-	busy       string
-	lastStep   string
-	lastResult string
-	lastError  string
-	closed     bool
-	closing    string
-	pending    []PlannedAction
-	dropped    int
-	dispatched int
-	record     func(computer.Record) error
-	clean      func(string) string
+	mu           sync.Mutex
+	mode         computer.SessionMode
+	allowedInput bool
+	epoch        uint64
+	busy         string
+	lastStep     string
+	lastResult   string
+	lastError    string
+	closed       bool
+	closing      string
+	pending      []PlannedAction
+	dropped      int
+	dispatched   int
+	record       func(computer.Record) error
+	clean        func(string) string
 
 	liveProvider string
 	audio        chan sessionAudio
@@ -237,7 +238,7 @@ func (a *App) OpenSession(ctx context.Context, req SessionOpenRequest) (SessionS
 	e.mu.Unlock()
 	s := &interactiveSession{
 		app: a, entry: e, id: e.view.RunID, actor: "human", byAgent: a.fromAgent(ctx),
-		work: make(chan sessionWork, 1), mode: mode, epoch: 1, busy: "open",
+		work: make(chan sessionWork, 1), mode: mode, allowedInput: mode.AllowsInput(), epoch: 1, busy: "open",
 		record: func(computer.Record) error { return nil }, clean: a.scrubVoiceText,
 		liveProvider: live,
 	}
@@ -478,6 +479,9 @@ func (s *interactiveSession) serve(ctx context.Context, req SessionOpenRequest, 
 		}
 		s.emitLocked(SessionEvent{Type: "session_closed", Reason: reason})
 		s.mu.Unlock()
+		if s.shouldRemember() {
+			a.rememberRun(ctx, e, binding, "interactive", recorder, failure)
+		}
 		a.finishRun(e, func(e *runEntry) {
 			e.run = nil
 			if failure != nil {
@@ -506,6 +510,9 @@ func (s *interactiveSession) serve(ctx context.Context, req SessionOpenRequest, 
 		targets: map[string]workflow.Selector{}, session: computer.Session{RunID: s.id},
 	}
 	s.exec.privacy = bankPrivacy(binding.Policy, req.Inputs)
+	e.mu.Lock()
+	e.privacy = s.exec.privacy
+	e.mu.Unlock()
 	// The watched values are the session's inputs, which attach does not change.
 	// It does replace exec.privacy, and requests scrub on other goroutines.
 	watched := s.exec.privacy.Watched
@@ -575,6 +582,12 @@ func (s *interactiveSession) dispatches() int {
 	return s.dispatched
 }
 
+func (s *interactiveSession) shouldRemember() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allowedInput || s.dispatched > 0
+}
+
 // attach opens the desktop session in mode. bank is the synthetic bank an
 // earlier attachment started, which this one goes on using.
 func (s *interactiveSession) attach(ctx context.Context, mode computer.SessionMode, pid uint32, bank *ownedBank) error {
@@ -608,6 +621,11 @@ func (s *interactiveSession) attach(ctx context.Context, mode computer.SessionMo
 	e.mu.Lock()
 	e.session, e.privacy, e.view.Mode, e.view.Observation = as.session, privacy, mode, nil
 	e.mu.Unlock()
+	if mode.AllowsInput() {
+		s.mu.Lock()
+		s.allowedInput = true
+		s.mu.Unlock()
+	}
 	return nil
 }
 
