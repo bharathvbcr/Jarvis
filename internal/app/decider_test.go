@@ -2,9 +2,12 @@ package app
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/computer"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
 type stubDeciderBackend struct {
@@ -469,5 +473,212 @@ func TestAssistSlowShadowDoesNotBlockPrimaryDeadline(t *testing.T) {
 	}
 	if routerRef == nil || routerRef.ShadowErrors() < 1 {
 		t.Fatalf("expected ShadowErrors >= 1, got %v", routerRef)
+	}
+}
+
+func TestJevDeciderCustomSlotAndSystemOneImage(t *testing.T) {
+	pngBytes := []byte("\x89PNG\r\n\x1a\nfake-png-bytes")
+	wantDataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
+
+	t.Run("systemone_slot_and_image", func(t *testing.T) {
+		var gotBody map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &gotBody)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"step_done":{"choice":"done","confidence":0.92}},"usage":{"input_tokens":120,"output_tokens":4}}`))
+		}))
+		defer srv.Close()
+
+		b, err := newJevDeciderBackend(DeciderBackendConfig{
+			Name:     "local-jev",
+			Kind:     DeciderKindJev,
+			Provider: ProviderLocal,
+			Model:    "qwen2.5-vl",
+			Endpoint: srv.URL + "/v1/systemone",
+			Wire:     DeciderWireSystemOne,
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("newJevDeciderBackend: %v", err)
+		}
+		res, err := b.Decide(context.Background(), DeciderQuestion{
+			Slot:        "step_done",
+			Prompt:      "Did it finish?",
+			ContextText: `{"task":"test"}`,
+			ImagePNG:    pngBytes,
+			Options:     []string{"done", "continue"},
+		})
+		if err != nil {
+			t.Fatalf("Decide: %v", err)
+		}
+		if res.Reading.Reading != DeciderAnswered || res.Reading.Value != "done" {
+			t.Fatalf("reading = %+v, want answered done", res.Reading)
+		}
+		if res.Usage.InputTokens != 120 || res.Usage.OutputTokens != 4 {
+			t.Fatalf("usage = %+v, want 120/4", res.Usage)
+		}
+		questions, _ := gotBody["questions"].(map[string]any)
+		if _, ok := questions["step_done"]; !ok {
+			t.Fatalf("questions = %+v, want step_done slot", questions)
+		}
+		state, _ := gotBody["state"].(map[string]any)
+		images, _ := state["images"].([]any)
+		if len(images) != 1 || images[0] != wantDataURI {
+			t.Fatalf("state.images = %+v, want [%q]", images, wantDataURI)
+		}
+	})
+
+	t.Run("gemini_custom_slot_text_only", func(t *testing.T) {
+		var gotBody map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &gotBody)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"answers":{"risk":{"choice":"safe","confidence":0.88}}}`))
+		}))
+		defer srv.Close()
+
+		t.Setenv("TEST_JEV_GEMINI_SLOT_KEY", "test-key-slot")
+		ledger, err := openCampaignLedger(t.Context(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := newJevDeciderBackend(DeciderBackendConfig{
+			Name:     "gemini-jev",
+			Kind:     DeciderKindJev,
+			Provider: ProviderGemini,
+			Model:    DiscoveryModel,
+			Endpoint: srv.URL + "/v1beta/decisions",
+			Wire:     DeciderWireGemini,
+			KeyEnv:   "TEST_JEV_GEMINI_SLOT_KEY",
+		}, nil, ledger)
+		if err != nil {
+			t.Fatalf("newJevDeciderBackend: %v", err)
+		}
+		res, err := b.Decide(context.Background(), DeciderQuestion{
+			Slot:        "risk",
+			Prompt:      "Risky?",
+			ContextText: `{"task":"test"}`,
+			ImagePNG:    pngBytes,
+			Options:     []string{"safe", "risky"},
+		})
+		if err != nil || res.Reading.Reading != DeciderAnswered || res.Reading.Value != "safe" {
+			t.Fatalf("Decide = (%+v, %v), want answered safe", res.Reading, err)
+		}
+		questions, _ := gotBody["questions"].(map[string]any)
+		if _, ok := questions["risk"]; !ok {
+			t.Fatalf("questions = %+v, want risk slot", questions)
+		}
+		if _, hasState := gotBody["state"]; hasState {
+			t.Fatalf("gemini wire unexpectedly sent state: %+v", gotBody)
+		}
+	})
+}
+
+func TestLappiDeciderCustomSlot(t *testing.T) {
+	base := "/tmp"
+	if runtime.GOOS == "windows" {
+		base = os.TempDir()
+	}
+	sockDir, err := os.MkdirTemp(base, "lappi-slot-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "d.sock")
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen unix: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var sawSlot atomic.Value
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		line, err := bufio.NewReader(conn).ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			Slots []struct {
+				Name string `json:"name"`
+			} `json:"slots"`
+		}
+		if json.Unmarshal(line, &req) == nil && len(req.Slots) > 0 {
+			sawSlot.Store(req.Slots[0].Name)
+		}
+		_, _ = conn.Write([]byte(`{"schema_version":1,"status":"ok","slots":{"risk":{"value":"risky","score":0.91}}}` + "\n"))
+	}()
+
+	b, err := newLappiDeciderBackend(DeciderBackendConfig{
+		Name:   "local-lappi",
+		Kind:   DeciderKindLappi,
+		Model:  "lappi-small",
+		Socket: sockPath,
+	})
+	if err != nil {
+		t.Fatalf("newLappiDeciderBackend: %v", err)
+	}
+	res, err := b.Decide(context.Background(), DeciderQuestion{
+		Task:    "jarvis.discovery.risk",
+		Slot:    "risk",
+		Prompt:  "Is it risky?",
+		Options: []string{"safe", "risky"},
+	})
+	if err != nil || res.Reading.Reading != DeciderAnswered || res.Reading.Value != "risky" {
+		t.Fatalf("Decide = (%+v, %v), want answered risky", res.Reading, err)
+	}
+	if got, _ := sawSlot.Load().(string); got != "risk" {
+		t.Fatalf("lappi saw slot %q, want risk", got)
+	}
+}
+
+func TestLLMDeciderJSONModeAttachesImageAndTracksUsage(t *testing.T) {
+	pngBytes := []byte("\x89PNG\r\n\x1a\njson-mode-image")
+	var gotReq llm.Request
+	provider := &fakeAssistProvider{streamFn: func(_ context.Context, req llm.Request) (llm.Stream, error) {
+		gotReq = req
+		return &staticStream{resp: llm.Response{
+			Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: `{"step_done":"done"}`}}},
+			Usage:   llm.Usage{InputTokens: 42, OutputTokens: 7},
+		}}, nil
+	}}
+	b := &llmDeciderBackend{
+		name:         "gemini",
+		providerName: ProviderGemini,
+		model:        "gemini-2.5-flash",
+		provider:     provider,
+		jsonMode:     true,
+	}
+	res, err := b.Decide(context.Background(), DeciderQuestion{
+		Slot:        "step_done",
+		Prompt:      "Did the press finish?",
+		ContextText: `{"task":"press Search"}`,
+		ImagePNG:    pngBytes,
+		Options:     []string{"done", "continue"},
+	})
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if res.Reading.Reading != DeciderAnswered || res.Reading.Value != "done" {
+		t.Fatalf("reading = %+v, want answered done", res.Reading)
+	}
+	if res.Usage.InputTokens != 42 || res.Usage.OutputTokens != 7 {
+		t.Fatalf("usage = %+v, want 42/7", res.Usage)
+	}
+	if !gotReq.OneShot || len(gotReq.Tools) != 0 {
+		t.Fatalf("req OneShot=%v Tools=%d, want OneShot=true Tools=0", gotReq.OneShot, len(gotReq.Tools))
+	}
+	if len(gotReq.Messages) != 1 || len(gotReq.Messages[0].Content) != 2 {
+		t.Fatalf("messages = %+v, want 1 message with text + image blocks", gotReq.Messages)
+	}
+	img, ok := gotReq.Messages[0].Content[1].(llm.ImageBlock)
+	if !ok || img.MediaType != "image/png" || !bytes.Equal(img.Data, pngBytes) {
+		t.Fatalf("image block = %+v, want image/png with %d bytes", gotReq.Messages[0].Content[1], len(pngBytes))
 	}
 }

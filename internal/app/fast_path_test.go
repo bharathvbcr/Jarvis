@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Jarvis/internal/decide"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -278,22 +277,20 @@ func TestInstantCommandMatcherPolicyEnforcementAndEscalation(t *testing.T) {
 
 type mockDecideBackend struct {
 	name    string
-	reading decide.Reading
+	reading DeciderReading
 	value   string
 	err     error
 }
 
-func (m mockDecideBackend) Name() string       { return m.name }
-func (m mockDecideBackend) Serves(string) bool { return true }
-func (m mockDecideBackend) Decide(_ context.Context, q decide.Question) (decide.Answer, error) {
+func (m mockDecideBackend) Name() string          { return m.name }
+func (m mockDecideBackend) Provider() string      { return m.name }
+func (m mockDecideBackend) Model() string         { return m.name }
+func (m mockDecideBackend) PriceRevision() string { return localPriceRevision }
+func (m mockDecideBackend) Decide(_ context.Context, _ DeciderQuestion) (DeciderBackendResult, error) {
 	if m.err != nil {
-		return decide.Answer{}, m.err
+		return DeciderBackendResult{}, m.err
 	}
-	slots := make(map[string]decide.SlotReading, len(q.Slots))
-	for _, s := range q.Slots {
-		slots[s.Name] = decide.SlotReading{Reading: m.reading, Value: m.value}
-	}
-	return decide.Answer{Backend: m.name, Slots: slots}, nil
+	return DeciderBackendResult{Reading: DeciderSlotReading{Reading: m.reading, Value: m.value}}, nil
 }
 
 func TestSplitDeciderRoutesStepDoneAndTargetWithFallbackAndRule7(t *testing.T) {
@@ -309,7 +306,7 @@ func TestSplitDeciderRoutesStepDoneAndTargetWithFallbackAndRule7(t *testing.T) {
 	}
 
 	// 1. Fast backend answers step_done cleanly.
-	rFast := decide.NewRouter(mockDecideBackend{name: "lappi", reading: decide.Answered, value: "done"})
+	rFast := NewDeciderRouter(mockDecideBackend{name: "lappi", reading: DeciderAnswered, value: "done"})
 	sd := newSplitDecider(rFast, nil)
 	out := sd.ask(context.Background(), "Search member", []splitQuestion{{Kind: decisionStepDone, Prompt: "Done?", Observation: &obs}})[0]
 	if !out.is("done") || out.Audit.Fallback || out.Audit.Backend != "lappi" {
@@ -317,7 +314,7 @@ func TestSplitDeciderRoutesStepDoneAndTargetWithFallbackAndRule7(t *testing.T) {
 	}
 
 	// 2. Multiple-choice target routing selects from policy-approved options only.
-	rRoute := decide.NewRouter(mockDecideBackend{name: "jev", reading: decide.Answered, value: "Search"})
+	rRoute := NewDeciderRouter(mockDecideBackend{name: "jev", reading: DeciderAnswered, value: "Search"})
 	sdRoute := newSplitDecider(rRoute, nil)
 	target, decided, audit := sdRoute.routeTarget(context.Background(), "Search member", obs, policy)
 	if !decided || target != "Search" || audit.Fallback || audit.Backend != "jev" {
@@ -326,10 +323,10 @@ func TestSplitDeciderRoutesStepDoneAndTargetWithFallbackAndRule7(t *testing.T) {
 
 	// 3. Rule 7: if a backend tries to return a policy-excluded target ("Confirm creation"),
 	// Router sanitizes it to Failed and SplitDecider falls back to gemini-3.8-flash.
-	rRogue := decide.NewRouter(mockDecideBackend{name: "rogue", reading: decide.Answered, value: "Confirm creation"})
+	rRogue := NewDeciderRouter(mockDecideBackend{name: "rogue", reading: DeciderAnswered, value: "Confirm creation"})
 	sdRogue := newSplitDecider(rRogue, nil)
 	target, decided, audit = sdRogue.routeTarget(context.Background(), "Confirm", obs, policy)
-	if decided || target != "" || !audit.Fallback || audit.Reading != string(decide.Failed) {
+	if decided || target != "" || !audit.Fallback || audit.Reading != string(DeciderFailed) {
 		t.Fatalf("Rule 7 violation not caught: target=%q decided=%v audit=%+v", target, decided, audit)
 	}
 
@@ -338,13 +335,13 @@ func TestSplitDeciderRoutesStepDoneAndTargetWithFallbackAndRule7(t *testing.T) {
 		name    string
 		backend mockDecideBackend
 	}{
-		{"abstained", mockDecideBackend{name: "lappi", reading: decide.Abstained}},
-		{"refused", mockDecideBackend{name: "lappi", reading: decide.Refused}},
-		{"failed", mockDecideBackend{name: "lappi", reading: decide.Failed}},
+		{"abstained", mockDecideBackend{name: "lappi", reading: DeciderAbstained}},
+		{"refused", mockDecideBackend{name: "lappi", reading: DeciderRefused}},
+		{"failed", mockDecideBackend{name: "lappi", reading: DeciderFailed}},
 		{"unavailable", mockDecideBackend{name: "lappi", err: errors.New("socket timeout")}},
 	} {
 		t.Run("fallback_"+tc.name, func(t *testing.T) {
-			s := newSplitDecider(decide.NewRouter(tc.backend), nil)
+			s := newSplitDecider(NewDeciderRouter(tc.backend), nil)
 			res := s.ask(context.Background(), "Search member", []splitQuestion{{Kind: decisionStepDone, Prompt: "Done?", Observation: &obs}})[0]
 			if res.Decided || !res.Audit.Fallback {
 				t.Fatalf("expected fallback for %s, got %+v", tc.name, res)

@@ -3,14 +3,12 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"image"
 	"image/color"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Jarvis/internal/decide"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
@@ -168,10 +166,15 @@ func (refusingProvider) Stream(context.Context, llm.Request) (llm.Stream, error)
 
 func TestDiscoveryDeciderWithARefusedKeyIsLatched(t *testing.T) {
 	var latch authLatch
-	b := &llmDecideBackend{name: "b", model: "m", provider: refusingProvider{}, rejected: func() { latch.set("k") }}
-	_, err := b.Decide(context.Background(), decide.Question{})
-	if !errors.Is(err, decide.ErrAuth) || !latch.has("k") {
-		t.Fatalf("err = %v, latched = %v", err, latch.has("k"))
+	b := &llmDeciderBackend{name: "b", providerName: "x", model: "m", provider: refusingProvider{}, jsonMode: true}
+	r := NewDeciderRouter(b)
+	r.rejected = &latch
+	ans, err := r.Route(context.Background(), DeciderQuestion{Slot: "risk", Prompt: "risk?", Options: []string{"safe", "risky"}})
+	if err != nil {
+		t.Fatalf("Route: %v", err)
+	}
+	if ans.Primary.Reading != DeciderUnavailable || ans.Primary.Detail != "auth" || !latch.has(backendAuthKey(b)) {
+		t.Fatalf("primary = %+v, latched = %v", ans.Primary, latch.has(backendAuthKey(b)))
 	}
 }
 
