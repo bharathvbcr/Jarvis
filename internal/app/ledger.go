@@ -41,7 +41,53 @@ const (
 	campaignLiveVideoInputRate  int64 = 3000  // $3.00 / 1M video/frame input tokens
 )
 
-// LiveMediaUsage holds per-modality token counts from a Gemini Live session
+type liveMediaRates struct {
+	TextInput   int64
+	TextOutput  int64
+	AudioInput  int64
+	AudioOutput int64
+	VideoInput  int64
+}
+
+var (
+	geminiLiveMediaRates = liveMediaRates{
+		TextInput:   campaignLedgerPrices.Input,
+		TextOutput:  campaignLedgerPrices.Output,
+		AudioInput:  campaignLiveAudioInputRate,
+		AudioOutput: campaignLiveAudioOutputRate,
+		VideoInput:  campaignLiveVideoInputRate,
+	}
+	openAILiveMediaRates = liveMediaRates{
+		TextInput:   5000,  // $5.00 / 1M text input tokens
+		TextOutput:  20000, // $20.00 / 1M text output tokens
+		AudioInput:  40000, // $40.00 / 1M audio input tokens
+		AudioOutput: 80000, // $80.00 / 1M audio output tokens
+		VideoInput:  40000, // $40.00 / 1M image/video input tokens
+	}
+	qwenLiveMediaRates = liveMediaRates{
+		TextInput:   2000,  // $2.00 / 1M text input tokens
+		TextOutput:  8000,  // $8.00 / 1M text output tokens
+		AudioInput:  10000, // $10.00 / 1M audio input tokens
+		AudioOutput: 25000, // $25.00 / 1M audio output tokens
+		VideoInput:  10000, // $10.00 / 1M image/video input tokens
+	}
+)
+
+func liveMediaRatesForProvider(provider string) liveMediaRates {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "", voice.LiveProviderGemini:
+		return geminiLiveMediaRates
+	case voice.LiveProviderOpenAI:
+		return openAILiveMediaRates
+	case voice.LiveProviderQwen:
+		return qwenLiveMediaRates
+	default:
+		// Conservative ceiling so an unknown provider can never under-charge.
+		return openAILiveMediaRates
+	}
+}
+
+// LiveMediaUsage holds per-modality token counts from a live voice session
 // turn for campaign budget metering.
 type LiveMediaUsage struct {
 	TextInputTokens   int `json:"text_input_tokens,omitempty"`
@@ -52,18 +98,25 @@ type LiveMediaUsage struct {
 }
 
 // ComputeLiveMediaChargeNanoUSD computes the conservative nano-USD charge for
-// live text, audio, and video tokens.
+// Gemini live text, audio, and video tokens.
 func ComputeLiveMediaChargeNanoUSD(u LiveMediaUsage) (int64, error) {
+	return ComputeLiveMediaChargeForProviderNanoUSD(voice.LiveProviderGemini, u)
+}
+
+// ComputeLiveMediaChargeForProviderNanoUSD computes the conservative nano-USD
+// charge for live text, audio, and video tokens using provider's modality rates.
+func ComputeLiveMediaChargeForProviderNanoUSD(provider string, u LiveMediaUsage) (int64, error) {
 	if u.TextInputTokens < 0 || u.TextOutputTokens < 0 ||
 		u.AudioInputTokens < 0 || u.AudioOutputTokens < 0 ||
 		u.VideoInputTokens < 0 {
 		return 0, errors.New("live media token counts must be non-negative")
 	}
-	charge := int64(u.TextInputTokens)*campaignLedgerPrices.Input +
-		int64(u.TextOutputTokens)*campaignLedgerPrices.Output +
-		int64(u.AudioInputTokens)*campaignLiveAudioInputRate +
-		int64(u.AudioOutputTokens)*campaignLiveAudioOutputRate +
-		int64(u.VideoInputTokens)*campaignLiveVideoInputRate
+	rates := liveMediaRatesForProvider(provider)
+	charge := int64(u.TextInputTokens)*rates.TextInput +
+		int64(u.TextOutputTokens)*rates.TextOutput +
+		int64(u.AudioInputTokens)*rates.AudioInput +
+		int64(u.AudioOutputTokens)*rates.AudioOutput +
+		int64(u.VideoInputTokens)*rates.VideoInput
 	return charge, nil
 }
 
@@ -94,12 +147,13 @@ func liveMediaUsage(u voice.LiveUsage) LiveMediaUsage {
 // is what keeps the campaign cap enforced while tokens are still unreported.
 const liveHoldNanoUSD int64 = 100_000_000
 
-// liveMeter charges one Gemini Live session to the campaign ledger. It always
+// liveMeter charges one live voice session to the campaign ledger. It always
 // carries one open reservation; when the ledger refuses the next one, charge
 // returns the error and the session has to stop.
 type liveMeter struct {
-	ledger *budget.Ledger
-	model  string
+	ledger   *budget.Ledger
+	provider string
+	model    string
 
 	mu         sync.Mutex
 	id         uint64
@@ -108,15 +162,23 @@ type liveMeter struct {
 }
 
 func newLiveMeter(ctx context.Context, ledger *budget.Ledger, model string) (*liveMeter, error) {
+	return newLiveMeterForProvider(ctx, ledger, voice.LiveProviderGemini, model)
+}
+
+func newLiveMeterForProvider(ctx context.Context, ledger *budget.Ledger, provider, model string) (*liveMeter, error) {
 	if ledger == nil {
 		return nil, errors.New("campaign ledger is required")
 	}
-	m := &liveMeter{ledger: ledger, model: model}
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == "" {
+		provider = voice.LiveProviderGemini
+	}
+	m := &liveMeter{ledger: ledger, provider: provider, model: model}
 	return m, m.hold(ctx)
 }
 
 func (m *liveMeter) hold(ctx context.Context) error {
-	id, err := m.ledger.Reserve(ctx, budget.ReserveRequest{Provider: "gemini", Model: m.model, AmountNanoUSD: liveHoldNanoUSD})
+	id, err := m.ledger.Reserve(ctx, budget.ReserveRequest{Provider: m.provider, Model: m.model, AmountNanoUSD: liveHoldNanoUSD})
 	if err != nil {
 		return fmt.Errorf("reserve live voice budget: %w", err)
 	}
@@ -137,7 +199,11 @@ func (m *liveMeter) touch() {
 // charge settles u against the open hold, then opens the next hold. The charge
 // it returns was recorded even when err reports that the next hold was refused.
 func (m *liveMeter) charge(ctx context.Context, u LiveMediaUsage) (int64, error) {
-	charge, err := ComputeLiveMediaChargeNanoUSD(u)
+	provider := voice.LiveProviderGemini
+	if m != nil && m.provider != "" {
+		provider = m.provider
+	}
+	charge, err := ComputeLiveMediaChargeForProviderNanoUSD(provider, u)
 	if err != nil {
 		return 0, err
 	}
@@ -159,7 +225,7 @@ func (m *liveMeter) charge(ctx context.Context, u LiveMediaUsage) (int64, error)
 	}
 	m.held = false
 	if _, err := m.ledger.Settle(ctx, budget.SettleRequest{
-		AttemptID: m.id, Provider: "gemini", Model: m.model, ChargeNanoUSD: charge,
+		AttemptID: m.id, Provider: m.provider, Model: m.model, ChargeNanoUSD: charge,
 		Usage: llm.Usage{
 			InputTokens:  u.TextInputTokens + u.AudioInputTokens + u.VideoInputTokens,
 			OutputTokens: u.TextOutputTokens + u.AudioOutputTokens,

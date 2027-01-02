@@ -14,10 +14,12 @@ import (
 )
 
 const (
-	liveProviderGemini = "gemini"
+	liveProviderGemini = voice.LiveProviderGemini
+	liveProviderOpenAI = voice.LiveProviderOpenAI
+	liveProviderQwen   = voice.LiveProviderQwen
 	// liveProviderFixture answers offline, with silence for speech. It needs no
 	// key and spends nothing.
-	liveProviderFixture = "fixture"
+	liveProviderFixture = voice.LiveProviderFixture
 
 	liveOutputRateHz = 24000
 	// sessionAudioChunk is about 100 ms of 16 kHz speech, the size live models
@@ -39,10 +41,10 @@ func normalizeLiveProvider(name string, enabled bool) (string, error) {
 		return "", nil
 	case name == "":
 		return liveProviderGemini, nil
-	case name == liveProviderGemini || name == liveProviderFixture:
+	case name == liveProviderGemini || name == liveProviderOpenAI || name == liveProviderQwen || name == liveProviderFixture:
 		return name, nil
 	}
-	return "", fmt.Errorf("live provider must be %s or %s", liveProviderGemini, liveProviderFixture)
+	return "", fmt.Errorf("live provider must be one of %s", strings.Join(voice.LiveProviders(), ", "))
 }
 
 type sessionAudio struct {
@@ -75,7 +77,12 @@ func (s *sessionAudioSource) NextChunk(ctx context.Context) ([]byte, int, error)
 // billed to the campaign ledger by StartVoice and never drives the desktop.
 func (s *interactiveSession) startVoice(ctx context.Context) error {
 	audio := make(chan sessionAudio, 4)
-	req := VoiceStartRequest{Audio: &sessionAudioSource{in: audio}, Notify: s.onVoice, SystemInstruction: sessionVoiceInstruction}
+	req := VoiceStartRequest{
+		Provider:          s.liveProvider,
+		Audio:             &sessionAudioSource{in: audio},
+		Notify:            s.onVoice,
+		SystemInstruction: sessionVoiceInstruction,
+	}
 	if s.liveProvider == liveProviderFixture {
 		req.offline = newFixtureLive()
 	}

@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +23,7 @@ import (
 // voiceToolRefused is the notification for a tool call the model made.
 const voiceToolRefused = "tool_refused"
 
-// VoiceStartRequest configures an opt-in Gemini Live voice session on the host.
+// VoiceStartRequest configures an opt-in live voice session on the host.
 type VoiceStartRequest struct {
 	// Endpoint receives the API key and raw audio, Audio is the only thing a
 	// session listens to, and Notify sees its events. None can come from an RPC.
@@ -32,6 +34,7 @@ type VoiceStartRequest struct {
 	// needs no key and is not metered.
 	offline voice.LiveSession
 
+	Provider          string `json:"provider,omitempty"`
 	Model             string `json:"model,omitempty"`
 	SystemInstruction string `json:"system_instruction,omitempty"`
 	VoiceName         string `json:"voice_name,omitempty"`
@@ -126,6 +129,7 @@ func (a *App) configureVoice(register opRegistrar) error {
 // strings. It cannot recognise other sensitive speech, such as a member's data.
 func (a *App) scrubVoiceText(text string) string {
 	scrubber := a.newScrubber()
+	llmrouter.WatchKeyEnv(scrubber, "DASHSCOPE_API_KEY")
 	return scrubber.Clean(text)
 }
 
@@ -151,7 +155,7 @@ func (m meteredAudio) NextChunk(ctx context.Context) ([]byte, int, error) {
 	return pcm, rate, err
 }
 
-// StartVoice opens an opt-in Gemini Live voice session over req.Audio. Usage is
+// StartVoice opens an opt-in live voice session over req.Audio. Usage is
 // metered against the campaign ledger, and a session that cannot be metered
 // does not start or does not go on. The app captures no microphone or screen
 // and plays no audio, so without an audio source there is nothing to start.
@@ -162,16 +166,25 @@ func (a *App) StartVoice(ctx context.Context, req VoiceStartRequest) (VoiceStatu
 	if req.Audio == nil {
 		return VoiceStatus{}, errors.New("no audio source: this host captures no microphone; pipe PCM16LE audio to jarvis voice --mode live --audio-in -")
 	}
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	if provider == "" {
+		provider = voice.LiveProviderGemini
+	}
+	spec, ok := voice.LookupLiveProvider(provider)
+	if !ok {
+		return VoiceStatus{}, fmt.Errorf("live provider must be one of %s", strings.Join(voice.LiveProviders(), ", "))
+	}
+	req.Provider = spec.Name
 	if req.Endpoint == "" {
-		req.Endpoint = voice.DefaultGeminiLiveEndpoint
+		req.Endpoint = spec.DefaultEndpoint
 	}
 	if req.Model == "" {
-		req.Model = voice.DefaultGeminiLiveModel
+		req.Model = spec.DefaultModel
 	}
-	if err := voice.ValidateLiveEndpoint(req.Endpoint); err != nil {
+	if err := voice.ValidateLiveEndpointForProvider(req.Provider, req.Endpoint); err != nil {
 		return VoiceStatus{}, err
 	}
-	if err := voice.ValidateLiveModel(req.Model); err != nil {
+	if err := voice.ValidateLiveModelForProvider(req.Provider, req.Model); err != nil {
 		return VoiceStatus{}, err
 	}
 
@@ -280,27 +293,36 @@ func (a *App) connectVoice(ctx context.Context, req VoiceStartRequest) (voice.Li
 	if req.offline != nil {
 		return req.offline, nil, req.offline.Connect(ctx)
 	}
-	secret, err := a.voiceCredential(req.Endpoint)
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	if provider == "" {
+		provider = voice.LiveProviderGemini
+	}
+	if provider == voice.LiveProviderFixture {
+		session := voice.NewFixtureLiveSession(voice.LiveSessionConfig{
+			Model:             req.Model,
+			SystemInstruction: req.SystemInstruction,
+			VoiceName:         req.VoiceName,
+			Scrubber:          a.scrubVoiceText,
+		})
+		return session, nil, session.Connect(ctx)
+	}
+	secret, err := a.voiceCredentialForProvider(provider, req.Endpoint)
 	if err != nil {
 		return nil, nil, err
 	}
 	apiKey, err := secret.Reveal()
 	if err != nil {
-		return nil, nil, fmt.Errorf("resolve gemini credential: %w", err)
+		return nil, nil, fmt.Errorf("resolve %s credential: %w", provider, err)
 	}
 	ledger, err := openCampaignLedger(ctx, a.cfg.Root)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open campaign ledger: %w", err)
 	}
-	meter, err := newLiveMeter(ctx, ledger, req.Model)
+	meter, err := newLiveMeterForProvider(ctx, ledger, provider, req.Model)
 	if err != nil {
 		return nil, nil, err
 	}
-	newSession := a.voice.newSession
-	if newSession == nil {
-		newSession = func(cfg voice.GeminiLiveConfig) voice.LiveSession { return voice.NewGeminiLiveSession(cfg) }
-	}
-	session := newSession(voice.GeminiLiveConfig{
+	cfg := voice.LiveSessionConfig{
 		Endpoint:          req.Endpoint,
 		Model:             req.Model,
 		APIKey:            apiKey,
@@ -308,17 +330,39 @@ func (a *App) connectVoice(ctx context.Context, req VoiceStartRequest) (voice.Li
 		VoiceName:         req.VoiceName,
 		ResumptionHandle:  req.ResumptionHandle,
 		Scrubber:          a.scrubVoiceText,
-	})
+	}
+	var session voice.LiveSession
+	if a.voice.newSession != nil {
+		session = a.voice.newSession(cfg)
+	} else {
+		session, err = voice.NewLiveSession(provider, cfg)
+		if err != nil {
+			return nil, nil, errors.Join(err, meter.close(ctx))
+		}
+	}
 	if err := session.Connect(ctx); err != nil {
 		return nil, nil, errors.Join(err, session.Close(), meter.close(ctx))
 	}
 	return session, meter, nil
 }
 
-// voiceCredential returns the Gemini key bound to the live endpoint's host. The
-// workbench or GEMINI_API_KEY key is Google's: another host needs a key of its
-// own, set for that host.
+// voiceCredential returns the Gemini key bound to the live endpoint's host.
 func (a *App) voiceCredential(endpoint string) (credentials.Secret, error) {
+	return a.voiceCredentialForProvider(voice.LiveProviderGemini, endpoint)
+}
+
+// voiceCredentialForProvider returns the provider key bound to the live
+// endpoint's host. Each vendor's key is only sent to that vendor's allowlisted
+// host; a loopback relay requires its own explicit host-bound key.
+func (a *App) voiceCredentialForProvider(provider, endpoint string) (credentials.Secret, error) {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == "" {
+		provider = voice.LiveProviderGemini
+	}
+	spec, ok := voice.LookupLiveProvider(provider)
+	if !ok {
+		return credentials.Secret{}, fmt.Errorf("live voice: unknown provider %q", provider)
+	}
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return credentials.Secret{}, errors.New("invalid live endpoint URL")
@@ -327,12 +371,33 @@ func (a *App) voiceCredential(endpoint string) (credentials.Secret, error) {
 	if strings.EqualFold(u.Scheme, "ws") {
 		scheme = "http"
 	}
-	secret, err := llmrouter.Credential(a.credentials, llmrouter.Target{Provider: llmrouter.Gemini, Endpoint: scheme + "://" + u.Host})
+	httpEndpoint := scheme + "://" + u.Host
+
+	var secret credentials.Secret
+	switch provider {
+	case voice.LiveProviderGemini:
+		secret, err = llmrouter.Credential(a.credentials, llmrouter.Target{Provider: llmrouter.Gemini, Endpoint: httpEndpoint})
+	case voice.LiveProviderOpenAI:
+		secret, err = llmrouter.Credential(a.credentials, llmrouter.Target{Provider: llmrouter.OpenAI, Endpoint: httpEndpoint})
+	case voice.LiveProviderQwen:
+		secret, err = llmrouter.Credential(a.credentials, llmrouter.Target{Provider: llmrouter.OpenAICompat, Endpoint: httpEndpoint})
+		if (err != nil || !secret.Present()) && slices.ContainsFunc(spec.AllowedHosts, func(allowed string) bool {
+			return strings.EqualFold(u.Hostname(), allowed)
+		}) {
+			secret, err = llmrouter.Credential(a.credentials, llmrouter.Target{
+				Provider: llmrouter.OpenAICompat,
+				Endpoint: httpEndpoint,
+				KeyEnv:   "DASHSCOPE_API_KEY",
+			})
+		}
+	default:
+		return credentials.Secret{}, fmt.Errorf("live voice: provider %q does not use remote credentials", provider)
+	}
 	if err != nil {
 		return credentials.Secret{}, fmt.Errorf("live voice: %w", err)
 	}
 	if !secret.Present() {
-		return credentials.Secret{}, fmt.Errorf("live voice: no Gemini key is bound to %s", u.Host)
+		return credentials.Secret{}, fmt.Errorf("live voice: no %s key is bound to %s", provider, u.Host)
 	}
 	return secret, nil
 }
@@ -456,4 +521,137 @@ func (a *App) TranscribeLocal(ctx context.Context, req VoiceTranscribeRequest) (
 		return "", errors.New(a.scrubVoiceText(err.Error()))
 	}
 	return a.scrubVoiceText(text), nil
+}
+
+// VoiceTranscribeStreamRequest configures continuous local STT segmented by
+// pure-Go EnergyVAD.
+type VoiceTranscribeStreamRequest struct {
+	Audio        io.Reader
+	SampleRate   int
+	LoopbackURL  string
+	Model        string
+	Language     string
+	WorkerCmd    string
+	WorkerArgs   []string
+	VADConfig    voice.EnergyVADConfig
+	OnTranscript func(VoiceTranscribeResult) error
+}
+
+// TranscribeStream reads a continuous mono PCM16LE stream, segments spoken
+// utterances with EnergyVAD, filters silent segments with HeardSpeech, cleans
+// non-speech tags with CleanTranscript, scrubs credentials, and invokes
+// OnTranscript as each utterance completes without waiting for EOF.
+func (a *App) TranscribeStream(ctx context.Context, req VoiceTranscribeStreamRequest) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if req.Audio == nil {
+		return errors.New("audio reader is required")
+	}
+	hasWorker, hasURL := strings.TrimSpace(req.WorkerCmd) != "", strings.TrimSpace(req.LoopbackURL) != ""
+	if hasWorker && hasURL {
+		return errors.New("choose one local STT backend: a loopback URL or a worker")
+	}
+	rate := cmp.Or(req.SampleRate, voice.TargetSampleRate)
+	if err := voice.ValidatePCM16LE(nil, rate); err != nil {
+		return err
+	}
+
+	var transcriber voice.Transcriber
+	switch {
+	case hasWorker:
+		w, err := voice.NewSubprocessTranscriber(voice.SubprocessSTTConfig{
+			Command: req.WorkerCmd,
+			Args:    req.WorkerArgs,
+		})
+		if err != nil {
+			return err
+		}
+		defer w.Close()
+		transcriber = w
+	case hasURL:
+		l, err := voice.NewLoopbackSTT(voice.LoopbackSTTConfig{
+			BaseURL:  req.LoopbackURL,
+			Model:    req.Model,
+			Language: req.Language,
+		})
+		if err != nil {
+			return err
+		}
+		transcriber = l
+	default:
+		return errors.New("local STT needs a backend: loopback_url, or --stt-worker on the CLI")
+	}
+
+	vadCfg := req.VADConfig
+	vadCfg.SampleRate = rate
+	vad := voice.NewEnergyVAD(vadCfg)
+
+	emitSegment := func(pcm []byte) error {
+		if !voice.HeardSpeech(pcm, rate) {
+			return nil
+		}
+		text, err := transcriber.Transcribe(ctx, pcm, rate)
+		if err != nil {
+			return errors.New(a.scrubVoiceText(err.Error()))
+		}
+		text = voice.CleanTranscript(text)
+		text = a.scrubVoiceText(text)
+		if text == "" {
+			return nil
+		}
+		if req.OnTranscript != nil {
+			return req.OnTranscript(VoiceTranscribeResult{Text: text})
+		}
+		return nil
+	}
+
+	chunkBytes := 2 * max(rate/50, 1) // 20ms frame
+	buf := make([]byte, chunkBytes)
+	var carry byte
+	hasCarry := false
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, readErr := req.Audio.Read(buf)
+		if n > 0 {
+			var chunk []byte
+			if hasCarry {
+				chunk = make([]byte, 0, n+1)
+				chunk = append(chunk, carry)
+				chunk = append(chunk, buf[:n]...)
+				hasCarry = false
+			} else {
+				chunk = buf[:n]
+			}
+			if len(chunk)%2 != 0 {
+				carry = chunk[len(chunk)-1]
+				hasCarry = true
+				chunk = chunk[:len(chunk)-1]
+			}
+			if len(chunk) > 0 {
+				for _, seg := range vad.ProcessChunk(chunk) {
+					if err := emitSegment(seg); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				if hasCarry {
+					return errors.New("audio input ends in the middle of a 16-bit sample")
+				}
+				if tail := vad.Flush(); len(tail) > 0 {
+					if err := emitSegment(tail); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			return fmt.Errorf("read audio input: %w", readErr)
+		}
+	}
 }
