@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 )
 
 const (
@@ -30,6 +31,22 @@ type DiagnosticCheck struct {
 	Remediation string `json:"remediation,omitempty"`
 }
 
+type brokerOCRProbe struct {
+	Backend string `json:"backend"`
+	State   string `json:"state"`
+}
+
+type brokerWaylandPortalProbe struct {
+	Backend         string `json:"backend"`
+	ScreenCast      string `json:"screen_cast"`
+	RemoteDesktop   string `json:"remote_desktop"`
+	GlobalShortcuts string `json:"global_shortcuts"`
+	PipeWire        string `json:"pipewire"`
+	StreamReader    string `json:"stream_reader"`
+	GrantState      string `json:"grant_state"`
+	UnattendedInput string `json:"unattended_input"`
+}
+
 type brokerProbePayload struct {
 	ProtocolVersion *int   `json:"protocol_version,omitempty"`
 	Platform        string `json:"platform"`
@@ -40,14 +57,17 @@ type brokerProbePayload struct {
 		AccessKitActivation string `json:"accesskit_activation"`
 	} `json:"accessibility"`
 	ScreenCapture struct {
-		Backend string `json:"backend"`
-		Scope   string `json:"scope"`
-		State   string `json:"state"`
+		Backend                  string `json:"backend"`
+		Scope                    string `json:"scope"`
+		State                    string `json:"state"`
+		PreEncodePasswordMasking bool   `json:"pre_encode_password_masking"`
 	} `json:"screen_capture"`
+	OCR           *brokerOCRProbe           `json:"ocr,omitempty"`
+	WaylandPortal *brokerWaylandPortalProbe `json:"wayland_portal,omitempty"`
 }
 
 func finalizeDiagnostic(d Diagnostic) Diagnostic {
-	checks := make([]DiagnosticCheck, 0, 6)
+	checks := make([]DiagnosticCheck, 0, 7)
 
 	checks = append(checks, checkBinaries(d))
 	checks = append(checks, checkGusset(d))
@@ -56,6 +76,9 @@ func finalizeDiagnostic(d Diagnostic) Diagnostic {
 	checks = append(checks, probeCheck)
 	checks = append(checks, checkAccessibility(d.Platform, probe, probeOK))
 	checks = append(checks, checkScreenCapture(d.Platform, probe, probeOK))
+	if ocrCheck, ok := checkOCR(probe, probeOK); ok {
+		checks = append(checks, ocrCheck)
+	}
 	checks = append(checks, checkProfileCredentials(d)...)
 
 	ready := true
@@ -219,6 +242,7 @@ func checkBrokerProbe(d Diagnostic) (brokerProbePayload, DiagnosticCheck, bool) 
 			Remediation: "Rebuild the native broker binary with `go run ./cmd/dev build`.",
 		}, false
 	}
+	probe.ScreenCapture.PreEncodePasswordMasking = computer.HasPreEncodePasswordMasking(d.Broker)
 	if probe.ProtocolVersion != nil && *probe.ProtocolVersion != expectedBrokerProtocolVersion {
 		return brokerProbePayload{}, DiagnosticCheck{
 			ID:          "broker_probe",
@@ -424,31 +448,52 @@ func accessibilityRemediation(platform string) string {
 	}
 }
 
-// checkScreenCapture words the check for the backend the broker reports. The
-// portal/PipeWire and WGC branches run only for a broker that names those
-// backends itself; the pinned Manvi broker reports x11_get_image and
-// gdi_print_window and gets the messages for those.
+// checkScreenCapture words the check for the backend the broker reports,
+// including Wayland portal/PipeWire (xdg_desktop_portal_screencast and
+// xdg_portal_pipewire), Windows WGC (wgc_d3d11), X11, GDI, and pre-encode
+// password masking status.
 func checkScreenCapture(platform string, probe brokerProbePayload, probeOK bool) DiagnosticCheck {
 	plat := normalizedPlatform(platform)
+	var check DiagnosticCheck
 	if probeOK {
 		session := strings.ToLower(strings.TrimSpace(probe.Session))
 		backend := strings.ToLower(strings.TrimSpace(probe.ScreenCapture.Backend))
-		if plat == "linux" && (session == "wayland" || backend == "xdg_portal_pipewire") {
+		switch {
+		case plat == "linux" && (session == "wayland" || backend == "xdg_desktop_portal_screencast" || backend == "xdg_portal_pipewire"):
 			waylandSpec := screenCaptureCheckSpec
+			passDetail := "Wayland portal/PipeWire window capture is available."
+			failDefault := "Wayland portal/PipeWire window capture is unavailable."
+			failFormat := "Wayland portal/PipeWire window capture state is %s."
+			remediation := "Ensure xdg-desktop-portal (ScreenCast and RemoteDesktop) and PipeWire are running in your Wayland desktop session, or run inside an X11 session with DISPLAY set."
+			if wp := probe.WaylandPortal; wp != nil {
+				streamReader := strings.ToLower(strings.TrimSpace(wp.StreamReader))
+				if streamReader == "" {
+					streamReader = "unavailable"
+				}
+				portalSummary := fmt.Sprintf("backend=%s, wayland_portal.stream_reader=%s", backend, streamReader)
+				if sc := strings.TrimSpace(wp.ScreenCast); sc != "" {
+					portalSummary += ", screen_cast=" + sc
+				}
+				if pw := strings.TrimSpace(wp.PipeWire); pw != "" {
+					portalSummary += ", pipewire=" + pw
+				}
+				failDefault = fmt.Sprintf("Wayland portal/PipeWire window capture is unavailable (%s).", portalSummary)
+				failFormat = fmt.Sprintf("Wayland portal/PipeWire window capture state is %%s (%s).", portalSummary)
+				if streamReader != "available" {
+					remediation = "Wayland capture requires an xdg-desktop-portal PipeWire stream_reader, which is unavailable in this broker build; run inside an X11 desktop session with DISPLAY set."
+				}
+			}
 			waylandSpec.platforms = map[string]permissionPlatformRule{
 				"linux": {
 					readyStates: defaultReadyStates,
-					passDetail:  "Wayland portal/PipeWire window capture is available.",
-					failDefault: "Wayland portal/PipeWire window capture is unavailable.",
-					failFormat:  "Wayland portal/PipeWire window capture state is %s.",
+					passDetail:  passDetail,
+					failDefault: failDefault,
+					failFormat:  failFormat,
 				},
 			}
-			waylandSpec.remediation = func(string) string {
-				return "Ensure xdg-desktop-portal (ScreenCast and RemoteDesktop) and PipeWire are running in your Wayland desktop session, or run inside an X11 session with DISPLAY set."
-			}
-			return evaluatePermissionCheck(waylandSpec, platform, probe.ScreenCapture.State, probeOK)
-		}
-		if plat == "windows" && backend == "wgc_d3d11" {
+			waylandSpec.remediation = func(string) string { return remediation }
+			check = evaluatePermissionCheck(waylandSpec, platform, probe.ScreenCapture.State, probeOK)
+		case plat == "windows" && backend == "wgc_d3d11":
 			wgcSpec := screenCaptureCheckSpec
 			wgcSpec.remediation = func(string) string {
 				return "Run Jarvis in an interactive Windows desktop session where Windows Graphics Capture (WGC/D3D11) is permitted."
@@ -457,14 +502,58 @@ func checkScreenCapture(platform string, probe brokerProbePayload, probeOK bool)
 				"windows": {
 					readyStates: defaultReadyStates,
 					passDetail:  "Windows Graphics Capture (WGC/D3D11) is available.",
+					warnState:   "not_tested",
+					warnDetail:  "Windows Graphics Capture (WGC/D3D11) is present but not yet qualified.",
 					failDefault: "Windows Graphics Capture (WGC/D3D11) is unavailable.",
 					failFormat:  "Windows Graphics Capture (WGC/D3D11) state is %s.",
 				},
 			}
-			return evaluatePermissionCheck(wgcSpec, platform, probe.ScreenCapture.State, probeOK)
+			check = evaluatePermissionCheck(wgcSpec, platform, probe.ScreenCapture.State, probeOK)
+		default:
+			check = evaluatePermissionCheck(screenCaptureCheckSpec, platform, probe.ScreenCapture.State, probeOK)
 		}
+		if probe.ScreenCapture.PreEncodePasswordMasking {
+			check.Detail += " Pre-encode password masking is enabled."
+		}
+		return check
 	}
 	return evaluatePermissionCheck(screenCaptureCheckSpec, platform, probe.ScreenCapture.State, probeOK)
+}
+
+func checkOCR(probe brokerProbePayload, probeOK bool) (DiagnosticCheck, bool) {
+	if !probeOK || probe.OCR == nil {
+		return DiagnosticCheck{}, false
+	}
+	backend := strings.TrimSpace(probe.OCR.Backend)
+	state := strings.ToLower(strings.TrimSpace(probe.OCR.State))
+	if state == "" {
+		state = "unavailable"
+	}
+	subject := "Local OCR"
+	if backend != "" {
+		subject = fmt.Sprintf("Local OCR (%s)", backend)
+	}
+	if slices.Contains(defaultReadyStates, state) {
+		return DiagnosticCheck{
+			ID:     "ocr",
+			Label:  "Local OCR",
+			Scope:  DiagnosticScopeDiscovery,
+			Status: DiagnosticStatusPass,
+			Detail: fmt.Sprintf("%s is %s.", subject, state),
+		}, true
+	}
+	remediation := "Install or enable the host local OCR engine if you need text recognition on sparse canvas or Electron windows."
+	if strings.EqualFold(backend, "tesseract") {
+		remediation = "Install tesseract-ocr on this host if you need local OCR on sparse canvas or Electron windows."
+	}
+	return DiagnosticCheck{
+		ID:          "ocr",
+		Label:       "Local OCR",
+		Scope:       DiagnosticScopeDiscovery,
+		Status:      DiagnosticStatusWarn,
+		Detail:      fmt.Sprintf("%s is %s.", subject, state),
+		Remediation: remediation,
+	}, true
 }
 
 func screenCaptureRemediation(platform string) string {

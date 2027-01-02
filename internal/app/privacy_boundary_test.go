@@ -135,7 +135,25 @@ func TestMain(m *testing.M) {
 			if os.Getenv("JARVIS_DIAGNOSTIC_BLOCK") == "1" {
 				time.Sleep(10 * time.Second)
 			}
-			result, encodeErr = json.Marshal(computer.Observation{ID: "o", Epoch: r.Epoch, Surface: computer.OSWindowSurface(window), Nodes: nodes, Complete: true, Screenshot: &computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}})
+			obs := computer.Observation{ID: "o", Epoch: r.Epoch, Surface: computer.OSWindowSurface(window), Nodes: nodes, Complete: true, Screenshot: &computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}}
+			if path := os.Getenv("JARVIS_DIAGNOSTIC_OBSERVE_LOG"); path != "" {
+				f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+				if err != nil {
+					os.Exit(4)
+				}
+				_, writeErr := f.WriteString(string(r.Payload) + "\n")
+				if err := f.Close(); err != nil || writeErr != nil {
+					os.Exit(4)
+				}
+				var obsReq struct {
+					Mode computer.ObservationMode `json:"mode"`
+				}
+				if json.Unmarshal(r.Payload, &obsReq) == nil && obsReq.Mode == computer.ObservationModeSemantic {
+					obs.Mode = computer.ObservationModeSemantic
+					obs.Screenshot = nil
+				}
+			}
+			result, encodeErr = json.Marshal(obs)
 		case "resolve":
 			if os.Getenv("JARVIS_DIAGNOSTIC_NO_TARGET") == "1" {
 				if encoder.Encode(struct {

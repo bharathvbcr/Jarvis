@@ -83,3 +83,21 @@ func TestScopeBindsThePolicyToItsOwnCopyOfTheSurface(t *testing.T) {
 		t.Fatal("the policy shares the caller's surface")
 	}
 }
+
+func TestIsUnchangedFromRequiresFlagAndMatchingDeltaObservationID(t *testing.T) {
+	obs := computer.Observation{ID: "obs-2", Unchanged: true, DeltaFromObservationID: "obs-1"}
+	if !IsUnchangedFrom(obs, "obs-1") {
+		t.Fatal("expected IsUnchangedFrom to match obs-1")
+	}
+	if IsUnchangedFrom(obs, "obs-other") {
+		t.Fatal("expected mismatching priorObservationID to return false")
+	}
+	if IsUnchangedFrom(obs, "") {
+		t.Fatal("expected empty priorObservationID to return false")
+	}
+	changed := obs
+	changed.Unchanged = false
+	if IsUnchangedFrom(changed, "obs-1") {
+		t.Fatal("expected Unchanged=false to return false")
+	}
+}

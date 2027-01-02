@@ -375,21 +375,24 @@ func summarizeSanitizedContext(task string, obs *computer.Observation) []byte {
 		Name    string `json:"name"`
 		Value   string `json:"value,omitempty"`
 		Enabled bool   `json:"enabled"`
+		Source  string `json:"source,omitempty"`
 	}
 	summary := struct {
 		Task      string        `json:"task"`
 		Window    string        `json:"window,omitempty"`
 		Nodes     []nodeSummary `json:"nodes"`
+		OCRError  string        `json:"ocr_error,omitempty"`
 		Truncated bool          `json:"truncated,omitempty"`
 	}{Task: task, Nodes: []nodeSummary{}}
 	if obs != nil {
 		summary.Window = obs.Surface.Title
+		summary.OCRError = obs.OCRError
 		for _, n := range obs.Nodes {
 			if len(summary.Nodes) == maxDeciderNodes {
 				summary.Truncated = true
 				break
 			}
-			node := nodeSummary{Role: n.Role, Name: n.Name, Enabled: n.Enabled}
+			node := nodeSummary{Role: n.Role, Name: n.Name, Enabled: n.Enabled, Source: n.Source}
 			if n.Value != nil {
 				node.Value = *n.Value
 			}

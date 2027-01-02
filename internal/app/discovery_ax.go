@@ -23,14 +23,21 @@ type AXUpdateSource interface {
 
 // AXElementFingerprint computes a deterministic digest of the accessibility
 // element table (ax.elements) without requiring screenshot pixel diffs.
+// Recognized OCR text nodes (Source == "ocr_text") are excluded to match
+// Manvi's desktop-core ocr.rs contract.
 // Modeled on Freefall PR #3409 and PR #109.
 func AXElementFingerprint(nodes []computer.Node) string {
-	if len(nodes) == 0 {
+	sorted := make([]computer.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if n.Source == "ocr_text" {
+			continue
+		}
+		sorted = append(sorted, n)
+	}
+	if len(sorted) == 0 {
 		return ""
 	}
 	h := sha256.New()
-	sorted := make([]computer.Node, len(nodes))
-	copy(sorted, nodes)
 	slices.SortFunc(sorted, func(a, b computer.Node) int {
 		if c := cmp.Compare(a.ID, b.ID); c != 0 {
 			return c

@@ -41,6 +41,13 @@ func PNG(o computer.Observation) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(o.Screenshot.Base64)
 }
 
+// IsUnchangedFrom reports whether o asserts that its window and pixels are
+// unchanged relative to priorObservationID, so consumers can reuse prior pixels
+// without re-decoding the screenshot.
+func IsUnchangedFrom(o computer.Observation, priorObservationID string) bool {
+	return o.Unchanged && priorObservationID != "" && o.DeltaFromObservationID == priorObservationID
+}
+
 // Decode reads an observation from recorded evidence. Evidence written before
 // tagged surfaces names its window as "window" and a node's tree path as
 // "native_path"; those become the os_window surface and os_path handles.

@@ -875,17 +875,37 @@ func brokerCapture(diag app.Diagnostic) (backend, state string) {
 	return strings.TrimSpace(probe.ScreenCapture.Backend), strings.ToLower(strings.TrimSpace(probe.ScreenCapture.State))
 }
 
+// brokerWaylandStreamReader returns wayland_portal.stream_reader from a broker
+// probe when present.
+func brokerWaylandStreamReader(diag app.Diagnostic) string {
+	var probe struct {
+		WaylandPortal *struct {
+			StreamReader string `json:"stream_reader"`
+		} `json:"wayland_portal,omitempty"`
+	}
+	if len(diag.Broker) == 0 || json.Unmarshal(diag.Broker, &probe) != nil || probe.WaylandPortal == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(probe.WaylandPortal.StreamReader))
+}
+
 // requireSessionBackend refuses a Wayland campaign unless the broker itself
 // reports an available portal/PipeWire backend. The session type alone proves
-// nothing: the pinned Manvi broker is X11-only and refuses Wayland sessions, so
-// this check, not XDG_SESSION_TYPE, decides whether Wayland can be qualified.
+// nothing: Manvi fails closed on Wayland until a PipeWire stream reader exists,
+// so this check, not XDG_SESSION_TYPE, decides whether Wayland can be qualified.
 func requireSessionBackend(goos, sessionType string, diag app.Diagnostic) error {
 	if goos != "linux" || !strings.EqualFold(strings.TrimSpace(sessionType), "wayland") {
 		return nil
 	}
 	backend, state := brokerCapture(diag)
-	if backend != "xdg_portal_pipewire" || state != "available" {
-		return fmt.Errorf("qualification on Wayland requires a native broker with an available xdg_portal_pipewire backend; this broker reports backend=%q state=%q (use a logged-in X11 session)", backend, state)
+	isPortalBackend := backend == "xdg_desktop_portal_screencast" || backend == "xdg_portal_pipewire"
+	if !isPortalBackend || state != "available" {
+		if isPortalBackend {
+			if sr := brokerWaylandStreamReader(diag); sr != "" {
+				return fmt.Errorf("qualification on Wayland requires an available %s backend; this broker reports state=%q with wayland_portal.stream_reader=%q (use a logged-in X11 session)", backend, state, sr)
+			}
+		}
+		return fmt.Errorf("qualification on Wayland requires a native broker with an available xdg_desktop_portal_screencast or xdg_portal_pipewire backend; this broker reports backend=%q state=%q (use a logged-in X11 session)", backend, state)
 	}
 	return nil
 }
