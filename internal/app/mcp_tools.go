@@ -148,8 +148,8 @@ var mcpToolDefs = map[string]mcpToolDef{
 		schema:      `{"type":"object","properties":{"application":{"type":"string"},"key":{"type":"string"},"value":{"type":"object","description":"A typed workflow value, for example {\"type\":\"string\",\"text\":\"...\"}.","properties":{"type":{"type":"string"},"text":{"type":"string"},"integer":{"type":"integer"},"boolean":{"type":"boolean"},"currency":{"type":"string"},"json":{"description":"An object or array value."},"file":{"type":"object","description":"A PDF of at most 512 KiB.","properties":{"filename":{"type":"string"},"mime_type":{"type":"string","enum":["application/pdf"]},"size":{"type":"integer","minimum":0},"sha256":{"type":"string"},"data":{"type":"string","description":"Base64 content."}},"required":["filename","mime_type","data"],"additionalProperties":false}},"required":["type"],"additionalProperties":false}},"required":["application","key","value"],"additionalProperties":false}`,
 	},
 	"jarvis.inputs.insert-input": {
-		description: "Type a stored sensitive input into a reviewed editable field without returning its value (human-only; requires yolo mode over MCP). The tenant's desktop profile must draw on the same inputs application.",
-		schema:      `{"type":"object","properties":{"application":{"type":"string"},"key":{"type":"string"},"target":{"type":"object","properties":{"tenant":{"type":"string","description":"Reviewed desktop profile the control belongs to."},"pid":{"type":"integer","minimum":1,"description":"Process that owns the window."},"role":{"type":"string"},"name":{"type":"string"},"identifier":{"type":"string"},"window":{"type":"string","description":"Exact window title to require."}},"required":["tenant","pid"],"additionalProperties":false}},"required":["application","key","target"],"additionalProperties":false}`,
+		description: "Type a stored sensitive input into a reviewed desktop control or browser DOM input without returning its value. Requires interactive human approval in default mode (waived in yolo mode). The target profile must draw on the same inputs application.",
+		schema:      `{"type":"object","properties":{"application":{"type":"string"},"key":{"type":"string"},"target":{"type":"object","properties":{"tenant":{"type":"string","description":"Reviewed desktop or browser profile the control belongs to."},"pid":{"type":"integer","minimum":1,"description":"Process that owns the window (desktop targets)."},"role":{"type":"string"},"name":{"type":"string"},"identifier":{"type":"string"},"window":{"type":"string","description":"Exact window title to require (desktop targets)."},"expected_origin":{"type":"string","description":"Canonical http(s) origin of the browser page (browser targets)."},"css_selector":{"type":"string","description":"Allowlisted CSS selector of the browser input (browser targets)."},"shadow_path":{"type":"array","items":{"type":"string"},"description":"Optional shadow DOM host selector chain (browser targets)."},"frame_origin":{"type":"string","description":"Optional canonical origin of the target frame (browser targets)."}},"required":["tenant"],"additionalProperties":false}},"required":["application","key","target"],"additionalProperties":false}`,
 	},
 	"jarvis.inputs.delete": {
 		description: "Delete a stored sensitive input value (human-only; requires yolo mode over MCP).",
@@ -274,14 +274,29 @@ var mcpToolDefs = map[string]mcpToolDef{
 // In yolo mode, yolo-admitted OpHumanOnly operations are also exposed.
 // jarvis.inputs.get is never exposed in any mode.
 func MCPTools(mode AgentMode) []MCPTool {
+	return mcpTools(mode, false)
+}
+
+// MCPTools returns the typed MCP tool definitions exposed by this App in mode.
+// When an interactive approval gate is installed on the host, approval-gated
+// operations such as jarvis.inputs.insert-input are also exposed in default mode.
+func (a *App) MCPTools(mode AgentMode) []MCPTool {
+	return mcpTools(mode, a != nil && a.HasInteractiveApprovalGate())
+}
+
+func mcpTools(mode AgentMode, interactiveGate bool) []MCPTool {
 	tools := make([]MCPTool, 0, len(agentOps))
 	for op, policy := range agentOps {
 		switch policy.class {
 		case OpAgent, OpProcessScoped:
 		case OpHumanOnly:
-			if mode != AgentModeYolo || (!policy.yolo && !policy.live) {
-				continue
+			if mode == AgentModeYolo && (policy.yolo || policy.live) {
+				break
 			}
+			if interactiveGate && policy.approvalGated {
+				break
+			}
+			continue
 		default:
 			continue
 		}

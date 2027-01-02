@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "tenant": "vani-browser",
+  "application": "vani-browser",
+  "policy": "vani-browser",
+  "platforms": ["darwin", "windows", "linux"],
+  "window_matcher": {"title_prefix": "Vani"},
+  "inputs_application": "vani",
+  "read_only_targets": []
+}

@@ -98,7 +98,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		cfg.Version = "dev"
 	}
 	s := &Server{cfg: cfg, ops: map[string]app.MCPTool{}}
-	for _, t := range app.MCPTools(cfg.Mode) {
+	for _, t := range cfg.App.MCPTools(cfg.Mode) {
 		s.tools = append(s.tools, tool{
 			Tool:        mcp.Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema, ReadOnly: t.ReadOnly},
 			Annotations: annotations{ReadOnlyHint: t.ReadOnly},

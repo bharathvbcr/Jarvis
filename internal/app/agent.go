@@ -82,6 +82,9 @@ type opPolicy struct {
 	// live marks a human-only op that needs a run or credential held by a
 	// live process. Yolo reaches those through --events, not call.
 	live bool
+	// approvalGated marks a human-only op that a default-mode agent may invoke
+	// when the host has an active interactive human approval gate.
+	approvalGated bool
 	// async ops answer with a job_id that jarvis.job.get must be polled for.
 	async bool
 	// inline allows params on the command line. Off for ops whose params can
@@ -118,7 +121,7 @@ var agentOps = map[string]opPolicy{
 	"jarvis.catalog.promote":       {class: OpHumanOnly, yolo: true, inline: true},
 	"jarvis.inputs.put":            {class: OpHumanOnly, yolo: true},
 	"jarvis.inputs.delete":         {class: OpHumanOnly, yolo: true},
-	"jarvis.inputs.insert-input":   {class: OpHumanOnly, yolo: true},
+	"jarvis.inputs.insert-input":   {class: OpHumanOnly, yolo: true, approvalGated: true},
 	"jarvis.memory.quirk.put":      {class: OpHumanOnly, yolo: true},
 	"jarvis.memory.purge":          {class: OpHumanOnly, yolo: true, inline: true},
 	"jarvis.memory.export-lessons": {class: OpHumanOnly, yolo: true, inline: true},
@@ -256,6 +259,7 @@ func (a *App) admitAgent(op string, params json.RawMessage, inline bool, mode Ag
 			return refuse(ErrProcessScoped, "%s needs a live run or credential that a one-shot call does not hold; in yolo mode answer it on jarvis replay|discover --events --yolo stdin, and set GEMINI_API_KEY in the environment", op)
 		}
 	case p.class == OpHumanOnly && mode == AgentModeYolo && p.yolo:
+	case p.class == OpHumanOnly && p.approvalGated && a.HasInteractiveApprovalGate():
 	case p.class == OpHumanOnly && mode == AgentModeYolo:
 		return refuse(ErrAgentRefused, "%s stays refused in yolo mode: it prints a stored secret and no run needs it", op)
 	case p.class == OpHumanOnly:
