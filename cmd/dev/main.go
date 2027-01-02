@@ -51,7 +51,7 @@ func main() {
 }
 func run() (runErr error) {
 	if len(os.Args) < 2 {
-		return errors.New("commands: bootstrap, workspace, build, lint, test, audit, pre-commit, gusset, qualify, qualify-linux, check-pins, pin-parity, check-specs, bundle-sources, package, release-evidence")
+		return errors.New("commands: bootstrap, workspace, build, lint, test, audit, pre-commit, gusset, qualify, qualify-linux, qualify-windows, check-pins, pin-parity, check-specs, bundle-sources, package, release-evidence")
 	}
 	action := os.Args[1]
 	f := flag.NewFlagSet(action, flag.ContinueOnError)
@@ -270,6 +270,8 @@ func run() (runErr error) {
 		return command(root, "go", append([]string{"run", "./cmd/qualify"}, f.Args()...)...)
 	case "qualify-linux":
 		return runQualifyLinux(ctx, root, f.Args())
+	case "qualify-windows":
+		return runQualifyWindows(ctx, root, f.Args())
 	default:
 		return fmt.Errorf("unknown command %q", action)
 	}
