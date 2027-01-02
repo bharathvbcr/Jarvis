@@ -594,13 +594,18 @@ func (a *App) inputsGet(ctx context.Context, application, key string) (workflow.
 	return value, nil
 }
 
-func scrubInsertError(err error, secretText string, blob []byte) error {
+func scrubInsertError(err error, secretText string, blob []byte, extraSecrets ...string) error {
 	if err == nil {
 		return nil
 	}
 	msg := err.Error()
 	if secretText != "" && strings.Contains(msg, secretText) {
 		msg = strings.ReplaceAll(msg, secretText, "[redacted]")
+	}
+	for _, secret := range extraSecrets {
+		if secret != "" && strings.Contains(msg, secret) {
+			msg = strings.ReplaceAll(msg, secret, "[redacted]")
+		}
 	}
 	if len(blob) > 0 {
 		if b64 := base64.StdEncoding.EncodeToString(blob); b64 != "" && strings.Contains(msg, b64) {
@@ -706,6 +711,13 @@ type brokerInputInjector struct {
 	param       workflow.Parameter
 }
 
+func (b brokerInputInjector) stepKind() string {
+	if b.param.Type == "file" {
+		return "set_file"
+	}
+	return "set_value"
+}
+
 func (b brokerInputInjector) binding(target InsertTarget) (tenantBinding, error) {
 	if target.PID == 0 || target.Tenant == "" {
 		return tenantBinding{}, errors.New("insert-input requires a target pid and the tenant of a reviewed desktop profile")
@@ -719,7 +731,7 @@ func (b brokerInputInjector) binding(target InsertTarget) (tenantBinding, error)
 		return tenantBinding{}, fmt.Errorf("desktop profile %q does not draw on inputs application %q", target.Tenant, b.application)
 	}
 	selector := workflow.Selector{Role: target.Role, Name: target.Name, Identifier: target.Identifier}
-	if !binding.Policy.AllowsStepKind("set_value") || !binding.Policy.AllowsEffect("read") ||
+	if !binding.Policy.AllowsStepKind(b.stepKind()) || !binding.Policy.AllowsEffect("read") ||
 		!binding.Policy.AllowsEditable(selector) || !profileAllowsReadLadder(binding.Profile, selector) {
 		return tenantBinding{}, errors.New("target control is not a reviewed editable field")
 	}
@@ -770,7 +782,7 @@ func (b brokerInputInjector) matchNode(obs computer.Observation, target InsertTa
 	if strings.EqualFold(node.Role, "password") {
 		return computer.Node{}, errors.New("insert-input refuses password controls")
 	}
-	if !node.Enabled || !node.Editable {
+	if !node.Enabled || (b.param.Type != "file" && !node.Editable) {
 		return computer.Node{}, errors.New("target control is not enabled and editable")
 	}
 	return node, nil
@@ -847,8 +859,89 @@ func (b brokerInputInjector) InjectText(ctx context.Context, target InsertTarget
 	})
 }
 
-func (b brokerInputInjector) InjectFile(_ context.Context, _ InsertTarget, _ workflow.FileAttachment, _ []byte) error {
-	return errors.New("file target injection requires a configured file injector")
+func sanitizeStagedFilename(name string) string {
+	base := filepath.Base(strings.TrimSpace(name))
+	if base == "" || base == "." || base == ".." {
+		return "upload"
+	}
+	var out strings.Builder
+	out.Grow(len(base))
+	for _, r := range base {
+		if r == '/' || r == '\\' || r == 0 || r < 0x20 || r == 0x7f {
+			continue
+		}
+		out.WriteRune(r)
+	}
+	clean := strings.TrimSpace(out.String())
+	if clean == "" || clean == "." || clean == ".." {
+		return "upload"
+	}
+	return clean
+}
+
+func stageFileAttachment(file workflow.FileAttachment, content []byte) (stageDir, stagedPath string, err error) {
+	stageDir, err = os.MkdirTemp("", "jarvis-file-*")
+	if err != nil {
+		return "", "", errors.New("failed to create file staging directory")
+	}
+	if err = os.Chmod(stageDir, 0o700); err != nil {
+		_ = os.RemoveAll(stageDir)
+		return "", "", errors.New("failed to secure file staging directory")
+	}
+	stagedPath = filepath.Join(stageDir, sanitizeStagedFilename(file.Filename))
+	f, err := os.OpenFile(stagedPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		_ = os.RemoveAll(stageDir)
+		return "", "", errors.New("failed to create staged file")
+	}
+	if _, err = f.Write(content); err != nil {
+		_ = f.Close()
+		_ = os.RemoveAll(stageDir)
+		return "", "", errors.New("failed to write staged file")
+	}
+	if err = f.Close(); err != nil {
+		_ = os.RemoveAll(stageDir)
+		return "", "", errors.New("failed to finalize staged file")
+	}
+	return stageDir, stagedPath, nil
+}
+
+func (b brokerInputInjector) InjectFile(ctx context.Context, target InsertTarget, file workflow.FileAttachment, content []byte) error {
+	return b.withTarget(ctx, target, func(client *computer.Client, session computer.Session, observationID string, node computer.Node) error {
+		stageDir, stagedPath, err := stageFileAttachment(file, content)
+		if err != nil {
+			return scrubInsertError(err, stagedPath, content, stageDir, file.Filename)
+		}
+		defer func() {
+			_ = os.RemoveAll(stageDir)
+		}()
+		actionID, err := identifier()
+		if err != nil {
+			return scrubInsertError(err, stagedPath, content, stageDir, file.Filename)
+		}
+		receipt, err := client.Act(ctx, session, computer.Action{
+			ActionID:      actionID,
+			ObservationID: observationID,
+			TargetID:      node.ID,
+			Kind:          "set_file",
+			Effect:        "read",
+			FilePath:      &stagedPath,
+			Sensitive:     true,
+		})
+		if err != nil {
+			return scrubInsertError(err, stagedPath, content, stageDir, file.Filename)
+		}
+		if receipt.Delivery != "sent" {
+			return scrubInsertError(
+				fmt.Errorf("insert-input was not confirmed (delivery %q)", receipt.Delivery),
+				stagedPath,
+				content,
+				stageDir,
+				file.Filename,
+			)
+		}
+		return nil
+	})
 }
 
 func (a *App) inputsList(ctx context.Context, application string) ([]string, error) {
