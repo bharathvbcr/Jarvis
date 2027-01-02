@@ -44,6 +44,24 @@ func discoveryModePrompt(mode computer.SessionMode) string {
 	return ""
 }
 
+// discoveryModeChangeNotice tells the planner loop that the operator switched
+// the run's execution mode mid-flight.
+func discoveryModeChangeNotice(previous, next computer.SessionMode, epoch uint64, dropped int, reason string) string {
+	msg := fmt.Sprintf("Session mode changed from %s to %s (epoch %d).", previous, next, epoch)
+	if dropped > 0 {
+		msg += fmt.Sprintf(" %d unexecuted dry-run step(s) were dropped.", dropped)
+	}
+	if reason != "" {
+		msg += " Reason: " + reason + "."
+	}
+	if prompt := discoveryModePrompt(next); prompt != "" {
+		msg += prompt
+	} else {
+		msg += "\nThis is drive mode. Steps are carried out live on the desktop. Observe freshly before acting and publish once confirmed."
+	}
+	return msg
+}
+
 // holdForMode answers a compiled part of the discovery that this mode does not
 // carry out. A dry run records it as a plan and a guide refuses it. ok is false
 // when the program should run.
@@ -62,6 +80,12 @@ func (x *discoveryExecutor) holdForMode(compiled compiledDiscoveryPlan) (discove
 			ids = append(ids, step.ID)
 		}
 		x.keep(compiled)
+		if x.dryRunStepIDs == nil {
+			x.dryRunStepIDs = map[string]bool{}
+		}
+		for _, step := range compiled.Steps {
+			x.dryRunStepIDs[step.ID] = true
+		}
 		x.committed++
 		raw, err := json.Marshal(struct {
 			Mode       computer.SessionMode `json:"mode"`

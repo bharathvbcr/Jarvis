@@ -27,6 +27,7 @@ type runHost interface {
 	Takeover(ctx context.Context, id string) error
 	Handback(ctx context.Context, id string) error
 	ActHuman(ctx context.Context, id, spec string) error
+	SwitchSessionMode(ctx context.Context, req app.SessionModeRequest) (app.SessionStepResult, error)
 }
 
 type watchOptions struct {
@@ -89,6 +90,8 @@ type controlLine struct {
 	ActionID      string  `json:"action_id,omitempty"`
 	ObservationID string  `json:"observation_id,omitempty"`
 	Spec          string  `json:"spec,omitempty"`
+	Mode          string  `json:"mode,omitempty"`
+	Reason        string  `json:"reason,omitempty"`
 }
 
 type answer struct {
@@ -424,10 +427,28 @@ func applyAnswer(ctx context.Context, h runHost, id string, a answer) (kind stri
 			}
 			err = h.ActHuman(ctx, id, strings.TrimSpace(c.Spec))
 		}
+	case "mode":
+		if !current {
+			return kind, false, stale
+		}
+		target := strings.TrimSpace(c.Mode)
+		if target == "" {
+			return kind, false, "mode needs a target mode: drive, background, dry_run or guide"
+		}
+		mode, parseErr := computer.ParseExecutionMode(target)
+		if parseErr != nil {
+			return kind, false, parseErr.Error()
+		}
+		_, err = h.SwitchSessionMode(ctx, app.SessionModeRequest{
+			SessionID: id,
+			Mode:      mode,
+			Epoch:     epoch,
+			Reason:    strings.TrimSpace(c.Reason),
+		})
 	case "assist":
 		err = h.Assist(id)
 	default:
-		return kind, false, "unknown kind; use approve, deny, cancel, pause, resume, refresh, focus, takeover, handback, act or assist"
+		return kind, false, "unknown kind; use approve, deny, cancel, pause, resume, refresh, focus, takeover, handback, act, mode or assist"
 	}
 	if err != nil {
 		return kind, false, err.Error()
@@ -445,7 +466,13 @@ func humanOnlyLine(kind string) bool {
 	case "approve", "resume", "assist", "takeover", "handback":
 		return true
 	}
-	return strings.HasPrefix(kind, "act ")
+	if strings.HasPrefix(kind, "act ") {
+		return true
+	}
+	if fields := strings.Fields(kind); len(fields) >= 2 && fields[0] == "mode" && fields[1] == string(computer.ModeDrive) {
+		return true
+	}
+	return false
 }
 
 // operatorLine forwards one stdin line as a control. Failures are reported
@@ -481,10 +508,31 @@ func operatorLine(ctx context.Context, h runHost, id, text string, o watchOption
 			return nil
 		}
 		err = h.ActHuman(ctx, id, spec)
+	case kind == "mode" || strings.HasPrefix(kind, "mode "):
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			fmt.Fprintln(o.stderr, `mode needs a target mode, such as "mode drive", "mode background", "mode dry_run", or "mode guide"`)
+			return nil
+		}
+		mode, parseErr := computer.ParseExecutionMode(fields[1])
+		if parseErr != nil {
+			fmt.Fprintln(o.stderr, parseErr)
+			return nil
+		}
+		reason := ""
+		if len(fields) > 2 {
+			reason = strings.Join(fields[2:], " ")
+		}
+		_, err = h.SwitchSessionMode(ctx, app.SessionModeRequest{
+			SessionID: id,
+			Mode:      mode,
+			Epoch:     v.State.Epoch,
+			Reason:    reason,
+		})
 	case kind == "approve" || kind == "deny" || kind == "cancel" || kind == "pause" || kind == "resume" || kind == "refresh" || kind == "focus":
 		err = h.Control(ctx, id, computer.Control{Kind: kind, Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID})
 	default:
-		fmt.Fprintf(o.stderr, "unknown command %q; use approve, deny, cancel, pause, resume, refresh, focus, takeover, handback, act or assist\n", line)
+		fmt.Fprintf(o.stderr, "unknown command %q; use approve, deny, cancel, pause, resume, refresh, focus, takeover, handback, act, mode or assist\n", line)
 		return nil
 	}
 	if err != nil {
@@ -576,6 +624,7 @@ func gateKey(v app.RunView) string {
 }
 
 type discoveryProgressKey struct {
+	mode           computer.SessionMode
 	modelSteps     int
 	desktopActions int
 	activeTool     string
@@ -587,6 +636,7 @@ type discoveryProgressKey struct {
 
 func progressKey(p app.DiscoveryProgress) discoveryProgressKey {
 	return discoveryProgressKey{
+		mode:           p.Mode,
 		modelSteps:     p.ModelSteps,
 		desktopActions: p.DesktopActions,
 		activeTool:     p.ActiveTool,

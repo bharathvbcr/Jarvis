@@ -145,6 +145,89 @@ type sessionWork struct {
 	done chan struct{}
 }
 
+// modeSwitchable is implemented by runs that support live broker mode
+// transitions via SwitchSessionMode (both interactive sessions and active
+// discovery runs).
+type modeSwitchable interface {
+	switchMode(ctx context.Context, mode computer.SessionMode, epoch uint64, reason string) (SessionStepResult, error)
+}
+
+// liveAttachment owns the active desktop appSession for a run that can switch
+// modes mid-flight. Detaching and reattaching preserves the target PID and any
+// owned synthetic bank process across mode transitions.
+type liveAttachment struct {
+	app           *App
+	entry         *runEntry
+	runID         string
+	binding       tenantBinding
+	inputs        map[string]workflow.Value
+	mismatchError func(computer.Window) error
+
+	mu      sync.Mutex
+	desktop *appSession
+}
+
+func (l *liveAttachment) attach(ctx context.Context, mode computer.SessionMode, pid uint32, bank *ownedBank) (*appSession, computer.PrivacyPolicy, error) {
+	b, e := l.binding, l.entry
+	as, err := l.app.openAppSession(ctx, appSessionOptions{
+		RunID: l.runID, Application: b.Profile.Application, Tenant: b.Profile.Tenant, PID: pid, Mode: mode, BankDirName: l.runID,
+		ReadOnlyTargets: b.Profile.ReadOnlyTargets, WindowMatcher: b.Profile.windowMatcher(), Sandbox: b.Policy.CompileSandboxManifest(),
+		OnAdmission: func(admission computer.AttachmentReadiness) {
+			e.mu.Lock()
+			e.view.Admission = admission
+			e.mu.Unlock()
+		},
+		MismatchError: l.mismatchError,
+	})
+	if err != nil {
+		return nil, computer.PrivacyPolicy{}, errors.Join(err, bank.stop())
+	}
+	if bank != nil {
+		as.bank = bank
+	}
+	l.mu.Lock()
+	l.desktop = as
+	l.mu.Unlock()
+	privacy := capture.Scope(bankPrivacy(b.Policy, l.inputs), as.session)
+	e.mu.Lock()
+	e.session, e.privacy, e.view.Mode, e.view.Observation = as.session, privacy, mode, nil
+	e.mu.Unlock()
+	return as, privacy, nil
+}
+
+func (l *liveAttachment) reattach(ctx context.Context, mode computer.SessionMode, currentSession computer.Session) (*appSession, computer.PrivacyPolicy, error) {
+	l.mu.Lock()
+	old := l.desktop
+	l.desktop = nil
+	l.mu.Unlock()
+	if old == nil {
+		return nil, computer.PrivacyPolicy{}, errors.New("no active desktop attachment")
+	}
+	pid := currentSession.EffectiveSurface().PID
+	if pid == 0 {
+		pid = old.session.EffectiveSurface().PID
+	}
+	bank := old.bank
+	old.bank = nil
+	var err error
+	old.close(&err, func() computer.Session { return currentSession })
+	if err != nil {
+		return nil, computer.PrivacyPolicy{}, errors.Join(fmt.Errorf("detach before the mode change: %w", err), bank.stop())
+	}
+	return l.attach(ctx, mode, pid, bank)
+}
+
+func (l *liveAttachment) close(failure *error, resolve func() computer.Session) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	as := l.desktop
+	l.desktop = nil
+	l.mu.Unlock()
+	as.close(failure, resolve)
+}
+
 type interactiveSession struct {
 	app     *App
 	entry   *runEntry
@@ -154,8 +237,8 @@ type interactiveSession struct {
 	work    chan sessionWork
 
 	// Only the worker goroutine uses these after the session is ready.
-	desktop *appSession
-	exec    *discoveryExecutor
+	attachment *liveAttachment
+	exec       *discoveryExecutor
 
 	mu         sync.Mutex
 	mode       computer.SessionMode
@@ -248,17 +331,46 @@ func (a *App) OpenSession(ctx context.Context, req SessionOpenRequest) (SessionS
 	if a.sessions == nil {
 		a.sessions = map[string]*interactiveSession{}
 	}
+	if a.modeSwitchers == nil {
+		a.modeSwitchers = map[string]modeSwitchable{}
+	}
 	a.sessions[s.id] = s
+	a.modeSwitchers[s.id] = s
 	a.mu.Unlock()
 	opened := make(chan struct{})
 	go s.serve(runCtx, req, binding, params, opened)
 	return s.await(ctx, opened, 0), nil
 }
 
-// SwitchSessionMode detaches the session and attaches it in another mode: the
-// broker fixes a mode for the life of an attachment.
+func (a *App) registerModeSwitcher(id string, m modeSwitchable) {
+	a.mu.Lock()
+	if a.modeSwitchers == nil {
+		a.modeSwitchers = map[string]modeSwitchable{}
+	}
+	a.modeSwitchers[id] = m
+	a.mu.Unlock()
+}
+
+func (a *App) unregisterModeSwitcher(id string) {
+	a.mu.Lock()
+	delete(a.modeSwitchers, id)
+	a.mu.Unlock()
+}
+
+func (a *App) modeSwitcher(id string) (modeSwitchable, error) {
+	a.mu.Lock()
+	m := a.modeSwitchers[id]
+	a.mu.Unlock()
+	if m == nil {
+		return nil, fmt.Errorf("unknown session %q", id)
+	}
+	return m, nil
+}
+
+// SwitchSessionMode detaches the session or active discovery run and attaches
+// it in another mode: the broker fixes a mode for the life of an attachment.
 func (a *App) SwitchSessionMode(ctx context.Context, req SessionModeRequest) (SessionStepResult, error) {
-	s, err := a.session(req.SessionID)
+	m, err := a.modeSwitcher(req.SessionID)
 	if err != nil {
 		return SessionStepResult{}, err
 	}
@@ -269,16 +381,20 @@ func (a *App) SwitchSessionMode(ctx context.Context, req SessionModeRequest) (Se
 	if err != nil {
 		return SessionStepResult{}, err
 	}
-	return s.do(ctx, "mode", req.Epoch, func() { s.fenceLocked(mode) }, func(ctx context.Context) (string, error) {
+	return m.switchMode(ctx, mode, req.Epoch, req.Reason)
+}
+
+func (s *interactiveSession) switchMode(ctx context.Context, mode computer.SessionMode, epoch uint64, reason string) (SessionStepResult, error) {
+	return s.do(ctx, "mode", epoch, func() { s.fenceLocked(mode) }, func(ctx context.Context) (string, error) {
 		// Here and not before: the session's own goroutine sets the scrubber.
-		reason := s.clean(req.Reason)
+		cleaned := s.clean(reason)
 		if err := s.reattach(ctx, mode); err != nil {
 			return "", err
 		}
-		if err := s.journal("session_mode", string(mode), "", reason); err != nil {
+		if err := s.journal("session_mode", string(mode), "", cleaned); err != nil {
 			return "", err
 		}
-		s.emit(SessionEvent{Type: "mode_changed", Reason: reason})
+		s.emit(SessionEvent{Type: "mode_changed", Reason: cleaned})
 		return "attached in " + string(mode), nil
 	})
 }
@@ -444,7 +560,7 @@ func (s *interactiveSession) serve(ctx context.Context, req SessionOpenRequest, 
 		} else if errors.Is(failure, context.Canceled) {
 			failure = nil // it was asked to close
 		}
-		s.desktop.close(&failure, func() computer.Session {
+		s.attachment.close(&failure, func() computer.Session {
 			if s.exec != nil {
 				return s.exec.session
 			}
@@ -514,6 +630,16 @@ func (s *interactiveSession) serve(ctx context.Context, req SessionOpenRequest, 
 	s.mu.Lock()
 	s.record, s.clean = s.exec.record, s.exec.clean
 	s.mu.Unlock()
+	s.attachment = &liveAttachment{
+		app:     s.app,
+		entry:   e,
+		runID:   s.id,
+		binding: binding,
+		inputs:  req.Inputs,
+		mismatchError: func(computer.Window) error {
+			return errors.New("session attachment does not match the trusted tenant profile")
+		},
+	}
 	if failure = s.attach(ctx, s.currentMode(), req.PID, nil); failure != nil {
 		return
 	}
@@ -578,49 +704,30 @@ func (s *interactiveSession) dispatches() int {
 // attach opens the desktop session in mode. bank is the synthetic bank an
 // earlier attachment started, which this one goes on using.
 func (s *interactiveSession) attach(ctx context.Context, mode computer.SessionMode, pid uint32, bank *ownedBank) error {
-	b, e := s.exec.binding, s.entry
-	as, err := s.app.openAppSession(ctx, appSessionOptions{
-		RunID: s.id, Application: b.Profile.Application, Tenant: b.Profile.Tenant, PID: pid, Mode: mode, BankDirName: s.id,
-		ReadOnlyTargets: b.Profile.ReadOnlyTargets, WindowMatcher: b.Profile.windowMatcher(), Sandbox: b.Policy.CompileSandboxManifest(),
-		OnAdmission: func(admission computer.AttachmentReadiness) {
-			e.mu.Lock()
-			e.view.Admission = admission
-			e.mu.Unlock()
-		},
-		MismatchError: func(computer.Window) error {
-			return errors.New("session attachment does not match the trusted tenant profile")
-		},
-	})
+	as, privacy, err := s.attachment.attach(ctx, mode, pid, bank)
 	if err != nil {
-		return errors.Join(err, bank.stop())
+		return err
 	}
-	if bank != nil {
-		as.bank = bank
+	s.applyAttachment(ctx, as, privacy, mode)
+	return nil
+}
+
+func (s *interactiveSession) reattach(ctx context.Context, mode computer.SessionMode) error {
+	as, privacy, err := s.attachment.reattach(ctx, mode, s.exec.session)
+	if err != nil {
+		return err
 	}
-	s.desktop = as
-	privacy := capture.Scope(bankPrivacy(b.Policy, s.exec.inputs), as.session)
+	s.applyAttachment(ctx, as, privacy, mode)
+	return nil
+}
+
+func (s *interactiveSession) applyAttachment(ctx context.Context, as *appSession, privacy computer.PrivacyPolicy, mode computer.SessionMode) {
 	s.exec.mu.Lock()
 	s.exec.desktop, s.exec.session, s.exec.privacy, s.exec.mode = as.client, as.session, privacy, mode
 	s.exec.last = nil
 	s.exec.mu.Unlock()
 	s.exec.recorder.SetSession(as.session)
 	s.exec.startAXWakeup(ctx)
-	e.mu.Lock()
-	e.session, e.privacy, e.view.Mode, e.view.Observation = as.session, privacy, mode, nil
-	e.mu.Unlock()
-	return nil
-}
-
-func (s *interactiveSession) reattach(ctx context.Context, mode computer.SessionMode) error {
-	old := s.desktop
-	pid, bank := s.exec.session.EffectiveSurface().PID, old.bank
-	s.desktop, old.bank = nil, nil
-	var err error
-	old.close(&err, func() computer.Session { return s.exec.session })
-	if err != nil {
-		return errors.Join(fmt.Errorf("detach before the mode change: %w", err), bank.stop())
-	}
-	return s.attach(ctx, mode, pid, bank)
 }
 
 // plan takes one typed step in the session's mode.

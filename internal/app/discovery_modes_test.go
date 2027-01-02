@@ -3,9 +3,15 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -358,5 +364,334 @@ func TestGuideDiscoveryDrawsOverlaysAndPublishesNothing(t *testing.T) {
 	}
 	if !kinds["guide_overlay"] || !kinds["action_timing"] || view.DiscoveryProgress.Clocks.Samples == 0 {
 		t.Fatalf("records %v, clocks %+v", kinds, view.DiscoveryProgress.Clocks)
+	}
+}
+
+func writeSSEToolCalls(w http.ResponseWriter, turn int, calls ...scriptedCall) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	type fn struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	}
+	type tc struct {
+		Index int    `json:"index"`
+		ID    string `json:"id"`
+		Type  string `json:"type"`
+		Func  fn     `json:"function"`
+	}
+	for i, c := range calls {
+		chunk := map[string]any{
+			"choices": []map[string]any{{
+				"delta": map[string]any{
+					"tool_calls": []tc{{
+						Index: i,
+						ID:    fmt.Sprintf("call_%d_%d", turn, i+1),
+						Type:  "function",
+						Func:  fn{Name: c.name, Arguments: c.arguments},
+					}},
+				},
+			}},
+		}
+		raw, _ := json.Marshal(chunk)
+		fmt.Fprintf(w, "data: %s\n\n", raw)
+	}
+	fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+	fmt.Fprint(w, "data: [DONE]\n\n")
+}
+
+func writeSSEText(w http.ResponseWriter, text string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	chunk := map[string]any{
+		"choices": []map[string]any{{
+			"delta":         map[string]any{"content": text},
+			"finish_reason": "stop",
+		}},
+	}
+	raw, _ := json.Marshal(chunk)
+	fmt.Fprintf(w, "data: %s\n\n", raw)
+	fmt.Fprint(w, "data: [DONE]\n\n")
+}
+
+func TestDiscoveryModeSwitchDryRunToDriveDropsDryRunStepsAndPublishes(t *testing.T) {
+	a, _, _ := setupBrowserDesktopFixture(t, "Diagnostic")
+	useVerifier(t, a, passingVerifier(t))
+	a.credentials.Set("ollama", credentials.NewSecret("local", "test"))
+
+	var mu sync.Mutex
+	turn := 0
+	var turn2Body, turn3Body, turn5Body string
+	turn2Arrived := make(chan struct{})
+	releaseTurn2 := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "Answer a multiple-choice question") {
+			writeSSEText(w, "{}")
+			return
+		}
+		mu.Lock()
+		turn++
+		cur := turn
+		switch cur {
+		case 2:
+			turn2Body = string(body)
+		case 3:
+			turn3Body = string(body)
+		case 5:
+			turn5Body = string(body)
+		}
+		mu.Unlock()
+		switch cur {
+		case 1:
+			writeSSEToolCalls(w, cur,
+				scriptedCall{"desktop_step", readBalanceStep},
+				scriptedCall{"desktop_guide_overlay", `{"verb":"highlight","bounds":{"x":1,"y":1,"width":5,"height":5},"label":"ignored"}`},
+			)
+		case 2:
+			close(turn2Arrived)
+			<-releaseTurn2
+			writeSSEToolCalls(w, cur, scriptedCall{"desktop_observe", `{}`})
+		case 3:
+			writeSSEToolCalls(w, cur, scriptedCall{"desktop_step", readBalanceStep})
+		case 4:
+			writeSSEToolCalls(w, cur, scriptedCall{"capability_publish", publishBalance})
+		default:
+			writeSSEText(w, "done")
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	id, err := a.Discover(DiscoveryRequest{
+		Tenant:   "browser-portal",
+		Task:     "Find the balance",
+		PID:      1,
+		Mode:     computer.ModeDryRun,
+		Provider: "ollama:qwen2.5-vl:7b",
+		BaseURL:  srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+
+	select {
+	case <-turn2Arrived:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for turn 2")
+	}
+
+	// Non-mode session RPCs must still reject discovery run IDs cleanly.
+	if _, err := a.StepSession(ctx, SessionStepRequest{SessionID: id, Kind: "observe"}); err == nil || !strings.Contains(err.Error(), "unknown session") {
+		t.Fatalf("StepSession on discovery run: got %v, want unknown session", err)
+	}
+	if _, err := a.GetSession(SessionGetRequest{SessionID: id}); err == nil || !strings.Contains(err.Error(), "unknown session") {
+		t.Fatalf("GetSession on discovery run: got %v, want unknown session", err)
+	}
+	if _, err := a.CloseSession(ctx, SessionCloseRequest{SessionID: id}); err == nil || !strings.Contains(err.Error(), "unknown session") {
+		t.Fatalf("CloseSession on discovery run: got %v, want unknown session", err)
+	}
+
+	// Non-yolo agent must still be refused drive mode via jarvis.session.mode.
+	agentClient := sessionClient(t, a.AgentModule(AgentModeDefault))
+	if resp := agentClient("jarvis.session.mode", SessionModeRequest{SessionID: id, Mode: computer.ModeDrive, Epoch: 1}); resp.OK || resp.Error.Code != ErrAgentRefused {
+		t.Fatalf("non-yolo agent switched discovery to drive: %+v", resp)
+	}
+
+	// Stale epoch must be rejected with ErrStaleSessionEpoch.
+	if _, err := a.SwitchSessionMode(ctx, SessionModeRequest{SessionID: id, Mode: computer.ModeDrive, Epoch: 99}); !errors.Is(err, ErrStaleSessionEpoch) {
+		t.Fatalf("stale epoch: got %v, want ErrStaleSessionEpoch", err)
+	}
+
+	// Switch discovery run from dry_run -> drive through the unified jarvis.session.mode RPC.
+	personClient := sessionClient(t, a)
+	resp := personClient("jarvis.session.mode", SessionModeRequest{
+		SessionID: id,
+		Mode:      computer.ModeDrive,
+		Epoch:     1,
+		Reason:    "escalate to live",
+	})
+	if !resp.OK {
+		t.Fatalf("jarvis.session.mode failed: %+v", resp.Error)
+	}
+	var modeRes SessionStepResult
+	if err := json.Unmarshal(resp.Result, &modeRes); err != nil {
+		t.Fatalf("unmarshal mode result: %v", err)
+	}
+	if modeRes.Session.SessionID != id || modeRes.Session.Mode != computer.ModeDrive || modeRes.Session.Epoch != 2 || modeRes.Session.DroppedActions != 1 || modeRes.Session.LastStep != "mode" {
+		t.Fatalf("unexpected mode result: %+v", modeRes.Session)
+	}
+	if len(modeRes.Events) != 1 || modeRes.Events[0].Type != "mode_changed" || modeRes.Events[0].Epoch != 2 || modeRes.Events[0].Mode != computer.ModeDrive {
+		t.Fatalf("unexpected mode events: %+v", modeRes.Events)
+	}
+
+	midView, err := a.Get(id)
+	if err != nil {
+		t.Fatalf("Get mid-run failed: %v", err)
+	}
+	if midView.Mode != computer.ModeDrive || midView.State.Epoch != 2 || midView.DiscoveryProgress == nil || midView.DiscoveryProgress.Mode != computer.ModeDrive {
+		t.Fatalf("mid-run view not updated: mode=%q epoch=%d progress=%+v", midView.Mode, midView.State.Epoch, midView.DiscoveryProgress)
+	}
+
+	close(releaseTurn2)
+
+	view, err := a.Wait(ctx, id)
+	if err != nil {
+		t.Fatalf("Wait failed: %v", err)
+	}
+	if view.Error != "" {
+		mu.Lock()
+		t5 := turn5Body
+		mu.Unlock()
+		t.Fatalf("discovery failed: %s (turn5=%s)", view.Error, t5)
+	}
+	if view.Mode != computer.ModeDrive || view.DiscoveryProgress == nil || view.DiscoveryProgress.Mode != computer.ModeDrive {
+		t.Fatalf("final view mode=%q progress=%+v, want drive", view.Mode, view.DiscoveryProgress)
+	}
+
+	mu.Lock()
+	gotTurn2, gotTurn3 := turn2Body, turn3Body
+	mu.Unlock()
+	if !strings.Contains(gotTurn2, "desktop_guide_overlay is available in guide mode only") {
+		t.Fatalf("turn 2 did not receive guide-only error for desktop_guide_overlay: %s", gotTurn2)
+	}
+	if !strings.Contains(gotTurn3, "Session mode changed from dry_run to drive (epoch 2)") || !strings.Contains(gotTurn3, "1 unexecuted dry-run step(s) were dropped") {
+		t.Fatalf("turn 3 did not receive mode-change planner notice: %s", gotTurn3)
+	}
+
+	// Verify session_mode transition was journaled and passes hash verification.
+	eventsPath := filepath.Join(view.EvidenceDir, "events.jsonl")
+	rawEvents, err := os.ReadFile(eventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := evidence.VerifyJournalBytes(rawEvents); err != nil {
+		t.Fatalf("journal verification failed: %v", err)
+	}
+	if !strings.Contains(string(rawEvents), `"kind":"session_mode"`) || !strings.Contains(string(rawEvents), `"stage":"drive"`) {
+		t.Fatalf("events.jsonl missing session_mode record: %s", rawEvents)
+	}
+
+	// Mixed-mode run that acted in drive must write discovery.json with mode=drive and NO mode.json sidecar.
+	var meta struct {
+		Mode      string `json:"mode"`
+		Live      bool   `json:"live"`
+		Published bool   `json:"published"`
+	}
+	metaRaw, err := os.ReadFile(filepath.Join(view.EvidenceDir, "discovery.json"))
+	if err != nil || json.Unmarshal(metaRaw, &meta) != nil || meta.Mode != "drive" || !meta.Live || !meta.Published {
+		t.Fatalf("discovery.json = %s (%v)", metaRaw, err)
+	}
+	if _, err := os.Stat(filepath.Join(view.EvidenceDir, "mode.json")); !os.IsNotExist(err) {
+		t.Fatalf("mode.json should not be written for a discovery run that acted in drive mode: %v", err)
+	}
+
+	// Published capability must contain only the live-executed step, not the dropped dry-run step.
+	entries, err := a.Catalog().List()
+	if err != nil || len(entries) != 1 || entries[0].ID != "browser.found" {
+		t.Fatalf("catalog entries = %+v (%v)", entries, err)
+	}
+	compiled, err := a.Compile(entries[0].Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1 extract step + 1 auto-appended conclude step = 2 steps (not 3).
+	if len(compiled.Capability().Steps) != 2 {
+		t.Fatalf("published capability has %d steps (expected 2 after dropping dry-run step): %+v", len(compiled.Capability().Steps), compiled.Capability().Steps)
+	}
+}
+
+func TestDiscoveryModeSwitchDryRunToGuideEnablesOverlayAndWritesSidecar(t *testing.T) {
+	overlayLog := filepath.Join(t.TempDir(), "overlays.log")
+	t.Setenv("JARVIS_DIAGNOSTIC_OVERLAY_LOG", overlayLog)
+	a, _, _ := setupBrowserDesktopFixture(t, "Diagnostic")
+	a.credentials.Set("ollama", credentials.NewSecret("local", "test"))
+
+	var mu sync.Mutex
+	turn := 0
+	turn2Arrived := make(chan struct{})
+	releaseTurn2 := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		mu.Lock()
+		turn++
+		cur := turn
+		mu.Unlock()
+		switch cur {
+		case 1:
+			writeSSEToolCalls(w, cur, scriptedCall{"desktop_observe", `{}`})
+		case 2:
+			close(turn2Arrived)
+			<-releaseTurn2
+			writeSSEToolCalls(w, cur, scriptedCall{"desktop_guide_overlay", `{"verb":"highlight","bounds":{"x":1,"y":1,"width":5,"height":5},"label":"point here"}`})
+		default:
+			writeSSEText(w, "done")
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	id, err := a.Discover(DiscoveryRequest{
+		Tenant:   "browser-portal",
+		Task:     "Guide me to balance",
+		PID:      1,
+		Mode:     computer.ModeDryRun,
+		Provider: "ollama:qwen2.5-vl:7b",
+		BaseURL:  srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+
+	select {
+	case <-turn2Arrived:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for turn 2")
+	}
+
+	modeRes, err := a.SwitchSessionMode(ctx, SessionModeRequest{
+		SessionID: id,
+		Mode:      computer.ModeGuide,
+		Epoch:     1,
+		Reason:    "switch to guide",
+	})
+	if err != nil {
+		t.Fatalf("SwitchSessionMode to guide failed: %v", err)
+	}
+	if modeRes.Session.Mode != computer.ModeGuide || modeRes.Session.Epoch != 2 {
+		t.Fatalf("unexpected mode result: %+v", modeRes.Session)
+	}
+
+	close(releaseTurn2)
+
+	view, err := a.Wait(ctx, id)
+	if err != nil {
+		t.Fatalf("Wait failed: %v", err)
+	}
+	if view.Error != "" {
+		t.Fatalf("discovery failed: %s", view.Error)
+	}
+	if view.Mode != computer.ModeGuide || view.DiscoveryProgress == nil || view.DiscoveryProgress.Mode != computer.ModeGuide {
+		t.Fatalf("final view mode=%q progress=%+v, want guide", view.Mode, view.DiscoveryProgress)
+	}
+	if raw, err := os.ReadFile(overlayLog); err != nil || !strings.Contains(string(raw), `"highlight"`) {
+		t.Fatalf("overlay log = %s (%v)", raw, err)
+	}
+	var meta struct {
+		Mode      string `json:"mode"`
+		Live      bool   `json:"live"`
+		Published bool   `json:"published"`
+	}
+	metaRaw, err := os.ReadFile(filepath.Join(view.EvidenceDir, "discovery.json"))
+	if err != nil || json.Unmarshal(metaRaw, &meta) != nil || meta.Mode != "guide" || meta.Live || meta.Published {
+		t.Fatalf("discovery.json = %s (%v)", metaRaw, err)
+	}
+	sidecar, err := os.ReadFile(filepath.Join(view.EvidenceDir, "mode.json"))
+	if err != nil || !strings.Contains(string(sidecar), `"guide"`) || !strings.Contains(string(sidecar), `"sends_input": false`) {
+		t.Fatalf("mode.json = %s (%v)", sidecar, err)
 	}
 }
