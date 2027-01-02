@@ -226,15 +226,30 @@ func sanitizeLedgerKey(key string) string {
 	return out
 }
 
+func effectiveCampaignCapNanoUSD(capNanoUSD int64) int64 {
+	if capNanoUSD > 0 && capNanoUSD < campaignLedgerSoftCap {
+		return capNanoUSD
+	}
+	return campaignLedgerSoftCap
+}
+
 // openCampaignLedger opens the campaign ledger, waiting for its file lock no
 // longer than ctx allows. llmrouter prices each target it opens itself; the
 // ledger's own policy prices any provider that reaches it another way, so none
 // can be charged at an adapter's lower list price.
 func openCampaignLedger(ctx context.Context, root string) (*budget.Ledger, error) {
+	return openCampaignLedgerWithCap(ctx, root, campaignLedgerSoftCap)
+}
+
+func openCampaignLedgerWithCap(ctx context.Context, root string, capNanoUSD int64) (*budget.Ledger, error) {
 	return budget.OpenWithLimits(ctx, campaignLedgerPath(root), budget.Limits{
-		LifetimeNanoUSD: campaignLedgerSoftCap,
+		LifetimeNanoUSD: effectiveCampaignCapNanoUSD(capNanoUSD),
 		PricePolicy:     llmrouter.LedgerPricePolicy(),
 	})
+}
+
+func (a *App) openCampaignLedger(ctx context.Context) (*budget.Ledger, error) {
+	return openCampaignLedgerWithCap(ctx, a.cfg.Root, a.cfg.CampaignBudgetCapNanoUSD)
 }
 
 func dailyLedgerPath(root string, role ModelRole, backend string) string {
@@ -313,6 +328,12 @@ type CampaignBudget struct {
 // creating missing files. When .local/gemini-campaign.json does not yet exist,
 // it returns a zeroed report with the campaign soft cap.
 func InspectCampaignBudget(ctx context.Context, root string) (CampaignBudget, error) {
+	return InspectCampaignBudgetWithCap(ctx, root, campaignLedgerSoftCap)
+}
+
+// InspectCampaignBudgetWithCap reads the campaign ledger and evaluates
+// remaining budget against an optional tightened cap (at most CampaignLedgerSoftCap).
+func InspectCampaignBudgetWithCap(ctx context.Context, root string, capNanoUSD int64) (CampaignBudget, error) {
 	if err := ctx.Err(); err != nil {
 		return CampaignBudget{}, err
 	}
@@ -320,6 +341,7 @@ func InspectCampaignBudget(ctx context.Context, root string) (CampaignBudget, er
 	if err != nil {
 		return CampaignBudget{}, err
 	}
+	effectiveCap := effectiveCampaignCapNanoUSD(capNanoUSD)
 	path := campaignLedgerPath(absRoot)
 	var snap budget.Snapshot
 	exists := false
@@ -344,7 +366,7 @@ func InspectCampaignBudget(ctx context.Context, root string) (CampaignBudget, er
 	}
 	committed := snap.CommittedNanoUSD()
 	inFlight := snap.InFlightNanoUSD()
-	remaining := max(campaignLedgerSoftCap-committed, 0)
+	remaining := max(effectiveCap-committed, 0)
 	backends, err := inspectDailyLedgers(ctx, absRoot)
 	if err != nil {
 		return CampaignBudget{}, err
@@ -353,8 +375,8 @@ func InspectCampaignBudget(ctx context.Context, root string) (CampaignBudget, er
 		LedgerPath:       path,
 		Exists:           exists,
 		PriceRevision:    campaignPriceRevision,
-		SoftCapNanoUSD:   campaignLedgerSoftCap,
-		SoftCapUSD:       budget.USD(campaignLedgerSoftCap),
+		SoftCapNanoUSD:   effectiveCap,
+		SoftCapUSD:       budget.USD(effectiveCap),
 		SpentNanoUSD:     snap.SpentNanoUSD,
 		RetainedNanoUSD:  snap.RetainedNanoUSD,
 		InFlightNanoUSD:  inFlight,
@@ -423,5 +445,5 @@ func inspectDailyLedgers(ctx context.Context, absRoot string) ([]BackendBudgetSu
 
 // CampaignBudget inspects the campaign ledger under the app root.
 func (a *App) CampaignBudget(ctx context.Context) (CampaignBudget, error) {
-	return InspectCampaignBudget(ctx, a.cfg.Root)
+	return InspectCampaignBudgetWithCap(ctx, a.cfg.Root, a.cfg.CampaignBudgetCapNanoUSD)
 }

@@ -52,7 +52,41 @@ that pauses, so `session-expired`, which needs a takeover, works only with
 
 `--scenario visual-click` approves a click on a pixel anchor. The anchor in
 `examples/visual-click.json` is a generated placeholder; the scenario is refused
-until one captured on this host replaces it.
+until a host-captured anchor replaces it or is supplied via
+`--visual-click-capability`. To capture a fresh anchor for `Confirm creation` on
+the current host without mutating bank state:
+
+```sh
+go run ./cmd/qualify --capture-anchor --tenants north \
+  --visual-click-capability .local/qualify/visual-click-host.json
+go run ./cmd/qualify --scenario visual-click --interactive --n 1 --tenants north \
+  --visual-click-capability .local/qualify/visual-click-host.json \
+  --run-timeout 3m --out evidence/visual-click-north.json
+```
+
+### Guided host mutation campaign
+
+To run the full human-approved campaign (`creation`, `session-expired`,
+`visual-click`, `commit-noop`, `false-ack`, `crash-after-commit`,
+`uncertain-delivery`, and `gemini-assist`) in one session through a single
+bearer-authenticated `127.0.0.1` operator page, use `--guided-campaign` or
+`dev qualify-guided`:
+
+```sh
+go run ./cmd/dev qualify-guided -- \
+  --tenants north \
+  --budget-cap-usd 2.00 \
+  --run-timeout 3m \
+  --out build/qualification/guided-north-manifest.json \
+  --export-dir build/qualification/bundles
+```
+
+The guided campaign captures a fresh host visual anchor before `visual-click`
+(unless `--visual-click-capability` already holds a non-placeholder anchor),
+verifies each saved-state oracle and `reconciliation.json`, exports sanitized
+per-scenario bundles, and writes one campaign manifest binding executable
+SHA-256 hashes, campaign budget settlement, `PromptCacheKey` usage, independent
+`dcverify` verdicts, and oracle outcomes.
 
 The bank uses member `M-1001` and savings subaccount name `Qualification` in every
 fresh trial. The terminal prints the requested inputs, captured form, target,
@@ -84,9 +118,16 @@ spend from the campaign ledger. Each is one staged run against the first tenant,
 not a stability matrix, and is never `qualified` as one.
 
 ```sh
-go run ./cmd/qualify --scenario gemini-live --tenants north --run-timeout 5m --out evidence/gemini-live.json
-go run ./cmd/qualify --scenario gemini-assist --interactive --tenants north --run-timeout 5m --out evidence/gemini-assist.json
+go run ./cmd/qualify --scenario gemini-live --tenants north --budget-cap-usd 2.00 --run-timeout 5m --out evidence/gemini-live.json
+go run ./cmd/qualify --scenario gemini-assist --interactive --tenants north --budget-cap-usd 2.00 --run-timeout 5m --out evidence/gemini-assist.json
+go run ./cmd/qualify --check-sanitized build/qualification,evidence/discovery
 ```
+
+In GitHub Actions, `.github/workflows/qualify-gemini-live.yml` runs
+`gemini-live` inside `go run ./cmd/dev qualify-linux` on manual
+`workflow_dispatch` only (never on pull requests), using the repository
+`GEMINI_API_KEY` secret, an explicit `budget_cap_usd` input, and the
+`--check-sanitized` leak guard before uploading sanitized artifacts.
 
 `gemini-live` discovers, continues the discovery, replays the published
 capability and verifies the replay. It asks nobody for approval. `gemini-assist`

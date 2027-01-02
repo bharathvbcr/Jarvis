@@ -64,6 +64,10 @@ func bindFile(path string) (fileBinding, error) {
 	return fileBinding{absolute, resolved, hex.EncodeToString(hash.Sum(nil)), size}, nil
 }
 func scenarioArtifacts(scenario string) (capability, contract string) {
+	return scenarioArtifactsWithOverride(scenario, "")
+}
+
+func scenarioArtifactsWithOverride(scenario, visualClickCap string) (capability, contract string) {
 	switch scenario {
 	case "balance":
 		return "examples/balance.json", "scenarios/balance-m1001.contract.json"
@@ -73,6 +77,9 @@ func scenarioArtifacts(scenario string) (capability, contract string) {
 	case "session-expired":
 		return "examples/create-subaccount.json", "scenarios/subaccount-session-expired.contract.json"
 	case "visual-click":
+		if strings.TrimSpace(visualClickCap) != "" {
+			return visualClickCap, "scenarios/visual-click.contract.json"
+		}
 		return "examples/visual-click.json", "scenarios/visual-click.contract.json"
 	default:
 		return "examples/create-subaccount.json", "scenarios/subaccount.contract.json"
@@ -80,6 +87,10 @@ func scenarioArtifacts(scenario string) (capability, contract string) {
 }
 
 func bindCampaign(ctx context.Context, root, broker, bank, verifier, scenario string) (provenance, error) {
+	return bindCampaignWithCapability(ctx, root, broker, bank, verifier, scenario, "")
+}
+
+func bindCampaignWithCapability(ctx context.Context, root, broker, bank, verifier, scenario, visualClickCap string) (provenance, error) {
 	root, err := filepath.Abs(root)
 	if err != nil {
 		return provenance{}, err
@@ -99,10 +110,14 @@ func bindCampaign(ctx context.Context, root, broker, bank, verifier, scenario st
 	}
 	p := provenance{Files: map[string]fileBinding{}, SourceStatus: "unavailable"}
 	paths := map[string]string{"broker": broker, "bank": bank, "verifier": verifier}
-	capability, contract := scenarioArtifacts(scenario)
+	capability, contract := scenarioArtifactsWithOverride(scenario, visualClickCap)
 	paths["contract"] = filepath.Join(root, contract)
 	if capability != "" {
-		paths["capability"] = filepath.Join(root, capability)
+		if filepath.IsAbs(capability) {
+			paths["capability"] = capability
+		} else {
+			paths["capability"] = filepath.Join(root, capability)
+		}
 	}
 	if isGeminiScenario(scenario) {
 		paths["inputs"] = filepath.Join(root, "scenarios/m1001.inputs.json")

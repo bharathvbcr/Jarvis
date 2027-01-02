@@ -145,9 +145,98 @@ func run() (returnErr error) {
 	idleWait := flag.Duration("idle-wait", -1, "required continuous desktop idle duration before starting trials (-1=auto: 3s on macOS non-interactive, 0=skip)")
 	idleTimeout := flag.Duration("idle-timeout", 15*time.Second, "maximum time to wait for an idle desktop during the pre-campaign check")
 	applyCatalog := flag.Bool("apply-catalog", false, "fail when the campaign's stability cannot be recorded on the registered capability; without it that is only reported")
+	budgetCapUSD := flag.Float64("budget-cap-usd", 0, "optional tightened campaign budget cap in USD (0 uses default $25.00 lifetime cap)")
+	checkSanitized := flag.String("check-sanitized", "", "comma-separated artifact directories or files to scan for exposed credentials and forbidden continuation tokens")
+	visualClickCap := flag.String("visual-click-capability", "", "optional host-scoped visual-click capability JSON path overriding examples/visual-click.json")
+	captureAnchor := flag.Bool("capture-anchor", false, "capture a fresh host visual anchor for Confirm creation without mutating bank state and write it to --visual-click-capability")
+	guidedCampaign := flag.Bool("guided-campaign", false, "run the interactive guided host mutation campaign through the 127.0.0.1 operator bridge and emit a campaign manifest")
+	guidedScenarios := flag.String("scenarios", "", "comma-separated subset of scenarios for --guided-campaign (default: all 8)")
+	exportDir := flag.String("export-dir", "", "directory to export sanitized scenario bundles during --guided-campaign")
+	skipAnchorCapture := flag.Bool("skip-anchor-capture", false, "skip automatic host visual-anchor capture during --guided-campaign when --visual-click-capability is already captured")
 	flag.Parse()
 	if *boundaries {
 		return checkBoundaries()
+	}
+	if *checkSanitized != "" {
+		dirs := strings.Split(*checkSanitized, ",")
+		if err := verifySanitizedArtifacts(*root, dirs, []string{"M-1001", "Alex Morgan", "Qualification"}, os.Getenv); err != nil {
+			return err
+		}
+		fmt.Println("sanitized artifact leak checks passed")
+		return nil
+	}
+	capNanoUSD, err := parseBudgetCapNanoUSD(*budgetCapUSD)
+	if err != nil {
+		return err
+	}
+	if *captureAnchor {
+		if flag.NArg() != 0 {
+			return errors.New("unexpected argument")
+		}
+		if err := refuseAgentEnvironment(os.Getenv); err != nil {
+			return err
+		}
+		if err := validateLinuxSession(runtime.GOOS, os.Getenv("XDG_SESSION_TYPE")); err != nil {
+			return err
+		}
+		tenantNames, err := validateOptions(1, *tenants, "visual-click", 0, "", *timeout)
+		if err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		a, err := app.New(ctx, app.Config{Root: *root, Broker: *broker, Verifier: *verifier, Bank: *bank, CampaignBudgetCapNanoUSD: capNanoUSD})
+		if err != nil {
+			return err
+		}
+		defer a.Close()
+		if err := a.RequireDesktopProfile(tenantNames[0]); err != nil {
+			return err
+		}
+		diag := a.Doctor(ctx)
+		if err := requireSessionBackend(runtime.GOOS, os.Getenv("XDG_SESSION_TYPE"), diag); err != nil {
+			return err
+		}
+		outAnchor := *visualClickCap
+		if outAnchor == "" {
+			outAnchor = filepath.Join(*root, ".local", "qualify", "visual-click-host.json")
+		}
+		rec, err := captureHostVisualAnchor(ctx, a, tenantNames[0], filepath.Join(*root, "examples", "visual-click.json"), outAnchor, *timeout)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(rec)
+	}
+	if *guidedCampaign {
+		if flag.NArg() != 0 {
+			return errors.New("unexpected argument")
+		}
+		scenarios, err := parseGuidedScenarios(*guidedScenarios)
+		if err != nil {
+			return err
+		}
+		tenantNames, err := validateOptions(1, *tenants, "creation", 0, "", *timeout)
+		if err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		return runGuidedCampaign(ctx, guidedCampaignOptions{
+			Root:                  *root,
+			Broker:                *broker,
+			Bank:                  *bank,
+			Verifier:              *verifier,
+			Tenant:                tenantNames[0],
+			Scenarios:             scenarios,
+			OutPath:               *out,
+			ExportDir:             *exportDir,
+			VisualClickCapability: *visualClickCap,
+			SkipAnchorCapture:     *skipAnchorCapture,
+			BudgetCapNanoUSD:      capNanoUSD,
+			Timeout:               *timeout,
+			Interactive:           *interactive,
+			Output:                os.Stderr,
+		})
 	}
 	if *applyCatalog && *scenario != "balance" && *scenario != "creation" {
 		return errors.New("--apply-catalog needs --scenario balance or creation: the others seed a fault or deny the change, which says nothing about the capability")
@@ -183,7 +272,11 @@ func run() (returnErr error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	if *scenario == "visual-click" {
-		if err := requireCapturedAnchor(*root); err != nil {
+		capPath := *visualClickCap
+		if capPath == "" {
+			capPath = filepath.Join(*root, "examples", "visual-click.json")
+		}
+		if err := requireCapturedAnchorAt(capPath); err != nil {
 			return err
 		}
 	}
@@ -223,11 +316,11 @@ func run() (returnErr error) {
 		// One staged run against one tenant, not a stability matrix.
 		tenantNames, *count = tenantNames[:1], 1
 	}
-	provenance, err := bindCampaign(ctx, *root, *broker, *bank, *verifier, *scenario)
+	provenance, err := bindCampaignWithCapability(ctx, *root, *broker, *bank, *verifier, *scenario, *visualClickCap)
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: *root, Broker: *broker, Verifier: *verifier, Bank: *bank, VerifierSHA256: provenance.Files["verifier"].SHA256})
+	a, err := app.New(ctx, app.Config{Root: *root, Broker: *broker, Verifier: *verifier, Bank: *bank, VerifierSHA256: provenance.Files["verifier"].SHA256, CampaignBudgetCapNanoUSD: capNanoUSD})
 	if err != nil {
 		return err
 	}
@@ -336,7 +429,7 @@ func run() (returnErr error) {
 				r.Results = append(r.Results, item)
 				continue
 			}
-			capPath, contractPath := scenarioArtifacts(*scenario)
+			capPath, contractPath := scenarioArtifactsWithOverride(*scenario, *visualClickCap)
 			req := app.StartRequest{CapabilityPath: capPath, ContractPath: contractPath, Tenant: tenant, PID: uint32(*pid), Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}, Fault: "none"}
 			if *scenario != "balance" {
 				req.Inputs["subaccount_name"] = workflow.Value{Type: "string", Text: "Qualification"}
@@ -826,7 +919,12 @@ const placeholderAnchorSHA256 = "d27e3bbb6b3fbecc39c6e47883e7c4a467c76532c2e90e9
 // requireCapturedAnchor refuses a visual-click campaign that could never match:
 // anchors are compared pixel for pixel, so each host has to capture its own.
 func requireCapturedAnchor(root string) error {
-	path := filepath.Join(root, "examples", "visual-click.json")
+	return requireCapturedAnchorAt(filepath.Join(root, "examples", "visual-click.json"))
+}
+
+// requireCapturedAnchorAt checks the specified visual-click capability path and
+// refuses any target still carrying the checked-in placeholder anchor digest.
+func requireCapturedAnchorAt(path string) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read visual-click capability: %w", err)
@@ -838,11 +936,29 @@ func requireCapturedAnchor(root string) error {
 	for name, target := range program.Capability().Targets {
 		for _, rung := range target.Ladder() {
 			if rung.Visual != nil && rung.Visual.SHA256 == placeholderAnchorSHA256 {
-				return fmt.Errorf("target %q in %s still has the placeholder anchor, which matches nothing; capture Confirm creation on this host with the workbench anchor tool and put it there first", name, path)
+				return fmt.Errorf("target %q in %s still has the placeholder anchor, which matches nothing; capture Confirm creation on this host with --capture-anchor or the workbench anchor tool first", name, path)
 			}
 		}
 	}
 	return nil
+}
+
+func parseBudgetCapNanoUSD(capUSD float64) (int64, error) {
+	if math.IsNaN(capUSD) || math.IsInf(capUSD, 0) || capUSD < 0 {
+		return 0, errors.New("--budget-cap-usd must be a non-negative finite number")
+	}
+	if capUSD == 0 {
+		return 0, nil
+	}
+	const nanoUSDPerUSD = 1_000_000_000
+	capNano := int64(math.Floor(capUSD * nanoUSDPerUSD))
+	if capNano <= 0 {
+		return 0, errors.New("--budget-cap-usd is too small (must be at least 1 nano-USD)")
+	}
+	if capNano > app.CampaignLedgerSoftCap {
+		return 0, fmt.Errorf("--budget-cap-usd exceeds lifetime campaign soft cap ($%.2f)", float64(app.CampaignLedgerSoftCap)/nanoUSDPerUSD)
+	}
+	return capNano, nil
 }
 
 // validateLinuxSession accepts logged-in X11 and Wayland desktop sessions on

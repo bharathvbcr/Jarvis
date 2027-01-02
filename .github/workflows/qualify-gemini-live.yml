@@ -1,0 +1,112 @@
+# Manual secret-gated live Gemini qualification on Linux X11.
+#
+# This workflow is deliberately workflow_dispatch-only: it never runs on
+# pull_request or push so untrusted forks cannot access GEMINI_API_KEY or spend
+# campaign budget. Before uploading any report or sanitized discovery bundle,
+# it runs `cmd/qualify --check-sanitized` to enforce refuseExposedCredentials
+# and forbiddenSanitizedTokens checks.
+name: qualify-gemini-live
+
+on:
+  workflow_dispatch:
+    inputs:
+      tenant:
+        description: "Synthetic bank tenant to qualify (north or south)"
+        required: true
+        default: "north"
+        type: choice
+        options:
+          - north
+          - south
+      budget_cap_usd:
+        description: "Explicit campaign budget cap in USD (tightens $25.00 lifetime soft cap)"
+        required: true
+        default: "2.00"
+        type: string
+      run_timeout:
+        description: "Per-stage timeout (1s..5m)"
+        required: true
+        default: "5m"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qualify-gemini-live-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify-gemini-live:
+    name: qualify gemini-live (ubuntu-latest X11)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify GEMINI_API_KEY secret is configured
+        env:
+          HAS_GEMINI_KEY: ${{ secrets.GEMINI_API_KEY != '' }}
+        run: |
+          if [ "$HAS_GEMINI_KEY" != "true" ]; then
+            echo "GEMINI_API_KEY repository secret is required to run live Gemini qualification." >&2
+            exit 1
+          fi
+
+      - name: Set up build environment
+        id: build-env
+        uses: ./.github/actions/setup-build-env
+
+      - name: Install Linux X11/AT-SPI qualification runtime
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            xvfb \
+            openbox \
+            dbus-x11 \
+            at-spi2-core \
+            libatk-bridge2.0-0t64 \
+            libgl1-mesa-dri \
+            mesa-utils \
+            libglib2.0-bin
+
+      - name: Build native binaries and host
+        run: go run ./cmd/dev build
+
+      - name: Run live Gemini qualification inside Linux X11 session
+        id: gemini-live
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          QUALIFY_TENANT: ${{ inputs.tenant }}
+          QUALIFY_BUDGET_CAP_USD: ${{ inputs.budget_cap_usd }}
+          QUALIFY_RUN_TIMEOUT: ${{ inputs.run_timeout }}
+        run: |
+          mkdir -p build/qualification evidence/discovery
+          go run ./cmd/dev qualify-linux -- \
+            --scenario gemini-live \
+            --tenants "$QUALIFY_TENANT" \
+            --budget-cap-usd "$QUALIFY_BUDGET_CAP_USD" \
+            --run-timeout "$QUALIFY_RUN_TIMEOUT" \
+            --out build/qualification/gemini-live.json
+
+      - name: Enforce credential and forbidden-token leak guards before upload
+        id: leak-check
+        if: always()
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          go run ./cmd/qualify --check-sanitized build/qualification,evidence/discovery
+
+      - name: Upload sanitized live Gemini qualification artifacts
+        if: always() && steps.leak-check.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gemini-live-qualification-artifacts
+          path: |
+            build/qualification/gemini-live.json
+            evidence/discovery/
+          if-no-files-found: error
