@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "application": "vani-browser",
+  "window_matchers": [
+    {"title_prefix": "Vani"}
+  ],
+  "allowed_origins": [
+    "https://vani.local",
+    "https://localhost",
+    "http://127.0.0.1"
+  ],
+  "allowed_transports": ["extension", "cdp", "bidi"],
+  "submit_gates": {
+    "require_readback": true,
+    "halt_on_final_submit": true,
+    "halt_on_origin_change": true,
+    "halt_on_auth_gate": true
+  },
+  "editable_fields": [
+    {"role": "text_field", "name": "Given Name", "css_selector": "input[name=\"given_name\"]"},
+    {"role": "text_field", "name": "Family Name", "css_selector": "input[name=\"family_name\"]"},
+    {"role": "text_field", "name": "Email", "css_selector": "input[name=\"email\"]"},
+    {"role": "text_field", "name": "Phone", "css_selector": "input[name=\"phone\"]"},
+    {"role": "text_field", "name": "City", "css_selector": "input[name=\"city\"]"},
+    {"role": "text_field", "name": "Country", "css_selector": "input[name=\"country\"]"},
+    {"role": "text_field", "name": "LinkedIn", "css_selector": "input[name=\"linkedin\"]"},
+    {"role": "text_field", "name": "GitHub", "css_selector": "input[name=\"github\"]"},
+    {"role": "text_field", "name": "Website", "css_selector": "input[name=\"website\"]"},
+    {"role": "text_field", "name": "Work History", "css_selector": "textarea[name=\"work_history\"]"}
+  ],
+  "read_only_targets": [
+    {"role": "text_field", "name": "Given Name", "css_selector": "input[name=\"given_name\"]"},
+    {"role": "text_field", "name": "Family Name", "css_selector": "input[name=\"family_name\"]"},
+    {"role": "text_field", "name": "Email", "css_selector": "input[name=\"email\"]"},
+    {"role": "text_field", "name": "Phone", "css_selector": "input[name=\"phone\"]"},
+    {"role": "text_field", "name": "City", "css_selector": "input[name=\"city\"]"},
+    {"role": "text_field", "name": "Country", "css_selector": "input[name=\"country\"]"},
+    {"role": "text_field", "name": "LinkedIn", "css_selector": "input[name=\"linkedin\"]"},
+    {"role": "text_field", "name": "GitHub", "css_selector": "input[name=\"github\"]"},
+    {"role": "text_field", "name": "Website", "css_selector": "input[name=\"website\"]"},
+    {"role": "text_field", "name": "Work History", "css_selector": "textarea[name=\"work_history\"]"}
+  ],
+  "permitted_step_kinds": [
+    "press",
+    "click",
+    "set_value",
+    "type_text",
+    "scroll",
+    "extract",
+    "assert",
+    "wait",
+    "conclude"
+  ],
+  "permitted_effects": ["read", "change"],
+  "sensitive_targets": [
+    {"role": "text_field", "name": "Given Name", "css_selector": "input[name=\"given_name\"]"},
+    {"role": "text_field", "name": "Family Name", "css_selector": "input[name=\"family_name\"]"},
+    {"role": "text_field", "name": "Email", "css_selector": "input[name=\"email\"]"},
+    {"role": "text_field", "name": "Phone", "css_selector": "input[name=\"phone\"]"},
+    {"role": "text_field", "name": "City", "css_selector": "input[name=\"city\"]"},
+    {"role": "text_field", "name": "Country", "css_selector": "input[name=\"country\"]"},
+    {"role": "text_field", "name": "LinkedIn", "css_selector": "input[name=\"linkedin\"]"},
+    {"role": "text_field", "name": "GitHub", "css_selector": "input[name=\"github\"]"},
+    {"role": "text_field", "name": "Website", "css_selector": "input[name=\"website\"]"},
+    {"role": "text_field", "name": "Work History", "css_selector": "textarea[name=\"work_history\"]"}
+  ],
+  "unattended_change": false
+}

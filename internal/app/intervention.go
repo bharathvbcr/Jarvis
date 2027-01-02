@@ -21,11 +21,15 @@ func (a *App) ListInterventions(runID string) ([]computer.InterventionRequest, e
 	}
 	e.mu.Lock()
 	run := e.run
+	live := e.liveSource
 	e.mu.Unlock()
-	if run == nil {
-		return []computer.InterventionRequest{}, nil
+	if run != nil {
+		return run.Interventions(), nil
 	}
-	return run.Interventions(), nil
+	if live != nil {
+		return live.Interventions(), nil
+	}
+	return []computer.InterventionRequest{}, nil
 }
 
 // Takeover transfers controller to the human on a live paused/pausable run.

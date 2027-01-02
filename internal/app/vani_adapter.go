@@ -12,6 +12,10 @@ import (
 // inputs catalog that the desktop loader refuses.
 const VaniDesktopApplication = "vani-desktop"
 
+// VaniBrowserApplication is the application identifier of a policy-gated Vani
+// browser session bound to the reviewed "vani" inputs catalog.
+const VaniBrowserApplication = "vani-browser"
+
 // VaniDesktopAdapter is a DesktopAdapter whose parameters are held to a reviewed
 // inputs catalog: a profile that names none gets the catalog's, and a profile
 // that names one the catalog does not is refused.

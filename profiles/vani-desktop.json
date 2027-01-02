@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "tenant": "vani-desktop",
+  "application": "vani-desktop",
+  "policy": "vani-desktop",
+  "inputs_application": "vani",
+  "platforms": ["darwin", "windows", "linux"],
+  "window_matcher": {"title_prefix": "Vani"},
+  "read_only_targets": [
+    {"role": "text_field", "name": "Given Name"},
+    {"role": "text_field", "name": "Family Name"},
+    {"role": "text_field", "name": "Email"},
+    {"role": "text_field", "name": "Phone"},
+    {"role": "text_field", "name": "City"},
+    {"role": "text_field", "name": "Country"},
+    {"role": "text_field", "name": "LinkedIn"},
+    {"role": "text_field", "name": "GitHub"},
+    {"role": "text_field", "name": "Website"},
+    {"role": "text_field", "name": "Work History"}
+  ]
+}

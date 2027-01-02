@@ -92,6 +92,7 @@ type App struct {
 	humanActs             atomic.Uint64
 	approvalGate          InsertApprovalGate
 	inputInjector         InputInjector
+	browserAdapter        BrowserDOMAdapter
 	// uiReplayHook stands in for a tier that uses the application, in tests.
 	uiReplayHook func(*runEntry, *workflow.Program) error
 }
@@ -370,6 +371,7 @@ type runEntry struct {
 	// nil in production; tests set it to a source whose values are deliberately
 	// shared, to prove Get hands out copies whatever the run returns.
 	liveSource        liveSource
+	controlHook       func(context.Context, computer.Control) error
 	cancel            context.CancelFunc
 	session           computer.Session
 	expected          evidence.Request
@@ -456,6 +458,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		adapters: map[string]TargetAdapter{
 			BankApplication:        &BankAdapter{},
 			VaniDesktopApplication: &VaniDesktopAdapter{},
+			VaniBrowserApplication: &VaniDesktopAdapter{AppName: VaniBrowserApplication},
 		},
 		defaultAdapter: &DesktopAdapter{},
 	}, nil
@@ -1480,6 +1483,11 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 		v.Observation = live.Observation()
 		v.Controller = live.Controller()
 		v.Interventions = live.Interventions()
+		if v.State.Phase == workflow.AwaitingApproval {
+			if src, ok := live.(pendingApprovalSource); ok {
+				v.PendingActionID, v.PendingDetail = src.PendingApproval()
+			}
+		}
 	}
 	v.AssistanceReadiness = computeAssistanceReadinessFrom(policy, v.Assisted, v.Finished, assistanceRunning, assistanceUsed, v.State, v.Observation, live != nil, deciderOK, missingReason)
 	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
@@ -1859,6 +1867,10 @@ type liveSource interface {
 	Interventions() []computer.InterventionRequest
 }
 
+type pendingApprovalSource interface {
+	PendingApproval() (actionID string, detail []string)
+}
+
 // RunList deliberately excludes inputs, outputs, frames and tool records. Full
 // detail is fetched only for the selected identity through Get.
 type RunList struct {
@@ -1922,6 +1934,8 @@ func (a *App) Control(ctx context.Context, id string, c computer.Control) error 
 	}
 	e.mu.Lock()
 	run := e.run
+	live := e.liveSource
+	controlHook := e.controlHook
 	done := e.view.Finished
 	e.mu.Unlock()
 	if done {
@@ -1929,6 +1943,9 @@ func (a *App) Control(ctx context.Context, id string, c computer.Control) error 
 	}
 	if c.Kind == "cancel" {
 		if run != nil && c.Epoch != run.Snapshot().Epoch {
+			return errors.New("stale control epoch")
+		}
+		if run == nil && live != nil && c.Epoch != 0 && c.Epoch != live.Snapshot().Epoch {
 			return errors.New("stale control epoch")
 		}
 		e.mu.Lock()
@@ -1941,6 +1958,9 @@ func (a *App) Control(ctx context.Context, id string, c computer.Control) error 
 		return nil
 	}
 	if run == nil {
+		if controlHook != nil {
+			return controlHook(ctx, c)
+		}
 		return errors.New("run has not attached yet")
 	}
 	return run.Send(ctx, c)
