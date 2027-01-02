@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,8 +19,9 @@ import (
 )
 
 const (
-	decideTaskPrefix    = "jarvis.discovery."
-	splitDeciderTimeout = 2 * time.Second
+	decideTaskPrefix           = "jarvis.discovery."
+	defaultSplitDeciderTimeout = 5 * time.Second
+	plannerSplitDeciderTimeout = 15 * time.Second
 	// maxDeciderNodes keeps a decider's question small on a large window.
 	maxDeciderNodes = 200
 )
@@ -89,9 +91,14 @@ type splitDecider struct {
 	done     *decide.Router
 	risk     *decide.Router
 	backends []*llmDecideBackend
+	timeout  time.Duration
 
 	mu     sync.Mutex
 	audits []splitDecisionAudit
+}
+
+func (s *splitDecider) hasBackends() bool {
+	return s != nil && (s.done != nil || s.risk != nil)
 }
 
 // newSplitDecider returns nil, which asks nothing, when neither router is set.
@@ -106,20 +113,22 @@ func newSplitDecider(done, risk *decide.Router) *splitDecider {
 	if risk == nil {
 		risk = done
 	}
-	return &splitDecider{done: done, risk: risk}
+	return &splitDecider{done: done, risk: risk, timeout: defaultSplitDeciderTimeout}
 }
 
-// splitDeciderModels are the chat backends the split decider asks, in order, for
-// each of its two routers. They belong to the profile's decider role.
+// splitDeciderModels are the decider backends the split decider asks, in order,
+// for each of its two routers. They belong to the profile's decider role.
 type splitDeciderModels struct {
 	Done, Risk []DeciderBackendConfig
+	Timeout    time.Duration
 }
 
 // splitDeciderFor resolves the decider backends of one discovery. DoneModel and
-// RiskModel replace the model of the first one. A request that names its own
-// planner provider or endpoint keeps the deciders there too, so the screen goes
-// to no host the caller did not choose. It refuses a model that cannot be run
-// or priced, before a run is admitted.
+// RiskModel replace the model of the first LLM backend. A request that names
+// its own planner provider or endpoint retains local lappi backends (which
+// never leave the host) and replaces remote deciders with the planner target,
+// so the screen goes to no host the caller did not choose. It refuses a model
+// that cannot be run or priced, before a run is admitted.
 func (a *App) splitDeciderFor(req DiscoveryRequest, planner PlannerConfig) (splitDeciderModels, error) {
 	if llmrouter.IsFixture(planner.Provider) {
 		if req.DoneModel != "" || req.RiskModel != "" {
@@ -127,38 +136,49 @@ func (a *App) splitDeciderFor(req DiscoveryRequest, planner PlannerConfig) (spli
 		}
 		return splitDeciderModels{}, nil
 	}
-	var chain []DeciderBackendConfig
-	for _, b := range a.ModelProfile().Decider.EffectiveBackends() {
-		if b.Kind == DeciderKindLLM {
-			chain = append(chain, b)
-		}
-	}
-	if strings.TrimSpace(req.Provider) != "" || strings.TrimSpace(req.BaseURL) != "" {
+	deciderCfg := a.ModelProfile().Decider
+	chain := deciderCfg.EffectiveBackends()
+	providerOverridden := strings.TrimSpace(req.Provider) != "" || strings.TrimSpace(req.BaseURL) != ""
+	if providerOverridden {
+		var localChain []DeciderBackendConfig
 		base := DeciderBackendConfig{}
-		if len(chain) > 0 {
-			base = chain[0]
+		hasBase := false
+		for _, b := range chain {
+			if b.Kind == DeciderKindLappi {
+				localChain = append(localChain, b)
+			} else if b.Kind == DeciderKindLLM && !hasBase {
+				base = b
+				hasBase = true
+			}
 		}
 		followed, err := replaceDeciderTarget(base, planner.target())
 		if err != nil {
 			return splitDeciderModels{}, fmt.Errorf("discovery decider: %w", err)
 		}
-		chain = []DeciderBackendConfig{followed}
+		chain = append(localChain, followed)
 	}
 	choose := func(field, model string) ([]DeciderBackendConfig, error) {
 		if strings.TrimSpace(model) == "" {
 			return chain, nil
 		}
-		if len(chain) == 0 {
+		llmIdx := -1
+		for i, b := range chain {
+			if b.Kind == DeciderKindLLM {
+				llmIdx = i
+				break
+			}
+		}
+		if llmIdx < 0 {
 			return nil, fmt.Errorf("%s needs a chat model decider in the model profile", field)
 		}
-		target, err := overrideTarget(chain[0].target(), "", model, "")
+		target, err := overrideTarget(chain[llmIdx].target(), "", model, "")
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", field, err)
 		}
 		if target, err = target.Normalize(); err != nil {
 			return nil, fmt.Errorf("%s: %w", field, err)
 		}
-		chosen, err := replaceDeciderTarget(chain[0], target)
+		chosen, err := replaceDeciderTarget(chain[llmIdx], target)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", field, err)
 		}
@@ -169,39 +189,82 @@ func (a *App) splitDeciderFor(req DiscoveryRequest, planner PlannerConfig) (spli
 	if models.Done, err = choose("done_model", req.DoneModel); err != nil {
 		return splitDeciderModels{}, err
 	}
-	models.Risk, err = choose("risk_model", req.RiskModel)
-	return models, err
+	if models.Risk, err = choose("risk_model", req.RiskModel); err != nil {
+		return splitDeciderModels{}, err
+	}
+	models.Timeout = splitDeciderTimeoutFor(deciderCfg, planner, providerOverridden, models.Done, models.Risk)
+	return models, nil
+}
+
+func splitDeciderTimeoutFor(cfg DeciderConfig, planner PlannerConfig, providerOverridden bool, done, risk []DeciderBackendConfig) time.Duration {
+	if cfg.TimeoutMS > 0 {
+		return time.Duration(cfg.TimeoutMS) * time.Millisecond
+	}
+	if providerOverridden {
+		return plannerSplitDeciderTimeout
+	}
+	for _, list := range [][]DeciderBackendConfig{done, risk} {
+		for _, b := range list {
+			if b.Kind == DeciderKindLLM && b.Provider == planner.Provider && b.Model == planner.Model {
+				return plannerSplitDeciderTimeout
+			}
+		}
+	}
+	return defaultSplitDeciderTimeout
 }
 
 // openSplitDecider opens the backends that can be asked now. The answers are
 // advice, so one without a key, or whose key was rejected, is left out and a
 // run with none goes on without asking.
 func (a *App) openSplitDecider(ctx context.Context, models splitDeciderModels, ledger *budget.Ledger, clean func(string) string) (*splitDecider, error) {
-	opened := map[DeciderBackendConfig]*llmDecideBackend{}
+	opened := map[DeciderBackendConfig]decide.Backend{}
 	var used []*llmDecideBackend
 	open := func(configs []DeciderBackendConfig) (*decide.Router, error) {
 		var backends []decide.Backend
 		for _, cfg := range configs {
 			b := opened[cfg]
 			if b == nil {
-				key := authKey(cfg.Name, cfg.Provider, cfg.Model)
-				if a.rejectedKeys.has(key) {
-					continue
+				switch cfg.Kind {
+				case DeciderKindLappi:
+					db, err := a.buildDeciderBackend(ctx, cfg, nil, clean)
+					if err != nil {
+						return nil, fmt.Errorf("discovery decider %q: %w", cfg.Name, err)
+					}
+					b = &deciderBackendAdapter{kind: DeciderKindLappi, backend: db, clean: clean}
+				case DeciderKindJev:
+					key := authKey(cfg.Name, cfg.Provider, cfg.Model)
+					if a.rejectedKeys.has(key) {
+						continue
+					}
+					if _, err := llmrouter.Credential(a.credentials, cfg.target()); err != nil {
+						continue
+					}
+					db, err := a.buildDeciderBackend(ctx, cfg, nil, clean)
+					if err != nil {
+						return nil, fmt.Errorf("discovery decider %q: %w", cfg.Name, err)
+					}
+					b = &deciderBackendAdapter{kind: DeciderKindJev, backend: db, clean: clean, rejected: func() { a.rejectedKeys.set(key) }}
+				default:
+					key := authKey(cfg.Name, cfg.Provider, cfg.Model)
+					if a.rejectedKeys.has(key) {
+						continue
+					}
+					if _, err := llmrouter.Credential(a.credentials, cfg.target()); err != nil {
+						continue
+					}
+					auth, err := roleAuthorizer(ctx, a.cfg.Root, RoleDecider, cfg.Name, cfg.DailyCapUSD, ledger)
+					if err != nil {
+						return nil, err
+					}
+					target, err := llmrouter.Open(cfg.target(), a.credentials, auth, clean)
+					if err != nil {
+						return nil, fmt.Errorf("discovery decider %q: %w", cfg.Name, err)
+					}
+					lb := &llmDecideBackend{name: cfg.Name, provider: target.Provider, model: target.Target.Model, clean: clean, rejected: func() { a.rejectedKeys.set(key) }}
+					used = append(used, lb)
+					b = lb
 				}
-				if _, err := llmrouter.Credential(a.credentials, cfg.target()); err != nil {
-					continue
-				}
-				auth, err := roleAuthorizer(ctx, a.cfg.Root, RoleDecider, cfg.Name, cfg.DailyCapUSD, ledger)
-				if err != nil {
-					return nil, err
-				}
-				target, err := llmrouter.Open(cfg.target(), a.credentials, auth, clean)
-				if err != nil {
-					return nil, fmt.Errorf("discovery decider %q: %w", cfg.Name, err)
-				}
-				b = &llmDecideBackend{name: cfg.Name, provider: target.Provider, model: target.Target.Model, clean: clean, rejected: func() { a.rejectedKeys.set(key) }}
 				opened[cfg] = b
-				used = append(used, b)
 			}
 			backends = append(backends, b)
 		}
@@ -221,6 +284,9 @@ func (a *App) openSplitDecider(ctx context.Context, models splitDeciderModels, l
 	s := newSplitDecider(done, risk)
 	if s != nil {
 		s.backends = used
+		if models.Timeout > 0 {
+			s.timeout = models.Timeout
+		}
 	}
 	return s, nil
 }
@@ -229,7 +295,31 @@ func (a *App) openSplitDecider(ctx context.Context, models splitDeciderModels, l
 func describeDeciders(configs []DeciderBackendConfig) string {
 	names := make([]string, len(configs))
 	for i, c := range configs {
-		names[i] = c.Provider + ":" + c.Model
+		switch c.Kind {
+		case DeciderKindLappi:
+			base := cmp.Or(strings.TrimSpace(c.Name), DeciderKindLappi)
+			if !strings.Contains(strings.ToLower(base), DeciderKindLappi) {
+				base = DeciderKindLappi + ":" + base
+			}
+			model := strings.TrimSpace(c.Model)
+			if model != "" && !strings.EqualFold(model, base) && !strings.HasSuffix(base, ":"+model) {
+				names[i] = base + ":" + model
+			} else {
+				names[i] = base
+			}
+		case DeciderKindJev:
+			base := cmp.Or(strings.TrimSpace(c.Name), strings.TrimSpace(c.Provider), DeciderKindJev)
+			if !strings.Contains(strings.ToLower(base), DeciderKindJev) {
+				base = DeciderKindJev + ":" + base
+			}
+			if model := strings.TrimSpace(c.Model); model != "" {
+				names[i] = base + ":" + model
+			} else {
+				names[i] = base
+			}
+		default:
+			names[i] = c.Provider + ":" + c.Model
+		}
 	}
 	return strings.Join(names, ", ")
 }
@@ -255,8 +345,8 @@ func (s *splitDecider) snapshot() []splitDecisionAudit {
 	return append([]splitDecisionAudit(nil), s.audits...)
 }
 
-// ask answers every question concurrently within splitDeciderTimeout. One
-// question's failure does not affect the others.
+// ask answers every question concurrently within the configured decider
+// timeout. One question's failure does not affect the others.
 func (s *splitDecider) ask(ctx context.Context, task string, questions []splitQuestion) []splitVerdict {
 	out := make([]splitVerdict, len(questions))
 	if s == nil {
@@ -265,7 +355,11 @@ func (s *splitDecider) ask(ctx context.Context, task string, questions []splitQu
 		}
 		return out
 	}
-	ctx, cancel := context.WithTimeout(ctx, splitDeciderTimeout)
+	timeout := s.timeout
+	if timeout <= 0 {
+		timeout = defaultSplitDeciderTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var wg sync.WaitGroup
 	for i, q := range questions {
