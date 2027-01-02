@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/decide"
+	"github.com/bharathvbcr/Jarvis/internal/decide/local"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
@@ -210,8 +211,44 @@ func TestSplitDeciderOpensOnlyBackendsWithAKey(t *testing.T) {
 		t.Fatalf("opened %+v, want the local backend only", s)
 	}
 	models.Done, models.Risk = models.Done[:1], models.Risk[:1]
-	if s, err = a.openSplitDecider(context.Background(), models, ledger, nil); err != nil || s != nil {
-		t.Fatalf("a keyless decider was opened: %+v, %v", s, err)
+	if s, err = a.openSplitDecider(context.Background(), models, ledger, nil); err != nil {
+		t.Fatalf("openSplitDecider(keyless): %v", err)
+	}
+	if s == nil || len(s.backends) != 0 {
+		t.Fatalf("keyless decider opened LLM backends = %+v, want offline local risk fallback only", s)
+	}
+	verdicts := s.ask(context.Background(), "task", []splitQuestion{
+		{Kind: decisionStepDone, Prompt: "done?"},
+		{Kind: decisionRisk, Prompt: `Is "Usuń" risky?`, Facts: map[string]string{"target": "Usuń", "window": "Pliki"}},
+	})
+	if verdicts[0].Decided || verdicts[0].Audit.Reading != string(decide.NotAsked) {
+		t.Fatalf("step_done without LLM = %+v, want not_asked", verdicts[0])
+	}
+	if !verdicts[1].is("risky") || verdicts[1].Audit.Backend != "local" {
+		t.Fatalf("risk without LLM = %+v, want risky from local", verdicts[1])
+	}
+}
+
+func TestSplitDeciderRiskFallsBackToLocalWhenRemoteFails(t *testing.T) {
+	failing := funcDecideBackend{name: "remote-llm", fn: func(context.Context, decide.Question) (decide.Answer, error) {
+		return decide.Answer{}, errors.New("remote unreachable")
+	}}
+	split := newSplitDecider(
+		answerWith("done-fast", map[decisionKind]string{decisionStepDone: "done"}),
+		decide.NewRouter(failing, local.New()),
+	)
+	questions := []splitQuestion{
+		{Kind: decisionRisk, Prompt: `Is press of "Dеlеtе" risky?`, Facts: map[string]string{"target": "Dеlеtе", "window": "Files"}},
+		{Kind: decisionRisk, Prompt: `Is press of "已删除" risky?`, Facts: map[string]string{"target": "已删除", "window": "文件"}},
+		{Kind: decisionRisk, Prompt: `Is press of "Đồng ý" risky?`, Facts: map[string]string{"target": "Đồng ý", "window": "Bank"}},
+		{Kind: decisionRisk, Prompt: `Is press of "Cancel" risky?`, Facts: map[string]string{"target": "Cancel", "window": "Ngân hàng điện tử"}},
+	}
+	got := split.ask(context.Background(), "task", questions)
+	want := []string{"risky", "safe", "risky", "safe"}
+	for i, w := range want {
+		if !got[i].is(w) || got[i].Audit.Backend != "local" {
+			t.Fatalf("verdict[%d] = %+v, want %q from local", i, got[i], w)
+		}
 	}
 }
 

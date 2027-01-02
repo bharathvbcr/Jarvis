@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/bharathvbcr/Jarvis/rules/ui_risk_v1.schema.json",
+  "title": "Jarvis Multilingual UI Risk Ruleset v1",
+  "description": "Canonical versioned multilingual UI risk ruleset shared between Go (internal/decide/local) and Rust (jarvis-safety). Restricted to linear-time primitives (exact words, phrases, prefixes, suffixes, and token guards).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "invisible_codepoints",
+    "lookalikes",
+    "read_letters",
+    "harmless_names",
+    "latin_word_rules",
+    "non_latin_rules",
+    "cjk_rules",
+    "hinglish_negation"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "invisible_codepoints": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9A-Fa-f]{4,6}(-[0-9A-Fa-f]{4,6})?$"
+      }
+    },
+    "lookalikes": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2
+      }
+    },
+    "read_letters": {
+      "type": "string",
+      "minLength": 26
+    },
+    "harmless_names": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "latin_word_rules": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "non_latin_rules": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "cjk_rules": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "terms",
+        "state_guard_prefixes",
+        "state_guard_suffixes"
+      ],
+      "properties": {
+        "terms": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "state_guard_prefixes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "state_guard_suffixes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "hinglish_negation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pre_negators",
+        "post_negators",
+        "phrase_negators",
+        "aux_verbs"
+      ],
+      "properties": {
+        "pre_negators": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "post_negators": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "phrase_negators": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "aux_verbs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

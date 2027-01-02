@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/decide/local"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -722,6 +723,58 @@ func (b *lappiDeciderBackend) Decide(ctx context.Context, q DeciderQuestion) (De
 	}
 }
 
+// --- 4. Offline Local Multilingual Risk Decider Backend ---
+
+type localDeciderBackend struct {
+	name       string
+	model      string
+	classifier *local.Classifier
+}
+
+func newLocalDeciderBackend(cfg DeciderBackendConfig) (*localDeciderBackend, error) {
+	norm, err := cfg.normalizeAndValidate("local")
+	if err != nil {
+		return nil, err
+	}
+	return &localDeciderBackend{
+		name:       norm.Name,
+		model:      norm.Model,
+		classifier: local.Default(),
+	}, nil
+}
+
+func (b *localDeciderBackend) Name() string          { return b.name }
+func (b *localDeciderBackend) Provider() string      { return DeciderKindLocal }
+func (b *localDeciderBackend) Model() string         { return b.model }
+func (b *localDeciderBackend) PriceRevision() string { return localPriceRevision }
+
+func (b *localDeciderBackend) Decide(_ context.Context, q DeciderQuestion) (DeciderBackendResult, error) {
+	if len(q.Options) == 0 {
+		return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderRefused, Detail: "no_options"}}, nil
+	}
+	if !slices.Contains(q.Options, local.OptionSafe) || !slices.Contains(q.Options, local.OptionRisky) {
+		return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderRefused, Detail: "unsupported_options"}}, nil
+	}
+	appTitle := ""
+	if q.Observation != nil {
+		appTitle = q.Observation.Surface.Title
+	}
+	res := b.classifier.Classify(q.Prompt, q.ContextText, appTitle)
+	choice := local.OptionSafe
+	if res.Risky {
+		choice = local.OptionRisky
+	}
+	score := res.Score
+	return DeciderBackendResult{
+		Reading: DeciderSlotReading{
+			Reading: DeciderAnswered,
+			Value:   choice,
+			Score:   &score,
+			Detail:  res.Reason,
+		},
+	}, nil
+}
+
 // buildDeciderBackend constructs one DeciderBackend from config. scrubber learns
 // the backend's own key; clean, when set, is what every log and error passes
 // through and also covers the run's private inputs.
@@ -732,6 +785,9 @@ func (a *App) buildDeciderBackend(ctx context.Context, cfg DeciderBackendConfig,
 	}
 	if norm.Kind == DeciderKindLappi {
 		return newLappiDeciderBackend(norm)
+	}
+	if norm.Kind == DeciderKindLocal {
+		return newLocalDeciderBackend(norm)
 	}
 	if scrubber != nil {
 		llmrouter.WatchKeyEnv(scrubber, norm.KeyEnv)
