@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 )
 
 const maxCDPFrameBytes = 16 << 20
@@ -30,33 +31,7 @@ const maxCDPFrameBytes = 16 << 20
 // ValidateLoopbackEndpoint ensures a CDP or WebDriver BiDi debugging URL only
 // targets the local loopback interface (localhost, 127.0.0.0/8, or ::1).
 func ValidateLoopbackEndpoint(rawURL string) error {
-	if strings.TrimSpace(rawURL) == "" {
-		return errors.New("browser debug endpoint is empty")
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return fmt.Errorf("invalid browser debug endpoint: %w", err)
-	}
-	switch u.Scheme {
-	case "ws", "wss", "http", "https":
-	default:
-		return fmt.Errorf("unsupported browser debug endpoint scheme %q", u.Scheme)
-	}
-	if u.User != nil {
-		return errors.New("browser debug endpoint must not contain userinfo")
-	}
-	host := u.Hostname()
-	if host == "" {
-		return errors.New("browser debug endpoint missing host")
-	}
-	if strings.EqualFold(host, "localhost") {
-		return nil
-	}
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("browser debug endpoint host %q is not a loopback address", host)
-	}
-	return nil
+	return computer.ValidateLoopbackEndpoint(rawURL)
 }
 
 // loopbackWSConn is a minimal RFC 6455 text WebSocket client restricted to
@@ -315,7 +290,9 @@ type CDPBrowserAdapter struct {
 	userData  string
 	bidiCtx   string
 	// broken is set once a call failed mid-frame; guarded by callMu.
-	broken bool
+	broken  bool
+	closeMu sync.Mutex
+	closed  bool
 }
 
 // NewCDPBrowserAdapter connects to an existing loopback CDP WebSocket endpoint
@@ -1129,7 +1106,219 @@ func (a *CDPBrowserAdapter) EvaluateFlowState(ctx context.Context, expectedOrigi
 	return out, nil
 }
 
+// browserScriptOutcome is the structured result returned by EvalBrowserScript.
+type browserScriptOutcome struct {
+	Origin     string         `json:"origin"`
+	URL        string         `json:"url"`
+	Stdout     string         `json:"stdout"`
+	Stderr     string         `json:"stderr"`
+	ExitCode   int            `json:"exit_code"`
+	HaltReason FlowHaltReason `json:"halt_reason,omitempty"`
+}
+
+// browserScriptEvaluator is implemented by transports capable of executing
+// policy-approved run_browser_script payloads inside an active browser page.
+type browserScriptEvaluator interface {
+	EvalBrowserScript(ctx context.Context, expectedOrigin, script string, maxBytes int) (browserScriptOutcome, error)
+}
+
+// domClicker is an optional transport capability for clicking a single matched
+// DOM element during browserDOMDesktop Act execution.
+type domClicker interface {
+	ClickDOM(ctx context.Context, expectedOrigin string, sel DOMSelector, budget DOMBudget) (DOMWriteResult, error)
+}
+
+// ClickDOM clicks a single matched DOM element within bounded shadow-piercing
+// traversal limits while verifying the page stays on expectedOrigin.
+func (a *CDPBrowserAdapter) ClickDOM(ctx context.Context, expectedOrigin string, sel DOMSelector, budget DOMBudget) (DOMWriteResult, error) {
+	if err := checkFrame(sel, expectedOrigin); err != nil {
+		return DOMWriteResult{}, err
+	}
+	budget = budget.Clamped()
+	payload, err := json.Marshal(struct {
+		ExpectedOrigin string      `json:"expected_origin"`
+		Selector       DOMSelector `json:"selector"`
+		Budget         DOMBudget   `json:"budget"`
+	}{
+		ExpectedOrigin: expectedOrigin,
+		Selector:       sel,
+		Budget:         budget,
+	})
+	if err != nil {
+		return DOMWriteResult{}, err
+	}
+	expr := fmt.Sprintf(`((req) => {
+  const origin = location.origin;
+  const url = location.href;
+  if (origin !== req.expected_origin) {
+    return { origin, url, written: false, readback_held: false, halt_reason: "origin_changed" };
+  }
+  const shadowOf = globalThis.__jarvisShadowRootOf || ((el) => el && el.shadowRoot || null);
+  const maxDepth = Math.min(4, Math.max(1, req.budget.max_depth || 4));
+  const maxNodes = Math.min(15000, Math.max(1, req.budget.max_nodes || 15000));
+  const maxMs = Math.min(200, Math.max(1, req.budget.max_ms || 200));
+  const t0 = performance.now();
+%s
+  const sel = req.selector || {};
+  const css = sel.css_selector || "*";
+  const found = [];
+  let scanned = 0;
+  let truncated = false;
+  const spend = () => {
+    if (++scanned > maxNodes || performance.now() - t0 > maxMs) truncated = true;
+    return !truncated;
+  };
+  const collect = (root) => {
+    for (const el of root.querySelectorAll(css)) {
+      if (!spend()) return;
+      if (matchesFilters(el, sel)) found.push(el);
+    }
+  };
+  if (Array.isArray(sel.shadow_path) && sel.shadow_path.length > 0) {
+    let roots = [document];
+    for (const hostSel of sel.shadow_path) {
+      const next = [];
+      for (const r of roots) {
+        for (const host of r.querySelectorAll(hostSel)) {
+          if (!spend()) break;
+          const sr = shadowOf(host);
+          if (sr) next.push(sr);
+        }
+      }
+      roots = next;
+    }
+    for (const r of roots) collect(r);
+  } else {
+    const seen = new Set();
+    const visit = (root, depth) => {
+      if (seen.has(root) || depth > maxDepth || truncated) return;
+      seen.add(root);
+      collect(root);
+      if (depth >= maxDepth) return;
+      for (const el of root.querySelectorAll("*")) {
+        if (!spend()) return;
+        const sr = shadowOf(el);
+        if (sr) visit(sr, depth + 1);
+      }
+    };
+    visit(document, 0);
+  }
+  if (truncated || found.length !== 1 || found[0].disabled) {
+    return { origin, url, written: false, readback_held: false, halt_reason: "fill_error" };
+  }
+  found[0].click();
+  return { origin: location.origin, url: location.href, written: true, readback_held: true };
+})(%s)`, selectorFilterScript, string(payload))
+
+	raw, err := a.evalJSON(ctx, expr)
+	if err != nil {
+		return DOMWriteResult{}, err
+	}
+	var out DOMWriteResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return DOMWriteResult{}, err
+	}
+	return out, nil
+}
+
+// EvalBrowserScript executes a reviewed JavaScript payload on the active page
+// after confirming location.origin matches expectedOrigin, returning bounded
+// stdout/stderr and the post-execution origin and URL.
+func (a *CDPBrowserAdapter) EvalBrowserScript(ctx context.Context, expectedOrigin, script string, maxBytes int) (browserScriptOutcome, error) {
+	if maxBytes <= 0 {
+		maxBytes = 64 << 10
+	}
+	payload, err := json.Marshal(struct {
+		ExpectedOrigin string `json:"expected_origin"`
+		Script         string `json:"script"`
+		MaxBytes       int    `json:"max_bytes"`
+	}{
+		ExpectedOrigin: expectedOrigin,
+		Script:         script,
+		MaxBytes:       maxBytes,
+	})
+	if err != nil {
+		return browserScriptOutcome{}, err
+	}
+	expr := fmt.Sprintf(`(async (req) => {
+  const origin = location.origin;
+  const url = location.href;
+  if (origin !== req.expected_origin) {
+    return { origin, url, stdout: "", stderr: "", exit_code: 1, halt_reason: "origin_changed" };
+  }
+  const limit = Math.max(1, req.max_bytes || 65536) + 1;
+  let stdout = "";
+  let stderr = "";
+  const appendOut = (s) => {
+    if (stdout.length >= limit) return;
+    stdout += String(s);
+    if (stdout.length > limit) stdout = stdout.slice(0, limit);
+  };
+  const appendErr = (s) => {
+    if (stderr.length >= limit) return;
+    stderr += String(s);
+    if (stderr.length > limit) stderr = stderr.slice(0, limit);
+  };
+  const fmt = (args) => Array.from(args).map((a) => {
+    if (typeof a === "string") return a;
+    try { return JSON.stringify(a); } catch (_) { return String(a); }
+  }).join(" ");
+  const origLog = console.log;
+  const origInfo = console.info;
+  const origWarn = console.warn;
+  const origErr = console.error;
+  let exitCode = 0;
+  try {
+    console.log = (...args) => { appendOut(fmt(args) + "\n"); };
+    console.info = (...args) => { appendOut(fmt(args) + "\n"); };
+    console.warn = (...args) => { appendErr(fmt(args) + "\n"); };
+    console.error = (...args) => { appendErr(fmt(args) + "\n"); };
+    const val = await (0, eval)(req.script);
+    if (stdout === "" && val !== undefined) {
+      if (typeof val === "string") {
+        appendOut(val);
+      } else {
+        try { appendOut(JSON.stringify(val)); } catch (_) { appendOut(String(val)); }
+      }
+    }
+  } catch (err) {
+    exitCode = 1;
+    appendErr(err && err.message ? err.message : String(err));
+  } finally {
+    console.log = origLog;
+    console.info = origInfo;
+    console.warn = origWarn;
+    console.error = origErr;
+  }
+  const endOrigin = location.origin;
+  const endURL = location.href;
+  const out = { origin: endOrigin, url: endURL, stdout, stderr, exit_code: exitCode };
+  if (endOrigin !== req.expected_origin) {
+    out.halt_reason = "origin_changed";
+  }
+  return out;
+})(%s)`, string(payload))
+
+	raw, err := a.evalJSON(ctx, expr)
+	if err != nil {
+		return browserScriptOutcome{}, err
+	}
+	var out browserScriptOutcome
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return browserScriptOutcome{}, err
+	}
+	return out, nil
+}
+
 func (a *CDPBrowserAdapter) Close() error {
+	a.closeMu.Lock()
+	if a.closed {
+		a.closeMu.Unlock()
+		return nil
+	}
+	a.closed = true
+	a.closeMu.Unlock()
+
 	var err error
 	if a.ws != nil {
 		err = a.ws.close()

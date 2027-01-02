@@ -581,7 +581,33 @@ func policySelectorFromComputer(s computer.Selector) PolicySelector {
 
 func policySelectorFromWorkflow(s workflow.Selector) PolicySelector {
 	primary := s.Primary()
-	return PolicySelector{Visual: primary.Visual, Role: primary.Role, Name: primary.Name, Identifier: primary.Identifier, Ancestor: primary.Ancestor}
+	ps := PolicySelector{Visual: primary.Visual, Role: primary.Role, Name: primary.Name, Identifier: primary.Identifier, Ancestor: primary.Ancestor}
+	if primary.Backend != nil && primary.Backend.Locator != "" {
+		ps.CSSSelector = primary.Backend.Locator
+	}
+	return ps
+}
+
+func (s PolicySelector) equalSemantic(other PolicySelector) bool {
+	if s.Role != other.Role ||
+		s.Name != other.Name ||
+		s.Identifier != other.Identifier ||
+		s.Ancestor != other.Ancestor {
+		return false
+	}
+	return visualEqual(s.Visual, other.Visual)
+}
+
+func (p PolicyDocument) containsBrowserSemanticSelector(list []PolicySelector, want PolicySelector) bool {
+	if len(p.AllowedOrigins) == 0 || want.CSSSelector != "" || (want.Name == "" && want.Identifier == "") {
+		return false
+	}
+	for _, allowed := range list {
+		if allowed.equalSemantic(want) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p PolicyDocument) containsSelector(list []PolicySelector, want PolicySelector) bool {
@@ -737,11 +763,13 @@ func (p PolicyDocument) ShouldHaltReason(reason FlowHaltReason) bool {
 }
 
 func (p PolicyDocument) AllowsReadOnly(s computer.Selector) bool {
-	return p.containsSelector(p.ReadOnlyTargets, policySelectorFromComputer(s))
+	want := policySelectorFromComputer(s)
+	return p.containsSelector(p.ReadOnlyTargets, want) || p.containsBrowserSemanticSelector(p.ReadOnlyTargets, want)
 }
 
 func (p PolicyDocument) AllowsEditable(s workflow.Selector) bool {
-	return p.containsSelector(p.EditableFields, policySelectorFromWorkflow(s))
+	want := policySelectorFromWorkflow(s)
+	return p.containsSelector(p.EditableFields, want) || p.containsBrowserSemanticSelector(p.EditableFields, want)
 }
 
 func (p PolicyDocument) AllowsStepKind(kind string) bool {

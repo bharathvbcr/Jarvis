@@ -21,6 +21,17 @@ func (d *DesktopAdapter) ValidateStartOptions(req StartRequest, binding tenantBi
 	if req.Variant != "" && req.Variant != "none" {
 		return errors.New("variant switch is only supported for jarvis-bank")
 	}
+	if isBrowserTarget(binding, req) {
+		if req.BrowserMode != "" && req.BrowserMode != SessionModeHeadless && req.BrowserMode != SessionModeInteractive {
+			return errors.New("unsupported browser session mode")
+		}
+		if req.BrowserDebugURL != "" {
+			if err := ValidateLoopbackEndpoint(req.BrowserDebugURL); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if req.PID == 0 {
 		return errPIDRequired(binding.Profile.Application)
 	}
