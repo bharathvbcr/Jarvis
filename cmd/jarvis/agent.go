@@ -115,17 +115,17 @@ func agentCommandWithStderr(ctx context.Context, command string, args []string, 
 	return spec.run(ctx, opts, rest, stdin, stdout, stderr)
 }
 
-func runOps(ctx context.Context, rawOpts any, rest []string, stdin io.Reader, stdout, _ io.Writer) error {
+func runOps(ctx context.Context, rawOpts any, rest []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*opsFlags)
-	return executeAgentCommand(ctx, "ops", opts.agentBaseFlags, "", rest, stdin, stdout)
+	return executeAgentCommand(ctx, "ops", opts.agentBaseFlags, "", rest, stdin, stdout, stderr)
 }
 
-func runCall(ctx context.Context, rawOpts any, rest []string, stdin io.Reader, stdout, _ io.Writer) error {
+func runCall(ctx context.Context, rawOpts any, rest []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*callFlags)
-	return executeAgentCommand(ctx, "call", opts.agentBaseFlags, opts.params, rest, stdin, stdout)
+	return executeAgentCommand(ctx, "call", opts.agentBaseFlags, opts.params, rest, stdin, stdout, stderr)
 }
 
-func executeAgentCommand(ctx context.Context, command string, base agentBaseFlags, params string, rest []string, stdin io.Reader, stdout io.Writer) error {
+func executeAgentCommand(ctx context.Context, command string, base agentBaseFlags, params string, rest []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	id := command
 	switch {
 	case command == "ops" && len(rest) != 0:
@@ -145,7 +145,9 @@ func executeAgentCommand(ctx context.Context, command string, base agentBaseFlag
 	}
 	ctx, cancel := context.WithTimeout(ctx, base.timeout)
 	defer cancel()
-	a, err := app.New(ctx, app.Config{Root: absRoot, Operator: operatorFor(mode)})
+	cfg := base.appConfig(absRoot, stderr)
+	cfg.Operator = operatorFor(mode)
+	a, err := app.New(ctx, cfg)
 	if err != nil {
 		return err
 	}

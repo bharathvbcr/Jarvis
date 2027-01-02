@@ -214,7 +214,7 @@ func (a *App) routeDiscovery(binding tenantBinding, planner PlannerConfig, req D
 // check.
 func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, planner PlannerConfig, models splitDeciderModels, route catalogRouteResult) {
 	var failure error
-	clean := func(text string) string { return text }
+	clean := func(text string) string { return redactWatched(text, nil) }
 	defer func() {
 		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
 		a.finishRun(e, func(e *runEntry) {
@@ -225,7 +225,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 			}
 			if failure != nil {
 				// Error() is shown in the view and the run list.
-				failure = &cleanedError{text: clean(failure.Error()), err: failure}
+				failure = &cleanedError{text: redactError(clean(failure.Error()), nil), err: failure}
 			}
 			finishDiscoveryView(&e.view, failure)
 		})
@@ -738,10 +738,11 @@ type discoveryTask struct {
 	memory string // what is remembered about this application, if anything
 	// contract is set when the caller named an acceptance contract. The task then
 	// has to end in a verified capability, which one plain command cannot.
-	contract bool
-	model    string
-	exec     *discoveryExecutor
-	planner  *linePlanner
+	contract   bool
+	model      string
+	exec       *discoveryExecutor
+	planner    *linePlanner
+	stateHints map[string]any
 }
 
 type fastPathOutcome struct {
@@ -824,10 +825,16 @@ func runDiscoveryTask(ctx context.Context, task discoveryTask, b *bus.Bus, log *
 	for _, p := range exec.params {
 		names = append(names, p.Name)
 	}
-	prompt := exec.clean(discoveryInitialPrompt(task.text, names, exec.hints)) + hint + discoveryModePrompt(exec.mode)
-	if task.memory != "" {
-		prompt += "\n\n" + task.memory
-	}
+	prompt := buildDiscoveryPrompt(plannerPromptInput{
+		Task:        task.text,
+		ParamNames:  names,
+		Hints:       exec.hints,
+		Advisory:    hint,
+		Mode:        exec.mode,
+		Memory:      task.memory,
+		ClientState: task.stateHints,
+		Clean:       exec.clean,
+	})
 	outcome, err := loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: prompt}}})
 	return outcome, fast, err
 }

@@ -54,3 +54,44 @@ func TestVerifyJournalBytesAcceptsV1AndV2AndRejectsSecretsOrBadTimings(t *testin
 		t.Fatal("accepted unsupported schema_version 99")
 	}
 }
+
+func TestVerifyJournalBytesRejectsSecretsInNonTimingFields(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+	}{
+		{
+			name: "unknown Authorization header in reason",
+			line: `{"kind":"warning","stage":"discovery","action_id":"run:1","actor":"discovery","epoch":1,"reason":"gateway echoed Authorization: CustomAuth supersecret123"}`,
+		},
+		{
+			name: "x-api-key in error field",
+			line: `{"kind":"error","stage":"provider","action_id":"run:1","actor":"discovery","epoch":1,"error":"failed with x-api-key: provider-secret-987654"}`,
+		},
+		{
+			name: "signed URL parameter in nested event payload",
+			line: `{"kind":"event","stage":"fetch","action_id":"run:1","actor":"automation","epoch":1,"meta":{"url":"https://storage.googleapis.com/b/o?X-Goog-Signature=0123456789abcdef0123456789abcdef"}}`,
+		},
+		{
+			name: "user:pass URL in action_id",
+			line: `{"kind":"event","stage":"fetch","action_id":"https://alice:hunter2@proxy.internal/api","actor":"automation","epoch":1}`,
+		},
+		{
+			name: "vendor token in reason",
+			line: `{"kind":"warning","stage":"discovery","action_id":"run:1","actor":"discovery","epoch":1,"reason":"rejected key ` + "sk-ant-" + `api03-AbCdEfGhIjKlMnOpQrSt"}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := VerifyJournalBytes([]byte(tc.line + "\n")); err == nil {
+				t.Fatalf("VerifyJournalBytes accepted unredacted secret in %s", tc.name)
+			}
+		})
+	}
+
+	// Already-redacted non-timing fields and request IDs must be accepted.
+	clean := `{"kind":"warning","stage":"discovery","action_id":"run:1","actor":"discovery","epoch":1,"reason":"Authorization: [redacted] request_id=req_01JXYZ1234567890"}` + "\n"
+	if _, err := VerifyJournalBytes([]byte(clean)); err != nil {
+		t.Fatalf("VerifyJournalBytes rejected clean redacted record: %v", err)
+	}
+}

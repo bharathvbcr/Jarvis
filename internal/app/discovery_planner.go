@@ -53,9 +53,11 @@ type linePlanner struct {
 	sequence int
 	// shown is the capture the model had been given when it was last asked. Its
 	// pixel coordinates mean nothing on any other.
-	shown    *computer.Observation
-	results  map[llm.CallID]tools.Result
-	finished bool
+	shown            *computer.Observation
+	results          map[llm.CallID]tools.Result
+	finished         bool
+	narrationRetries int
+	handover         *PlannerHandover
 }
 
 var (
@@ -445,6 +447,17 @@ func (s *linePlannerStream) forget() {
 	p.exec.undeliver(shown)
 }
 
+// Handover returns a copy of the recorded zero-call handover, if any.
+func (p *linePlanner) Handover() *PlannerHandover {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.handover == nil {
+		return nil
+	}
+	cp := *p.handover
+	return &cp
+}
+
 func (s *linePlannerStream) Response() (llm.Response, error) {
 	if s.err != nil || !s.eof {
 		return llm.Response{}, errors.Join(errors.New("model stream has not ended"), s.err)
@@ -458,9 +471,6 @@ func (s *linePlannerStream) Response() (llm.Response, error) {
 		s.planner.finished = true
 		s.planner.mu.Unlock()
 	}
-	if len(s.calls) == 0 {
-		return response, nil
-	}
 	// Lines ran first, so their calls go before any native tool call.
 	var content, native []llm.ContentBlock
 	for _, block := range response.Message.Content {
@@ -470,11 +480,137 @@ func (s *linePlannerStream) Response() (llm.Response, error) {
 			content = append(content, block)
 		}
 	}
+	if len(s.calls) == 0 && len(native) == 0 {
+		return s.classifyZeroCallResponse(response)
+	}
+	s.planner.mu.Lock()
+	s.planner.narrationRetries = 0
+	s.planner.mu.Unlock()
+	if len(s.calls) == 0 {
+		return response, nil
+	}
 	response.Message.Content = append(append(content, s.calls...), native...)
 	if response.StopReason != llm.StopMaxTokens {
 		response.StopReason = llm.StopToolUse
 	}
 	return response, nil
+}
+
+func (s *linePlannerStream) classifyZeroCallResponse(response llm.Response) (llm.Response, error) {
+	p := s.planner
+	if s.done || (p.exec != nil && p.exec.isSettled()) || response.StopReason == llm.StopMaxTokens {
+		return response, nil
+	}
+	var parts []string
+	for _, block := range response.Message.Content {
+		if tb, ok := block.(llm.TextBlock); ok {
+			parts = append(parts, tb.Text)
+		}
+	}
+	rawText := strings.TrimSpace(strings.Join(parts, "\n"))
+	cleanText := rawText
+	if p.clean != nil {
+		cleanText = p.clean(rawText)
+	}
+	class := ClassifySayTurn(rawText)
+
+	recordEvent := func(kind, stage, reason string) {
+		if p.exec != nil && p.exec.record != nil {
+			_ = p.exec.record(computer.Record{
+				Kind:   kind,
+				Stage:  stage,
+				Actor:  "discovery",
+				Epoch:  p.exec.session.Epoch,
+				Reason: reason,
+			})
+		}
+	}
+
+	switch class {
+	case SayTurnNarration:
+		p.mu.Lock()
+		if p.narrationRetries == 0 {
+			p.narrationRetries = 1
+			p.sequence++
+			seq := p.sequence
+			id := llm.CallID(fmt.Sprintf("%s%04d", p.idPrefix, seq))
+			p.results[id] = tools.Result{Text: narrationRetryFeedback, IsError: true}
+			p.mu.Unlock()
+			arguments, err := json.Marshal(lineCommandArgs{Line: "[narration_retry]", N: seq})
+			if err != nil {
+				return llm.Response{}, err
+			}
+			recordEvent("planner_narration_retry", "discovery_planner", narrationRetryFeedback)
+			response.Message.Content = append(response.Message.Content, llm.ToolCallBlock{
+				ID:        id,
+				Name:      lineCommandTool,
+				Arguments: arguments,
+			})
+			response.StopReason = llm.StopToolUse
+			return response, nil
+		}
+		retries := p.narrationRetries
+		p.handover = &PlannerHandover{
+			Kind:             HandoverAsked,
+			Class:            class,
+			Text:             cleanText,
+			NarrationRetries: retries,
+		}
+		p.mu.Unlock()
+		recordEvent("planner_handover", string(HandoverAsked), cleanText)
+		response.StopReason = llm.StopEndTurn
+		return response, nil
+
+	case SayTurnConfirmation:
+		// Never let a planner confirmation ask bypass PolicyDocument.ShouldHaltReason.
+		requiresGate := true
+		if p.exec != nil {
+			pol := p.exec.binding.Policy
+			requiresGate = pol.ShouldHaltReason(HaltFinalSubmit) || !pol.UnattendedChange
+		}
+		p.mu.Lock()
+		p.handover = &PlannerHandover{
+			Kind:               HandoverConfirmation,
+			Class:              class,
+			Text:               cleanText,
+			RequiresSubmitGate: requiresGate,
+			NarrationRetries:   p.narrationRetries,
+		}
+		p.mu.Unlock()
+		recordEvent("planner_handover", string(HandoverConfirmation), cleanText)
+		response.StopReason = llm.StopEndTurn
+		return response, nil
+
+	case SayTurnClarifyingQuestion, SayTurnRefusal:
+		p.mu.Lock()
+		p.handover = &PlannerHandover{
+			Kind:             HandoverAsked,
+			Class:            class,
+			Text:             cleanText,
+			NarrationRetries: p.narrationRetries,
+		}
+		p.mu.Unlock()
+		recordEvent("planner_handover", string(HandoverAsked), cleanText)
+		response.StopReason = llm.StopEndTurn
+		return response, nil
+
+	default:
+		p.mu.Lock()
+		if p.narrationRetries > 0 {
+			p.handover = &PlannerHandover{
+				Kind:             HandoverAsked,
+				Class:            class,
+				Text:             cleanText,
+				NarrationRetries: p.narrationRetries,
+			}
+			p.mu.Unlock()
+			recordEvent("planner_handover", string(HandoverAsked), cleanText)
+			response.StopReason = llm.StopEndTurn
+			return response, nil
+		}
+		p.mu.Unlock()
+		return response, nil
+	}
 }
 
 func (s *linePlannerStream) UsageSoFar() (llm.Usage, bool) {

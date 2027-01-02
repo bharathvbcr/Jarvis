@@ -55,3 +55,17 @@ func TestRedactWatchedIsIndependentOfValueOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactWatchedScrubsCredentialPatternsAndPreservesJSON(t *testing.T) {
+	fakeGoogleKey := "AIza" + "SyAbCdEfGhIjKlMnOpQrStUvWxYz"
+	input := `{"error":"upstream rejected","headers":{"Authorization":"CustomScheme secret-val-123","x-goog-api-key":"` + fakeGoogleKey + `"},"url":"https://bob:pass1234@gw.example/v1?X-Amz-Signature=deadbeef123456","request_id":"req_01JXYZ123456"}`
+	got := redactWatched(input, []string{"watched-secret-value-9999"})
+	for _, secret := range []string{"secret-val-123", fakeGoogleKey, "pass1234", "deadbeef123456"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("redactWatched leaked %q in %s", secret, got)
+		}
+	}
+	if !strings.Contains(got, `"request_id":"req_01JXYZ123456"`) {
+		t.Fatalf("redactWatched corrupted request_id in %s", got)
+	}
+}

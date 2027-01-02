@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
@@ -47,6 +48,16 @@ type Config struct {
 	// configuration. When nil, App loads .local/model-profile.json or falls back
 	// to DefaultModelProfile().
 	ModelProfile *ModelProfile
+	// ConfigDir is the optional trusted user configuration directory (e.g.
+	// from --config or DefaultUserConfigDir()).
+	ConfigDir string
+	// UntrustedRoot indicates that Root is an untrusted working directory whose
+	// model-profile and policy files must be filtered through an explicit
+	// allowlist and additive-only narrowing rules.
+	UntrustedRoot bool
+	// WarnWriter receives security warnings when untrusted working-directory
+	// config keys are ignored. Defaults to os.Stderr when nil.
+	WarnWriter io.Writer
 }
 
 // maxRetainedRuns bounds the runs a host remembers. A new run evicts the
@@ -434,7 +445,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 			return nil, err
 		}
 	} else {
-		profile, err = LoadModelProfile(root)
+		profile, err = LoadModelProfileWithTrust(root, cfg.ConfigDir, cfg.UntrustedRoot, cfg.WarnWriter)
 		if err != nil {
 			return nil, err
 		}
