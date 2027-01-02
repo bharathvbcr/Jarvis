@@ -6,6 +6,11 @@
 //! Gusset umbrella archive invoke [`dispatch`] and write the returned bytes
 //! into a `gusset::BufferAlloc` vector with `try_reserve_exact`.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 use crate::deny::{DenyDecision, check_text};
@@ -14,7 +19,117 @@ use crate::privacy::{
     AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo, black_out, plan_capture,
     visible_parts, visible_password_manager_rects,
 };
+use crate::rules::{Action, Mode, Platform, RuleDecision, Rules};
 use crate::typing::{TYPE_CHUNK, type_chunks};
+
+/// Maximum number of concurrent active sessions retained in the default registry.
+pub const MAX_ACTIVE_SESSIONS: usize = 1024;
+
+/// Idle duration after which an unused session may be evicted on new opens.
+pub const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+struct SessionEntry {
+    rules: Rules,
+    last_used: Instant,
+}
+
+/// Thread-safe registry of stateful per-session [`Rules`] instances.
+pub struct SessionRegistry {
+    next_id: AtomicU64,
+    sessions: Mutex<HashMap<u64, SessionEntry>>,
+    max_sessions: usize,
+    idle_ttl: Duration,
+}
+
+impl SessionRegistry {
+    /// Creates a new registry with explicit active-session cap and idle TTL.
+    pub fn with_limits(max_sessions: usize, idle_ttl: Duration) -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            sessions: Mutex::new(HashMap::new()),
+            max_sessions,
+            idle_ttl,
+        }
+    }
+
+    fn new_default() -> Self {
+        Self::with_limits(MAX_ACTIVE_SESSIONS, SESSION_IDLE_TTL)
+    }
+
+    fn lock_sessions(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<u64, SessionEntry>>, String> {
+        self.sessions
+            .lock()
+            .map_err(|_| "jarvis.safety: session registry lock poisoned".to_string())
+    }
+
+    /// Opens a new safety session and returns its unique non-zero ID.
+    pub fn open(&self, platform: Platform, mode: Mode) -> Result<u64, String> {
+        let now = Instant::now();
+        let mut map = self.lock_sessions()?;
+        map.retain(|_, entry| now.saturating_duration_since(entry.last_used) < self.idle_ttl);
+        if map.len() >= self.max_sessions {
+            return Err(format!(
+                "jarvis.safety: active session limit ({}) reached",
+                self.max_sessions
+            ));
+        }
+        let mut id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if id == 0 {
+            id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        }
+        map.insert(
+            id,
+            SessionEntry {
+                rules: Rules::new(platform, mode),
+                last_used: now,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Evaluates `action` against session `session_id`, failing closed if the
+    /// session ID is unknown or closed.
+    pub fn rule_check(&self, session_id: u64, action: &Action) -> Result<RuleDecision, String> {
+        let mut map = self.lock_sessions()?;
+        let entry = map
+            .get_mut(&session_id)
+            .ok_or_else(|| format!("jarvis.safety: unknown or closed session {session_id}"))?;
+        entry.last_used = Instant::now();
+        Ok(entry.rules.check(action))
+    }
+
+    /// Records that `action` ran in session `session_id` and returns the
+    /// updated sorted list of held keys.
+    pub fn note_ran(&self, session_id: u64, action: &Action) -> Result<Vec<String>, String> {
+        let mut map = self.lock_sessions()?;
+        let entry = map
+            .get_mut(&session_id)
+            .ok_or_else(|| format!("jarvis.safety: unknown or closed session {session_id}"))?;
+        entry.last_used = Instant::now();
+        entry.rules.note_ran(action);
+        Ok(entry.rules.held_keys())
+    }
+
+    /// Closes and removes session `session_id`. Returns `true` if a session
+    /// existed and was removed.
+    pub fn close(&self, session_id: u64) -> Result<bool, String> {
+        let mut map = self.lock_sessions()?;
+        Ok(map.remove(&session_id).is_some())
+    }
+
+    /// Returns the current number of active sessions.
+    pub fn active_count(&self) -> Result<usize, String> {
+        let map = self.lock_sessions()?;
+        Ok(map.len())
+    }
+}
+
+fn global_registry() -> &'static SessionRegistry {
+    static REGISTRY: OnceLock<SessionRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(SessionRegistry::new_default)
+}
 
 /// Request envelope dispatched over the `jarvis.safety` Gusset opcode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +179,18 @@ pub enum SafetyRequest {
         region: [f64; 4],
         src: Vec<u8>,
     },
+    /// Open a stateful safety session owning `platform`, `mode`, and `held` keys.
+    SessionOpen {
+        platform: Platform,
+        #[serde(default)]
+        mode: Mode,
+    },
+    /// Evaluate an action against an open safety session (fails closed if unknown/closed).
+    SessionRuleCheck { session_id: u64, action: Action },
+    /// Record that an allowed action executed so held-modifier state updates.
+    SessionNoteRan { session_id: u64, action: Action },
+    /// Close and release a stateful safety session.
+    SessionClose { session_id: u64 },
 }
 
 /// Refuses NaN and infinite geometry. The rectangle helpers skip such rects,
@@ -117,6 +244,18 @@ pub enum SafetyResponse {
         width: u32,
         height: u32,
         data: Vec<u8>,
+    },
+    SessionOpen {
+        session_id: u64,
+    },
+    SessionRuleCheck {
+        decision: RuleDecision,
+    },
+    SessionNoteRan {
+        held: Vec<String>,
+    },
+    SessionClose {
+        closed: bool,
     },
 }
 
@@ -218,6 +357,22 @@ pub fn handle(req: SafetyRequest) -> Result<SafetyResponse, String> {
                 height: cropped.height,
                 data: cropped.data,
             })
+        }
+        SafetyRequest::SessionOpen { platform, mode } => {
+            let session_id = global_registry().open(platform, mode)?;
+            Ok(SafetyResponse::SessionOpen { session_id })
+        }
+        SafetyRequest::SessionRuleCheck { session_id, action } => {
+            let decision = global_registry().rule_check(session_id, &action)?;
+            Ok(SafetyResponse::SessionRuleCheck { decision })
+        }
+        SafetyRequest::SessionNoteRan { session_id, action } => {
+            let held = global_registry().note_ran(session_id, &action)?;
+            Ok(SafetyResponse::SessionNoteRan { held })
+        }
+        SafetyRequest::SessionClose { session_id } => {
+            let closed = global_registry().close(session_id)?;
+            Ok(SafetyResponse::SessionClose { closed })
         }
     }
 }
@@ -340,5 +495,173 @@ mod tests {
         };
         assert!(handle(request([1.0, 1.0, 2.0, 2.0])).is_ok());
         assert!(handle(request([f64::NAN, 1.0, 2.0, 2.0])).is_err());
+    }
+
+    #[test]
+    fn session_lifecycle_tracks_held_modifiers_and_fails_closed_after_close() {
+        let open_req = serde_json::to_vec(&SafetyRequest::SessionOpen {
+            platform: Platform::Mac,
+            mode: Mode::Confirm,
+        })
+        .unwrap();
+        let session_id = match serde_json::from_slice(&dispatch(&open_req).unwrap()).unwrap() {
+            SafetyResponse::SessionOpen { session_id } => session_id,
+            other => panic!("unexpected response: {other:?}"),
+        };
+
+        // Hold cmd -> check allowed -> note_ran records held key.
+        let hold_cmd = Action::Hold { key: "cmd".into() };
+        match handle(SafetyRequest::SessionRuleCheck {
+            session_id,
+            action: hold_cmd.clone(),
+        })
+        .unwrap()
+        {
+            SafetyResponse::SessionRuleCheck { decision } => {
+                assert_eq!(decision.verdict, crate::rules::Verdict::Allow);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        match handle(SafetyRequest::SessionNoteRan {
+            session_id,
+            action: hold_cmd,
+        })
+        .unwrap()
+        {
+            SafetyResponse::SessionNoteRan { held } => assert_eq!(held, vec!["cmd"]),
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Typing 'q' while cmd is held returns confirm.
+        match handle(SafetyRequest::SessionRuleCheck {
+            session_id,
+            action: Action::Type { text: "q".into() },
+        })
+        .unwrap()
+        {
+            SafetyResponse::SessionRuleCheck { decision } => {
+                assert_eq!(decision.verdict, crate::rules::Verdict::Confirm);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Close session cleanly.
+        match handle(SafetyRequest::SessionClose { session_id }).unwrap() {
+            SafetyResponse::SessionClose { closed } => assert!(closed),
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Closed session fails closed on subsequent rule_check and note_ran.
+        let err = handle(SafetyRequest::SessionRuleCheck {
+            session_id,
+            action: Action::Type {
+                text: "hello".into(),
+            },
+        })
+        .unwrap_err();
+        assert!(err.contains("unknown or closed session"), "{err}");
+
+        let err = handle(SafetyRequest::SessionRuleCheck {
+            session_id: 999_999_999,
+            action: Action::Type {
+                text: "hello".into(),
+            },
+        })
+        .unwrap_err();
+        assert!(err.contains("unknown or closed session"), "{err}");
+    }
+
+    #[test]
+    fn concurrent_sessions_isolate_held_modifier_state() {
+        let s1 = match handle(SafetyRequest::SessionOpen {
+            platform: Platform::Mac,
+            mode: Mode::Confirm,
+        })
+        .unwrap()
+        {
+            SafetyResponse::SessionOpen { session_id } => session_id,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        let s2 = match handle(SafetyRequest::SessionOpen {
+            platform: Platform::Mac,
+            mode: Mode::Confirm,
+        })
+        .unwrap()
+        {
+            SafetyResponse::SessionOpen { session_id } => session_id,
+            other => panic!("unexpected response: {other:?}"),
+        };
+
+        let t1 = std::thread::spawn(move || {
+            handle(SafetyRequest::SessionNoteRan {
+                session_id: s1,
+                action: Action::Hold { key: "cmd".into() },
+            })
+            .unwrap();
+            for _ in 0..50 {
+                match handle(SafetyRequest::SessionRuleCheck {
+                    session_id: s1,
+                    action: Action::Type { text: "q".into() },
+                })
+                .unwrap()
+                {
+                    SafetyResponse::SessionRuleCheck { decision } => {
+                        assert_eq!(decision.verdict, crate::rules::Verdict::Confirm);
+                    }
+                    other => panic!("unexpected response: {other:?}"),
+                }
+            }
+            handle(SafetyRequest::SessionClose { session_id: s1 }).unwrap();
+        });
+
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..50 {
+                match handle(SafetyRequest::SessionRuleCheck {
+                    session_id: s2,
+                    action: Action::Type { text: "q".into() },
+                })
+                .unwrap()
+                {
+                    SafetyResponse::SessionRuleCheck { decision } => {
+                        assert_eq!(decision.verdict, crate::rules::Verdict::Allow);
+                    }
+                    other => panic!("unexpected response: {other:?}"),
+                }
+            }
+            handle(SafetyRequest::SessionClose { session_id: s2 }).unwrap();
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+
+    #[test]
+    fn session_registry_bounds_capacity_and_evicts_idle_sessions() {
+        let reg = SessionRegistry::with_limits(2, Duration::from_secs(60));
+        let a = reg.open(Platform::Linux, Mode::Confirm).unwrap();
+        let b = reg.open(Platform::Linux, Mode::Confirm).unwrap();
+        assert_eq!(reg.active_count().unwrap(), 2);
+
+        let err = reg.open(Platform::Linux, Mode::Confirm).unwrap_err();
+        assert!(err.contains("active session limit"), "{err}");
+
+        assert!(reg.close(a).unwrap());
+        assert!(!reg.close(a).unwrap());
+        let c = reg.open(Platform::Linux, Mode::Confirm).unwrap();
+        assert_eq!(reg.active_count().unwrap(), 2);
+        assert!(reg.close(b).unwrap());
+        assert!(reg.close(c).unwrap());
+        assert_eq!(reg.active_count().unwrap(), 0);
+
+        // Zero TTL evicts idle sessions immediately on the next open.
+        let expiring = SessionRegistry::with_limits(1, Duration::ZERO);
+        let old = expiring.open(Platform::Mac, Mode::Confirm).unwrap();
+        let fresh = expiring.open(Platform::Mac, Mode::Confirm).unwrap();
+        assert_ne!(old, fresh);
+        assert!(
+            expiring
+                .rule_check(old, &Action::Type { text: "hi".into() })
+                .is_err()
+        );
     }
 }

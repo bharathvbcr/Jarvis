@@ -45,3 +45,23 @@ func ReadbackCrop(_ context.Context, _ ReadbackCropRequest) (ReadbackCropRespons
 func SelfTest(_ context.Context) error {
 	return ErrNotLinked
 }
+
+// OpenSession fails closed with ErrNotLinked when CGO_ENABLED=0 omits the engine.
+func OpenSession(_ context.Context, _ SessionConfig) (*Session, error) {
+	return nil, ErrNotLinked
+}
+
+// RuleCheck fails closed with VerdictDeny and ErrNotLinked when CGO_ENABLED=0 omits the engine.
+func (*Session) RuleCheck(_ context.Context, _ Action) (RuleDecision, error) {
+	return RuleDecision{Verdict: VerdictDeny, Reason: ErrNotLinked.Error()}, ErrNotLinked
+}
+
+// NoteRan fails closed with ErrNotLinked when CGO_ENABLED=0 omits the engine.
+func (*Session) NoteRan(_ context.Context, _ Action) ([]string, error) {
+	return nil, ErrNotLinked
+}
+
+// Close returns ErrNotLinked when CGO_ENABLED=0 omits the engine.
+func (*Session) Close(_ context.Context) error {
+	return ErrNotLinked
+}
