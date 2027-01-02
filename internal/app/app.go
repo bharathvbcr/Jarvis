@@ -94,6 +94,8 @@ type App struct {
 	inputInjector         InputInjector
 	// uiReplayHook stands in for a tier that uses the application, in tests.
 	uiReplayHook func(*runEntry, *workflow.Program) error
+	// browserAdapterFactory optionally replaces CDPBrowserAdapter construction in tests.
+	browserAdapterFactory func(context.Context, BrowserTransportKind, StartRequest) (BrowserDOMAdapter, error)
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -118,6 +120,12 @@ type StartRequest struct {
 	// Tier runs only this execution tier of the capability. Empty tries them
 	// best first by what earlier runs recorded.
 	Tier string `json:"tier,omitempty"`
+	// BrowserURL, BrowserMode, BrowserDebugURL, and ChromeBinary configure
+	// browser-targeted DOM/CDP runs when the reviewed policy declares AllowedOrigins.
+	BrowserURL      string             `json:"browser_url,omitempty"`
+	BrowserMode     BrowserSessionMode `json:"browser_mode,omitempty"`
+	BrowserDebugURL string             `json:"browser_debug_url,omitempty"`
+	ChromeBinary    string             `json:"chrome_binary,omitempty"`
 }
 type AssistanceReadiness struct {
 	Eligible        bool     `json:"eligible"`
@@ -950,8 +958,34 @@ func (a *App) executeTier(ctx context.Context, e *runEntry, p *workflow.Program,
 	// A nil desktop, not a nil client in it, is what makes a run headless.
 	var desktop computer.Desktop
 	var client *computer.Client
+	var browserBridge *PolicyGatedBrowserBridge
 	session := headlessSession(e.view.RunID, req.Mode)
-	if !headless {
+	if isBrowserTarget(binding, req) {
+		bridge, targetOrigin, currentURL, err := a.openBrowserSession(ctx, binding, req)
+		if err != nil {
+			return err
+		}
+		browserBridge = bridge
+		defer func() {
+			teardownStart := time.Now()
+			if closeErr := browserBridge.Close(); closeErr != nil && failure == nil {
+				failure = closeErr
+			}
+			timings.TeardownMillis = time.Since(teardownStart).Milliseconds()
+		}()
+		if !headless {
+			domSurface := computer.DOMFrameSurface(targetOrigin, defaultDOMFrameID, targetOrigin)
+			domSurface.URL = currentURL
+			session = computer.Session{
+				ID:      e.view.RunID + ":browser-dom",
+				RunID:   e.view.RunID,
+				Epoch:   1,
+				Surface: domSurface,
+				Mode:    req.Mode,
+			}
+			desktop = newBrowserDOMDesktop(browserBridge, targetOrigin, defaultDOMFrameID)
+		}
+	} else if !headless {
 		as, err := a.openAppSession(ctx, appSessionOptions{
 			RunID:           e.view.RunID,
 			Application:     binding.Profile.Application,
@@ -1078,7 +1112,7 @@ func (a *App) executeTier(ctx context.Context, e *runEntry, p *workflow.Program,
 		Desktop:           desktop,
 		Session:           session,
 		Privacy:           privacy,
-		ScriptRunner:      binding.Policy.newScriptRunner(a.cfg.Root),
+		ScriptRunner:      binding.Policy.newScriptRunner(a.cfg.Root, browserBridge),
 		OffDesktop:        binding.Policy.offDesktopPolicy(),
 		OnRecord:          onRecord,
 		Assisted:          req.Assisted,
@@ -1101,7 +1135,7 @@ func (a *App) executeTier(ctx context.Context, e *runEntry, p *workflow.Program,
 		timings.WorkflowMillis = time.Since(workflowStart).Milliseconds()
 		timings.ObservationMillis, timings.ResolutionMillis, timings.DispatchMillis = workflowPhaseTimings(result.Events)
 	}
-	if result.State.Phase == workflow.Unknown && !headless {
+	if result.State.Phase == workflow.Unknown && !headless && client != nil {
 		fenced := session
 		fenced.Epoch = result.State.Epoch
 		if err = reconcileUnknownOutcome(ctx, reconciliationRequest{

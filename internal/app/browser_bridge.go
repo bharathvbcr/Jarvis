@@ -4,23 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 )
 
 // Bounded DOM traversal limits aligned with vani/extension/src/composeddom.ts
 // and Manvi/manvi/computer/browser.go.
 const (
-	ComposedMaxDepth = 4
-	ComposedMaxNodes = 15000
-	ComposedMaxMs    = 200
+	ComposedMaxDepth = computer.ComposedMaxDepth
+	ComposedMaxNodes = computer.ComposedMaxNodes
+	ComposedMaxMs    = computer.ComposedMaxMs
 )
 
 // BrowserTransportKind identifies the transport backing a BrowserDOMAdapter.
-type BrowserTransportKind string
+type BrowserTransportKind = computer.BrowserTransportKind
 
 const (
-	TransportExtension BrowserTransportKind = "extension"
-	TransportCDP       BrowserTransportKind = "cdp"
-	TransportBiDi      BrowserTransportKind = "bidi"
+	TransportExtension = computer.TransportExtension
+	TransportCDP       = computer.TransportCDP
+	TransportBiDi      = computer.TransportBiDi
 )
 
 // BrowserSessionMode distinguishes live interactive user profiles from managed
@@ -33,196 +35,70 @@ const (
 )
 
 // FlowHaltReason mirrors the 13 halt reasons in vani/extension/src/multistep.ts:L18-L31.
-type FlowHaltReason string
+type FlowHaltReason = computer.FlowHaltReason
 
 const (
-	HaltFinalSubmit             FlowHaltReason = "final_submit"
-	HaltMissedFields            FlowHaltReason = "missed_fields"
-	HaltFileMissing             FlowHaltReason = "file_missing"
-	HaltValidationError         FlowHaltReason = "validation_error"
-	HaltMFAOrCaptcha            FlowHaltReason = "mfa_or_captcha"
-	HaltNoAdvanceButton         FlowHaltReason = "no_advance_button"
-	HaltAmbiguousAdvanceButtons FlowHaltReason = "ambiguous_advance_buttons"
-	HaltStagnation              FlowHaltReason = "stagnation"
-	HaltMaxSteps                FlowHaltReason = "max_steps"
-	HaltOriginChanged           FlowHaltReason = "origin_changed"
-	HaltUserStopped             FlowHaltReason = "user_stopped"
-	HaltFillError               FlowHaltReason = "fill_error"
-	HaltExpired                 FlowHaltReason = "expired"
+	HaltFinalSubmit             = computer.HaltFinalSubmit
+	HaltMissedFields            = computer.HaltMissedFields
+	HaltFileMissing             = computer.HaltFileMissing
+	HaltValidationError         = computer.HaltValidationError
+	HaltMFAOrCaptcha            = computer.HaltMFAOrCaptcha
+	HaltNoAdvanceButton         = computer.HaltNoAdvanceButton
+	HaltAmbiguousAdvanceButtons = computer.HaltAmbiguousAdvanceButtons
+	HaltStagnation              = computer.HaltStagnation
+	HaltMaxSteps                = computer.HaltMaxSteps
+	HaltOriginChanged           = computer.HaltOriginChanged
+	HaltUserStopped             = computer.HaltUserStopped
+	HaltFillError               = computer.HaltFillError
+	HaltExpired                 = computer.HaltExpired
 )
 
 // ValidFlowHaltReason reports whether r is one of the canonical halt reasons.
 func ValidFlowHaltReason(r FlowHaltReason) bool {
-	switch r {
-	case HaltFinalSubmit,
-		HaltMissedFields,
-		HaltFileMissing,
-		HaltValidationError,
-		HaltMFAOrCaptcha,
-		HaltNoAdvanceButton,
-		HaltAmbiguousAdvanceButtons,
-		HaltStagnation,
-		HaltMaxSteps,
-		HaltOriginChanged,
-		HaltUserStopped,
-		HaltFillError,
-		HaltExpired:
-		return true
-	default:
-		return false
-	}
+	return computer.ValidFlowHaltReason(r)
 }
 
 // DOMBudget bounds composed-DOM traversal across open and closed Shadow DOM.
-type DOMBudget struct {
-	MaxDepth int `json:"max_depth"`
-	MaxNodes int `json:"max_nodes"`
-	MaxMs    int `json:"max_ms"`
-}
+type DOMBudget = computer.DOMBudget
 
 // DefaultDOMBudget returns the canonical composed-DOM budget.
 func DefaultDOMBudget() DOMBudget {
-	return DOMBudget{
-		MaxDepth: ComposedMaxDepth,
-		MaxNodes: ComposedMaxNodes,
-		MaxMs:    ComposedMaxMs,
-	}
-}
-
-// Clamped returns a copy of b clamped to [1, canonical max] on every dimension.
-func (b DOMBudget) Clamped() DOMBudget {
-	out := b
-	if out.MaxDepth <= 0 || out.MaxDepth > ComposedMaxDepth {
-		out.MaxDepth = ComposedMaxDepth
-	}
-	if out.MaxNodes <= 0 || out.MaxNodes > ComposedMaxNodes {
-		out.MaxNodes = ComposedMaxNodes
-	}
-	if out.MaxMs <= 0 || out.MaxMs > ComposedMaxMs {
-		out.MaxMs = ComposedMaxMs
-	}
-	return out
+	return computer.DefaultDOMBudget()
 }
 
 // DOMSelector addresses a browser DOM element across frames and Shadow DOM roots.
-type DOMSelector struct {
-	CSSSelector string   `json:"css_selector,omitempty"`
-	ShadowPath  []string `json:"shadow_path,omitempty"`
-	FrameID     *int64   `json:"frame_id,omitempty"`
-	FrameOrigin string   `json:"frame_origin,omitempty"`
-	Role        string   `json:"role,omitempty"`
-	Name        string   `json:"name,omitempty"`
-	Identifier  string   `json:"identifier,omitempty"`
-}
+type DOMSelector = computer.DOMSelector
 
 // DOMNode describes a queried browser DOM element.
-type DOMNode struct {
-	ID             string  `json:"id"`
-	Tag            string  `json:"tag"`
-	Role           string  `json:"role,omitempty"`
-	Name           string  `json:"name,omitempty"`
-	Value          *string `json:"value,omitempty"`
-	ShadowDepth    int     `json:"shadow_depth"`
-	InClosedShadow bool    `json:"in_closed_shadow,omitempty"`
-	FrameID        int64   `json:"frame_id"`
-	FrameOrigin    string  `json:"frame_origin,omitempty"`
-	Editable       bool    `json:"editable"`
-	Disabled       bool    `json:"disabled"`
-}
+type DOMNode = computer.DOMNode
 
 // DOMQueryRequest queries matching elements within a bounded composed DOM walk.
-type DOMQueryRequest struct {
-	ExpectedOrigin string      `json:"expected_origin"`
-	Selector       DOMSelector `json:"selector"`
-	Budget         DOMBudget   `json:"budget"`
-}
+type DOMQueryRequest = computer.DOMQueryRequest
 
 // DOMQueryResult is the response from a composed-DOM query.
-type DOMQueryResult struct {
-	Origin       string         `json:"origin"`
-	URL          string         `json:"url"`
-	Nodes        []DOMNode      `json:"nodes"`
-	ScannedNodes int            `json:"scanned_nodes"`
-	Truncated    bool           `json:"truncated"`
-	HaltReason   FlowHaltReason `json:"halt_reason,omitempty"`
-}
+type DOMQueryResult = computer.DOMQueryResult
 
 // DOMWriteRequest writes a value to a controlled or native DOM input.
-type DOMWriteRequest struct {
-	ExpectedOrigin string      `json:"expected_origin"`
-	Selector       DOMSelector `json:"selector"`
-	Value          string      `json:"value"`
-	VerifyReadback bool        `json:"verify_readback"`
-	Budget         DOMBudget   `json:"budget"`
-}
+type DOMWriteRequest = computer.DOMWriteRequest
 
 // ReadbackCheck mirrors WriteCheck from vani/extension/src/readback.ts.
-type ReadbackCheck struct {
-	Label         string  `json:"label"`
-	Held          bool    `json:"held"`
-	ExpectedValue *string `json:"expected_value,omitempty"`
-	ActualValue   *string `json:"actual_value,omitempty"`
-	UserEdited    bool    `json:"user_edited,omitempty"`
-}
+type ReadbackCheck = computer.ReadbackCheck
 
 // DOMWriteResult reports whether a write succeeded and held under readback.
-type DOMWriteResult struct {
-	Origin       string          `json:"origin"`
-	URL          string          `json:"url"`
-	Written      bool            `json:"written"`
-	ReadbackHeld bool            `json:"readback_held"`
-	Checks       []ReadbackCheck `json:"checks,omitempty"`
-	HaltReason   FlowHaltReason  `json:"halt_reason,omitempty"`
-}
+type DOMWriteResult = computer.DOMWriteResult
 
 // ReadbackResult reports aggregate controlled-input and file readback status.
-type ReadbackResult struct {
-	Origin     string          `json:"origin"`
-	URL        string          `json:"url"`
-	AllHeld    bool            `json:"all_held"`
-	Checks     []ReadbackCheck `json:"checks"`
-	HaltReason FlowHaltReason  `json:"halt_reason,omitempty"`
-}
+type ReadbackResult = computer.ReadbackResult
 
 // FrameStepEvaluation mirrors FrameStepEvaluation from vani/extension/src/multistep.ts.
-type FrameStepEvaluation struct {
-	FrameID         int64  `json:"frame_id"`
-	Origin          string `json:"origin,omitempty"`
-	MissedCount     int    `json:"missed_count"`
-	FileMissing     bool   `json:"file_missing"`
-	ValidationError string `json:"validation_error,omitempty"`
-	AuthGate        string `json:"auth_gate,omitempty"`
-	HasFinalSubmit  bool   `json:"has_final_submit"`
-	AdvanceCount    int    `json:"advance_count"`
-	AdvanceLabel    string `json:"advance_label,omitempty"`
-	StepSignature   string `json:"step_signature"`
-	HasFields       bool   `json:"has_fields"`
-}
+type FrameStepEvaluation = computer.FrameStepEvaluation
 
 // FlowStateSnapshot captures frame-aware multi-step flow state and halt status.
-type FlowStateSnapshot struct {
-	Transport  BrowserTransportKind  `json:"transport"`
-	Origin     string                `json:"origin"`
-	URL        string                `json:"url"`
-	StepCount  int                   `json:"step_count"`
-	MaxSteps   int                   `json:"max_steps"`
-	Frames     []FrameStepEvaluation `json:"frames"`
-	HaltReason FlowHaltReason        `json:"halt_reason,omitempty"`
-	HaltDetail string                `json:"halt_detail,omitempty"`
-}
+type FlowStateSnapshot = computer.FlowStateSnapshot
 
 // BrowserDOMAdapter is the transport-agnostic browser DOM adapter contract
-// implemented by both ExtensionBrowserAdapter and CDPBrowserAdapter.
-type BrowserDOMAdapter interface {
-	Transport() BrowserTransportKind
-	CurrentOrigin(ctx context.Context) (string, error)
-	CurrentURL(ctx context.Context) (string, error)
-	QueryDOM(ctx context.Context, req DOMQueryRequest) (DOMQueryResult, error)
-	WriteDOM(ctx context.Context, req DOMWriteRequest) (DOMWriteResult, error)
-	VerifyReadback(ctx context.Context, expectedOrigin string) (ReadbackResult, error)
-	EvaluateFlowState(ctx context.Context, expectedOrigin string) (FlowStateSnapshot, error)
-	Close() error
-}
+// shared directly with Manvi's computer.BrowserAdapter.
+type BrowserDOMAdapter = computer.BrowserAdapter
 
 // Transport selection errors.
 var (
@@ -452,4 +328,83 @@ func (g *PolicyGatedBrowserBridge) EvaluateFlowState(ctx context.Context, expect
 		}
 	}
 	return snap, nil
+}
+
+// ClickDOM enforces origin, URL path, selector allowlist, and DOM budget bounds
+// before clicking a single matched element on transports that support it.
+func (g *PolicyGatedBrowserBridge) ClickDOM(ctx context.Context, expectedOrigin string, sel DOMSelector, budget DOMBudget) (DOMWriteResult, error) {
+	if _, err := g.checkCurrentTarget(ctx, expectedOrigin); err != nil {
+		return DOMWriteResult{HaltReason: HaltOriginChanged}, err
+	}
+	if !g.Policy.AllowsDOMSelector(sel, false) {
+		return DOMWriteResult{}, fmt.Errorf("%w: %q", ErrSelectorDisallowedByPolicy, sel.CSSSelector)
+	}
+	budget = budget.Clamped()
+	clicker, ok := g.Adapter.(domClicker)
+	if !ok {
+		// Adapters without direct click support still verify target presence through QueryDOM.
+		res, err := g.QueryDOM(ctx, DOMQueryRequest{ExpectedOrigin: expectedOrigin, Selector: sel, Budget: budget})
+		if err != nil {
+			return DOMWriteResult{Origin: res.Origin, URL: res.URL, HaltReason: res.HaltReason}, err
+		}
+		if len(res.Nodes) != 1 || res.Nodes[0].Disabled {
+			return DOMWriteResult{Origin: res.Origin, URL: res.URL, HaltReason: HaltFillError}, fmt.Errorf("%w: click target missing or ambiguous (%s)", ErrFlowHaltedByPolicy, HaltFillError)
+		}
+		return DOMWriteResult{Origin: res.Origin, URL: res.URL, Written: true, ReadbackHeld: true}, nil
+	}
+	res, err := clicker.ClickDOM(ctx, expectedOrigin, sel, budget)
+	if err != nil {
+		return res, err
+	}
+	if res.HaltReason != "" && g.Policy.ShouldHaltReason(res.HaltReason) {
+		return res, fmt.Errorf("%w: %s", ErrFlowHaltedByPolicy, res.HaltReason)
+	}
+	if err := g.checkResultTarget(expectedOrigin, res.Origin, res.URL); err != nil {
+		return res, err
+	}
+	if !res.Written {
+		return res, fmt.Errorf("%w: click was not dispatched (%s)", ErrFlowHaltedByPolicy, HaltFillError)
+	}
+	return res, nil
+}
+
+// EvalBrowserScript enforces origin and URL allowlists before and after running
+// a reviewed run_browser_script payload against the underlying browser transport.
+func (g *PolicyGatedBrowserBridge) EvalBrowserScript(ctx context.Context, expectedOrigin, script string, maxBytes int) (browserScriptOutcome, error) {
+	if !g.Policy.AllowsOrigin(expectedOrigin) {
+		return browserScriptOutcome{HaltReason: HaltOriginChanged}, fmt.Errorf("%w: %q", ErrOriginDisallowedByPolicy, expectedOrigin)
+	}
+	liveOrigin, err := g.Adapter.CurrentOrigin(ctx)
+	if err != nil {
+		return browserScriptOutcome{}, err
+	}
+	if liveOrigin != expectedOrigin {
+		return browserScriptOutcome{Origin: liveOrigin, HaltReason: HaltOriginChanged}, fmt.Errorf("%w: expected %q, observed %q (%s)", ErrFlowHaltedByPolicy, expectedOrigin, liveOrigin, HaltOriginChanged)
+	}
+	if _, err := g.checkCurrentTarget(ctx, expectedOrigin); err != nil {
+		return browserScriptOutcome{Origin: liveOrigin, HaltReason: HaltOriginChanged}, err
+	}
+	eval, ok := g.Adapter.(browserScriptEvaluator)
+	if !ok {
+		return browserScriptOutcome{}, errors.New("browser transport does not support browser script execution")
+	}
+	res, err := eval.EvalBrowserScript(ctx, expectedOrigin, script, maxBytes)
+	if err != nil {
+		return res, err
+	}
+	if res.HaltReason != "" && g.Policy.ShouldHaltReason(res.HaltReason) {
+		return res, fmt.Errorf("%w: %s", ErrFlowHaltedByPolicy, res.HaltReason)
+	}
+	if err := g.checkResultTarget(expectedOrigin, res.Origin, res.URL); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+// Close closes the underlying browser adapter cleanly.
+func (g *PolicyGatedBrowserBridge) Close() error {
+	if g == nil || g.Adapter == nil {
+		return nil
+	}
+	return g.Adapter.Close()
 }

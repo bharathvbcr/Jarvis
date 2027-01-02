@@ -670,13 +670,15 @@ func (g runnerGate) CheckCommand(ctx context.Context, req computer.CommandPolicy
 }
 
 // newScriptRunner runs the run_* steps of a policy. It is nil without a script
-// policy, and the runner then refuses all of them.
-func (p PolicyDocument) newScriptRunner(productRoot string) *computer.ScriptRunner {
+// policy, and the runner then refuses all of them. When a PolicyGatedBrowserBridge
+// is provided, BrowserScriptExec is wired to execute run_browser_script payloads
+// against the policy-gated browser session after verifying CurrentOrigin and AllowsURL.
+func (p PolicyDocument) newScriptRunner(productRoot string, bridges ...*PolicyGatedBrowserBridge) *computer.ScriptRunner {
 	sp := p.ScriptPolicy
 	if sp == nil {
 		return nil
 	}
-	return computer.NewScriptRunner(computer.ScriptPolicyConfig{
+	runner := computer.NewScriptRunner(computer.ScriptPolicyConfig{
 		AllowedBinaries:       slices.Clone(sp.AllowedBinaries),
 		AllowedArgvPatterns:   slices.Clone(sp.AllowedArgvPatterns),
 		AllowedRoots:          slices.Clone(sp.AllowedRoots),
@@ -687,6 +689,28 @@ func (p PolicyDocument) newScriptRunner(productRoot string) *computer.ScriptRunn
 		MaxOutputBytes:        sp.MaxOutputBytes,
 		TimeoutSeconds:        sp.TimeoutSeconds,
 	}, runnerGate{newCommandGate(), privateLocations(productRoot)})
+
+	var bridge *PolicyGatedBrowserBridge
+	for _, candidate := range bridges {
+		if candidate != nil {
+			bridge = candidate
+			break
+		}
+	}
+	if bridge != nil {
+		allowedOrigins := slices.Clone(sp.AllowedBrowserOrigins)
+		runner.BrowserScriptExec = func(ctx context.Context, origin, script, _ string, maxBytes int) ([]byte, []byte, int, error) {
+			if !slices.Contains(allowedOrigins, origin) || !p.AllowsOrigin(origin) {
+				return nil, nil, 1, fmt.Errorf("%w: %q", ErrOriginDisallowedByPolicy, origin)
+			}
+			out, err := bridge.EvalBrowserScript(ctx, origin, script, maxBytes)
+			if err != nil {
+				return []byte(out.Stdout), []byte(out.Stderr), out.ExitCode, err
+			}
+			return []byte(out.Stdout), []byte(out.Stderr), out.ExitCode, nil
+		}
+	}
+	return runner
 }
 
 // offDesktopPolicy bounds http_request and exec_script. It is nil without a

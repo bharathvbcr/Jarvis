@@ -55,6 +55,9 @@ type Profile struct {
 	InputsApplication string               `json:"inputs_application,omitempty"`
 	Parameters        []workflow.Parameter `json:"parameters,omitempty"`
 	ScriptPolicy      *ScriptPolicy        `json:"script_policy,omitempty"`
+	TargetOrigin      string               `json:"target_origin,omitempty"`
+	StartURL          string               `json:"start_url,omitempty"`
+	BrowserMode       BrowserSessionMode   `json:"browser_mode,omitempty"`
 }
 
 func (p Profile) windowMatcher() WindowMatcher {
@@ -139,9 +142,17 @@ func (a *App) profile(tenant string) (tenantBinding, error) {
 	if p.WindowTitle != "" && p.WindowMatcher != nil {
 		return out, errors.New("profile cannot specify both window_title and window_matcher")
 	}
-	matcher := p.windowMatcher()
-	if err = matcher.validate(); err != nil {
-		return out, errors.New("profile identity mismatch")
+	hasWindowTarget := p.WindowTitle != "" || p.WindowMatcher != nil
+	hasBrowserTarget := p.TargetOrigin != "" || p.StartURL != ""
+	var matcher WindowMatcher
+	if hasWindowTarget || !hasBrowserTarget {
+		matcher = p.windowMatcher()
+		if err = matcher.validate(); err != nil {
+			return out, errors.New("profile identity mismatch")
+		}
+	}
+	if p.BrowserMode != "" && p.BrowserMode != SessionModeHeadless && p.BrowserMode != SessionModeInteractive {
+		return out, fmt.Errorf("unsupported browser session mode %q", p.BrowserMode)
 	}
 	if err = validateParameterList(p.Parameters, false); err != nil {
 		return out, err
@@ -179,8 +190,25 @@ func (a *App) profile(tenant string) (tenantBinding, error) {
 	if policy.Application != p.Application {
 		return out, errors.New("profile application does not match reviewed policy")
 	}
-	if !policy.AllowsWindowMatcher(matcher) {
-		return out, fmt.Errorf("profile window %s is outside reviewed policy", matcher.describe())
+	if hasWindowTarget || !hasBrowserTarget {
+		if !policy.AllowsWindowMatcher(matcher) {
+			return out, fmt.Errorf("profile window %s is outside reviewed policy", matcher.describe())
+		}
+	}
+	if hasBrowserTarget {
+		origin := p.TargetOrigin
+		if origin == "" && p.StartURL != "" {
+			origin, err = CanonicalOrigin(p.StartURL)
+			if err != nil {
+				return out, fmt.Errorf("profile start_url: %w", err)
+			}
+		}
+		if !policy.AllowsOrigin(origin) {
+			return out, fmt.Errorf("%w: %q", ErrOriginDisallowedByPolicy, origin)
+		}
+		if p.StartURL != "" && !policy.AllowsURL(p.StartURL) {
+			return out, ErrURLPathDisallowedByPolicy
+		}
 	}
 	for _, target := range p.ReadOnlyTargets {
 		if !policy.AllowsReadOnly(target) {
