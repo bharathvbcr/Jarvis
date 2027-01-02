@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 )
 
@@ -57,6 +58,10 @@ func finalizeDiagnostic(d Diagnostic) Diagnostic {
 	checks = append(checks, checkAccessibility(d.Platform, probe, probeOK))
 	checks = append(checks, checkScreenCapture(d.Platform, probe, probeOK))
 	checks = append(checks, checkProfileCredentials(d)...)
+
+	if probeOK {
+		d.PreEncodePasswordMasking = capture.HasPreEncodePasswordMasking(d.Broker)
+	}
 
 	ready := true
 	for _, c := range checks {
@@ -424,16 +429,15 @@ func accessibilityRemediation(platform string) string {
 	}
 }
 
-// checkScreenCapture words the check for the backend the broker reports. The
-// portal/PipeWire and WGC branches run only for a broker that names those
-// backends itself; the pinned Manvi broker reports x11_get_image and
-// gdi_print_window and gets the messages for those.
+// checkScreenCapture words the check for the backend the broker reports,
+// supporting X11, Wayland xdg_desktop_portal_screencast, macOS ScreenCaptureKit,
+// and Windows WGC/D3D11 or GDI backends.
 func checkScreenCapture(platform string, probe brokerProbePayload, probeOK bool) DiagnosticCheck {
 	plat := normalizedPlatform(platform)
 	if probeOK {
 		session := strings.ToLower(strings.TrimSpace(probe.Session))
 		backend := strings.ToLower(strings.TrimSpace(probe.ScreenCapture.Backend))
-		if plat == "linux" && (session == "wayland" || backend == "xdg_portal_pipewire") {
+		if plat == "linux" && (session == "wayland" || backend == "xdg_desktop_portal_screencast") {
 			waylandSpec := screenCaptureCheckSpec
 			waylandSpec.platforms = map[string]permissionPlatformRule{
 				"linux": {
@@ -444,7 +448,7 @@ func checkScreenCapture(platform string, probe brokerProbePayload, probeOK bool)
 				},
 			}
 			waylandSpec.remediation = func(string) string {
-				return "Ensure xdg-desktop-portal (ScreenCast and RemoteDesktop) and PipeWire are running in your Wayland desktop session, or run inside an X11 session with DISPLAY set."
+				return "Ensure xdg-desktop-portal (ScreenCast) and PipeWire are running in your Wayland desktop session, or run inside an X11 session with DISPLAY set."
 			}
 			return evaluatePermissionCheck(waylandSpec, platform, probe.ScreenCapture.State, probeOK)
 		}
@@ -472,7 +476,7 @@ func screenCaptureRemediation(platform string) string {
 	case "darwin":
 		return "Open System Settings > Privacy & Security > Screen & System Audio Recording and enable JarvisWorkbench.app (or your terminal for CLI runs), restart the app if prompted, then click Re-check."
 	case "linux":
-		return "Run Jarvis inside an X11 desktop session with DISPLAY set (the pinned native broker does not support window capture in Wayland sessions)."
+		return "Run Jarvis in a Wayland session with xdg-desktop-portal ScreenCast and PipeWire running, or inside an X11 desktop session with DISPLAY set."
 	case "windows":
 		return "Run Jarvis in an interactive Windows desktop session where window capture is permitted."
 	default:

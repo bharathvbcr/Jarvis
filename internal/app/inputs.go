@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -805,7 +806,7 @@ func (b brokerInputInjector) withTarget(ctx context.Context, target InsertTarget
 		return err
 	}
 	defer as.close(&err, nil)
-	obs, err := as.client.Observe(ctx, as.session)
+	obs, err := capture.ObserveSemantic(ctx, as.client, as.session)
 	if err != nil {
 		return err
 	}

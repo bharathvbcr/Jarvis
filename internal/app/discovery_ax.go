@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 )
 
@@ -23,14 +24,17 @@ type AXUpdateSource interface {
 
 // AXElementFingerprint computes a deterministic digest of the accessibility
 // element table (ax.elements) without requiring screenshot pixel diffs.
+// Recognized OCR text nodes (Source == "ocr_text") are excluded so local OCR
+// additions or churn never invalidate accessibility fingerprints.
 // Modeled on Freefall PR #3409 and PR #109.
 func AXElementFingerprint(nodes []computer.Node) string {
-	if len(nodes) == 0 {
+	axNodes := capture.AccessibilityNodes(nodes)
+	if len(axNodes) == 0 {
 		return ""
 	}
 	h := sha256.New()
-	sorted := make([]computer.Node, len(nodes))
-	copy(sorted, nodes)
+	sorted := make([]computer.Node, len(axNodes))
+	copy(sorted, axNodes)
 	slices.SortFunc(sorted, func(a, b computer.Node) int {
 		if c := cmp.Compare(a.ID, b.ID); c != 0 {
 			return c

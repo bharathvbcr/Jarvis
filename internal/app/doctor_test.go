@@ -471,11 +471,14 @@ func TestFinalizeDiagnosticLinuxWaylandReadyAndFailure(t *testing.T) {
 		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
 		Gusset:           "ok",
 		GeminiConfigured: false,
-		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"wayland","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"xdg_portal_pipewire","scope":"private_window","state":"available"}}`),
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"wayland","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"xdg_desktop_portal_screencast","scope":"private_window","state":"available","pre_encode_password_masking":true}}`),
 		Qualification:    "not_tested",
 	})
 	if !passing.Ready {
 		t.Fatalf("expected wayland passing diagnostic to be ready: %+v", passing.Checks)
+	}
+	if !passing.PreEncodePasswordMasking {
+		t.Fatal("expected PreEncodePasswordMasking=true when broker reports pre_encode_password_masking=true")
 	}
 	sc := checkByID(t, passing.Checks, "screen_capture")
 	if sc.Status != DiagnosticStatusPass || !strings.Contains(sc.Detail, "Wayland portal/PipeWire") {
@@ -488,11 +491,14 @@ func TestFinalizeDiagnosticLinuxWaylandReadyAndFailure(t *testing.T) {
 		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
 		Gusset:           "ok",
 		GeminiConfigured: false,
-		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"wayland","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"xdg_portal_pipewire","scope":"private_window","state":"unavailable"}}`),
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"wayland","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"xdg_desktop_portal_screencast","scope":"private_window","state":"unavailable"}}`),
 		Qualification:    "not_tested",
 	})
 	if failing.Ready {
 		t.Fatal("expected failing wayland diagnostic to have Ready=false")
+	}
+	if failing.PreEncodePasswordMasking {
+		t.Fatal("expected PreEncodePasswordMasking=false when broker omits pre_encode_password_masking")
 	}
 	scFail := checkByID(t, failing.Checks, "screen_capture")
 	if scFail.Status != DiagnosticStatusFail || !strings.Contains(scFail.Remediation, "xdg-desktop-portal") || !strings.Contains(scFail.Remediation, "PipeWire") {
@@ -556,7 +562,7 @@ func TestFinalizeDiagnosticPinnedX11BrokerOnWaylandIsNotReady(t *testing.T) {
 		t.Fatal("doctor reported ready on a Wayland session the pinned broker refuses")
 	}
 	sc := checkByID(t, diag.Checks, "screen_capture")
-	if sc.Status != DiagnosticStatusFail || !strings.Contains(sc.Remediation, "does not support window capture in Wayland") {
+	if sc.Status != DiagnosticStatusFail || !strings.Contains(sc.Remediation, "xdg-desktop-portal") || !strings.Contains(sc.Remediation, "X11") {
 		t.Fatalf("screen_capture = %+v", sc)
 	}
 }

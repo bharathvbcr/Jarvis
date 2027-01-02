@@ -5,9 +5,21 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
+
+func capabilityHasVisualTargets(targets map[string]workflow.Selector) bool {
+	for _, sel := range targets {
+		for _, rung := range sel.Ladder() {
+			if rung.Visual != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // DriftReport is a read-only ladder dry-resolve across every capability target.
 type DriftReport struct {
@@ -151,10 +163,15 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	if attempts < 1 {
 		attempts = 1
 	}
+	needsPixels := capabilityHasVisualTargets(p.Capability().Targets)
 	var obs computer.Observation
 	for attempt := 1; ; attempt++ {
 		obsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		obs, err = client.Observe(obsCtx, session)
+		if needsPixels {
+			obs, err = client.Observe(obsCtx, session)
+		} else {
+			obs, err = capture.ObserveSemantic(obsCtx, client, session)
+		}
 		cancel()
 		if err == nil {
 			break

@@ -876,16 +876,16 @@ func brokerCapture(diag app.Diagnostic) (backend, state string) {
 }
 
 // requireSessionBackend refuses a Wayland campaign unless the broker itself
-// reports an available portal/PipeWire backend. The session type alone proves
-// nothing: the pinned Manvi broker is X11-only and refuses Wayland sessions, so
-// this check, not XDG_SESSION_TYPE, decides whether Wayland can be qualified.
+// reports an available xdg_desktop_portal_screencast backend. The session type
+// alone proves nothing: this check, not XDG_SESSION_TYPE, decides whether
+// Wayland can be qualified.
 func requireSessionBackend(goos, sessionType string, diag app.Diagnostic) error {
 	if goos != "linux" || !strings.EqualFold(strings.TrimSpace(sessionType), "wayland") {
 		return nil
 	}
 	backend, state := brokerCapture(diag)
-	if backend != "xdg_portal_pipewire" || state != "available" {
-		return fmt.Errorf("qualification on Wayland requires a native broker with an available xdg_portal_pipewire backend; this broker reports backend=%q state=%q (use a logged-in X11 session)", backend, state)
+	if backend != "xdg_desktop_portal_screencast" || state != "available" {
+		return fmt.Errorf("qualification on Wayland requires a native broker with an available xdg_desktop_portal_screencast backend; this broker reports backend=%q state=%q (ensure xdg-desktop-portal ScreenCast and PipeWire are running, or use a logged-in X11 session)", backend, state)
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"reflect"
@@ -81,5 +82,96 @@ func TestScopeBindsThePolicyToItsOwnCopyOfTheSurface(t *testing.T) {
 	*surface.Scale = 3
 	if *p.Surface.Scale != 1 {
 		t.Fatal("the policy shares the caller's surface")
+	}
+}
+
+type fakeObserverOnly struct {
+	called bool
+	obs    computer.Observation
+}
+
+func (f *fakeObserverOnly) Observe(context.Context, computer.Session) (computer.Observation, error) {
+	f.called = true
+	return f.obs, nil
+}
+
+type fakeSemanticObserver struct {
+	observeCalled bool
+	modeCalled    bool
+	gotMode       computer.ObservationMode
+	obs           computer.Observation
+}
+
+func (f *fakeSemanticObserver) Observe(context.Context, computer.Session) (computer.Observation, error) {
+	f.observeCalled = true
+	return f.obs, nil
+}
+
+func (f *fakeSemanticObserver) ObserveMode(_ context.Context, _ computer.Session, mode computer.ObservationMode) (computer.Observation, error) {
+	f.modeCalled = true
+	f.gotMode = mode
+	return f.obs, nil
+}
+
+func TestObserveSemanticPrefersObserveModeAndFallsBack(t *testing.T) {
+	sess := computer.Session{Window: computer.Window{PID: 42, ID: 7}}
+	sem := &fakeSemanticObserver{obs: computer.Observation{ID: "sem-1"}}
+	got, err := ObserveSemantic(context.Background(), sem, sess)
+	if err != nil || got.ID != "sem-1" || !sem.modeCalled || sem.observeCalled || sem.gotMode != computer.ObservationModeSemantic {
+		t.Fatalf("ObserveSemantic(SemanticObserver) = %+v, %v; sem=%+v", got, err, sem)
+	}
+
+	plain := &fakeObserverOnly{obs: computer.Observation{ID: "plain-1"}}
+	got, err = ObserveSemantic(context.Background(), plain, sess)
+	if err != nil || got.ID != "plain-1" || !plain.called {
+		t.Fatalf("ObserveSemantic(Observer) = %+v, %v; plain=%+v", got, err, plain)
+	}
+}
+
+func TestAccessibilityNodesExcludesOCRText(t *testing.T) {
+	if got := AccessibilityNodes(nil); got != nil {
+		t.Fatalf("AccessibilityNodes(nil) = %+v, want nil", got)
+	}
+	nodes := []computer.Node{
+		{ID: "ax-1", Role: "button", Name: "Submit"},
+		{ID: "ocr-1", Role: "static_text", Name: "Total", Source: OCRTextSource},
+		{ID: "ax-2", Role: "text_field", Name: "Amount", Source: "atspi"},
+	}
+	got := AccessibilityNodes(nodes)
+	if len(got) != 2 || got[0].ID != "ax-1" || got[1].ID != "ax-2" {
+		t.Fatalf("AccessibilityNodes = %+v, want [ax-1, ax-2]", got)
+	}
+}
+
+func TestIsUnchangedDelta(t *testing.T) {
+	if IsUnchangedDelta(computer.Observation{}) {
+		t.Fatal("empty observation should not be unchanged delta")
+	}
+	if IsUnchangedDelta(computer.Observation{Unchanged: true}) {
+		t.Fatal("unchanged without DeltaFromObservationID should not be unchanged delta")
+	}
+	if IsUnchangedDelta(computer.Observation{DeltaFromObservationID: "obs-1"}) {
+		t.Fatal("DeltaFromObservationID without Unchanged should not be unchanged delta")
+	}
+	if !IsUnchangedDelta(computer.Observation{Unchanged: true, DeltaFromObservationID: "obs-1"}) {
+		t.Fatal("Unchanged + DeltaFromObservationID should be unchanged delta")
+	}
+}
+
+func TestHasPreEncodePasswordMasking(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"true", `{"screen_capture":{"pre_encode_password_masking":true}}`, true},
+		{"false", `{"screen_capture":{"pre_encode_password_masking":false}}`, false},
+		{"omitted", `{"platform":"linux","screen_capture":{"backend":"xdg_desktop_portal_screencast"}}`, false},
+		{"empty", ``, false},
+		{"malformed", `{`, false},
+	} {
+		if got := HasPreEncodePasswordMasking([]byte(tc.raw)); got != tc.want {
+			t.Errorf("%s: HasPreEncodePasswordMasking = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

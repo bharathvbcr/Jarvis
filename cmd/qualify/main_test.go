@@ -216,7 +216,7 @@ func TestQualificationBackendComesOnlyFromTheBrokerProbe(t *testing.T) {
 	for _, tc := range []struct {
 		name, raw, backend, state string
 	}{
-		{"wayland", `{"screen_capture":{"backend":"xdg_portal_pipewire","state":"available"}}`, "xdg_portal_pipewire", "available"},
+		{"wayland", `{"screen_capture":{"backend":"xdg_desktop_portal_screencast","state":"available"}}`, "xdg_desktop_portal_screencast", "available"},
 		{"windows", `{"screen_capture":{"backend":"wgc_d3d11","state":"available"}}`, "wgc_d3d11", "available"},
 		{"pinned windows", `{"screen_capture":{"backend":"gdi_print_window","state":"not_tested"}}`, "gdi_print_window", "not_tested"},
 		{"no probe", "", "", ""},
@@ -230,11 +230,12 @@ func TestQualificationBackendComesOnlyFromTheBrokerProbe(t *testing.T) {
 
 func TestWaylandQualificationRequiresABrokerThatReportsThePortalBackend(t *testing.T) {
 	probe := func(raw string) app.Diagnostic { return app.Diagnostic{Broker: json.RawMessage(raw)} }
-	// What the pinned X11-only broker answers in a Wayland session.
+	// What the X11-only broker answers in a Wayland session.
 	pinned := probe(`{"session":"x11","screen_capture":{"backend":"x11_get_image","state":"unavailable"}}`)
-	portal := probe(`{"session":"wayland","screen_capture":{"backend":"xdg_portal_pipewire","state":"available"}}`)
-	portalDown := probe(`{"session":"wayland","screen_capture":{"backend":"xdg_portal_pipewire","state":"unavailable"}}`)
-	for name, diag := range map[string]app.Diagnostic{"pinned": pinned, "portal down": portalDown, "no probe": {}} {
+	legacy := probe(`{"session":"wayland","screen_capture":{"backend":"xdg_portal_pipewire","state":"available"}}`)
+	portal := probe(`{"session":"wayland","screen_capture":{"backend":"xdg_desktop_portal_screencast","state":"available"}}`)
+	portalDown := probe(`{"session":"wayland","screen_capture":{"backend":"xdg_desktop_portal_screencast","state":"unavailable"}}`)
+	for name, diag := range map[string]app.Diagnostic{"pinned": pinned, "legacy": legacy, "portal down": portalDown, "no probe": {}} {
 		if err := requireSessionBackend("linux", "wayland", diag); err == nil {
 			t.Errorf("%s: Wayland qualification was admitted without an available portal backend", name)
 		}

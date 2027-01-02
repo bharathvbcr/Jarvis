@@ -232,21 +232,41 @@ func (g *lumaFrameGate) encode(o computer.Observation) string {
 	return g.ax.Encode(o).Text
 }
 
+func (g *lumaFrameGate) recordUnchangedSkip() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.skips++
+	g.mu.Unlock()
+}
+
 // formatDiscoveryObservationResult applies the frame gate to a sanitized
-// observation. The image is omitted, and the frame reported unchanged, only when
-// it is the one sent before. The broker's changed_rect cannot decide that: it
-// compares with the broker's last capture, which the model may never have seen.
-// A heartbeat frame is attached even when nothing changed, and so is one that
-// does not decode.
+// observation. The image is omitted, and the frame reported unchanged, when
+// the broker already marked it unchanged against DeltaFromObservationID (unless
+// Heartbeat is set) or when the decoded frame is identical to the one sent
+// before. The broker's changed_rect cannot decide that alone: it compares with
+// the broker's last capture, which the model may never have seen. A heartbeat
+// frame is attached even when nothing changed, and so is one that does not
+// decode.
 func formatDiscoveryObservationResult(o computer.Observation, gate *lumaFrameGate) (tools.Result, lumaDiff) {
 	diff := lumaDiff{Changed: true}
-	pngBytes, err := capture.PNG(o)
-	if err != nil {
-		return tools.Result{Text: err.Error(), IsError: true}, diff
-	}
-	if gate != nil && len(pngBytes) > 0 {
-		if evaluated, evalErr := gate.evaluatePNG(pngBytes); evalErr == nil {
-			diff = evaluated
+	var pngBytes []byte
+	if o.Unchanged && !o.Heartbeat {
+		diff = lumaDiff{Changed: false}
+		if gate != nil {
+			gate.recordUnchangedSkip()
+		}
+	} else {
+		var err error
+		pngBytes, err = capture.PNG(o)
+		if err != nil {
+			return tools.Result{Text: err.Error(), IsError: true}, diff
+		}
+		if gate != nil && len(pngBytes) > 0 {
+			if evaluated, evalErr := gate.evaluatePNG(pngBytes); evalErr == nil {
+				diff = evaluated
+			}
 		}
 	}
 	status := "changed"
@@ -254,6 +274,12 @@ func formatDiscoveryObservationResult(o computer.Observation, gate *lumaFrameGat
 		status = "unchanged"
 	}
 	text := fmt.Sprintf("%s frame_status=%s dirty_cells=%d", gate.encode(o), status, diff.DirtyCells)
+	if o.Unchanged && o.DeltaFromObservationID != "" {
+		text += fmt.Sprintf(" delta_from=%s", o.DeltaFromObservationID)
+	}
+	if o.OCRError != "" {
+		text += fmt.Sprintf(" ocr_error=%s", o.OCRError)
+	}
 	if b := diff.DirtyBounds; b != nil {
 		text += fmt.Sprintf(" dirty_bounds=%d,%d,%dx%d", b.X, b.Y, b.Width, b.Height)
 	}
