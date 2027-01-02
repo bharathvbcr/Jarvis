@@ -122,7 +122,17 @@ func (x *discoveryExecutor) execute(ctx context.Context, name string, arguments 
 	x.clocks.noteAnswer(time.Now())
 	switch name {
 	case "desktop_observe":
-		o, err := x.capture(ctx)
+		var args discoveryObserveArgs
+		if strings.TrimSpace(string(arguments)) != "" {
+			if err := workflow.DecodeStrict(arguments, &args); err != nil {
+				return toolError("%s", x.clean(err.Error()))
+			}
+		}
+		mode := computer.ObservationModeSemantic
+		if args.Visual {
+			mode = computer.ObservationModeBracketed
+		}
+		o, err := x.captureMode(ctx, mode)
 		if err != nil {
 			return toolError("%s", x.clean(err.Error()))
 		}
@@ -284,6 +294,10 @@ func (x *discoveryExecutor) undeliver(shown *computer.Observation) {
 	}
 }
 
+type discoveryObserveArgs struct {
+	Visual bool `json:"visual,omitempty"`
+}
+
 func (x *discoveryExecutor) observe(ctx context.Context) (computer.Observation, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -291,8 +305,15 @@ func (x *discoveryExecutor) observe(ctx context.Context) (computer.Observation, 
 }
 
 func (x *discoveryExecutor) capture(ctx context.Context) (computer.Observation, error) {
+	return x.captureMode(ctx, computer.ObservationModeSemantic)
+}
+
+func (x *discoveryExecutor) captureMode(ctx context.Context, mode computer.ObservationMode) (computer.Observation, error) {
+	if mode == "" {
+		mode = computer.ObservationModeSemantic
+	}
 	start := time.Now()
-	o, err := observeWithAXWakeup(ctx, x.desktop, x.session, x.privacy, x.wakeup)
+	o, err := observeWithAXWakeup(ctx, x.desktop, x.session, x.privacy, x.wakeup, mode)
 	if err != nil {
 		return computer.Observation{}, err
 	}

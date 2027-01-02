@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -274,5 +276,75 @@ func TestProfileRefusesTwoOverlaysForOneCapabilityRevision(t *testing.T) {
 	defer a.Close()
 	if _, _, err := a.CompileForTenant("examples/balance.json", "south"); err == nil {
 		t.Fatal("duplicate overlays for one capability revision accepted")
+	}
+}
+
+func TestDriftUsesSemanticObserveWithoutScreenshot(t *testing.T) {
+	root := t.TempDir()
+	if err := seedOverlayFixture(root); err != nil {
+		t.Fatal(err)
+	}
+	profilePath := filepath.Join(root, "profiles", "north.json")
+	var p Profile
+	if err := json.Unmarshal(mustRead(t, profilePath), &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Platforms = []string{runtime.GOOS}
+	p.WindowTitle = "Diagnostic bank"
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profilePath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	policyPath := filepath.Join(root, "policies", "jarvis-bank.json")
+	var pol PolicyDocument
+	if err := json.Unmarshal(mustRead(t, policyPath), &pol); err != nil {
+		t.Fatal(err)
+	}
+	pol.Windows = append(pol.Windows, "Diagnostic bank")
+	polRaw, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyPath, polRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	observeLog := filepath.Join(t.TempDir(), "observe.log")
+	t.Setenv("JARVIS_DIAGNOSTIC_BROKER", "1")
+	t.Setenv("JARVIS_DIAGNOSTIC_OBSERVE_LOG", observeLog)
+
+	a, err := New(context.Background(), Config{Root: root, Broker: os.Args[0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	report, err := a.Drift(context.Background(), "examples/balance.json", "north", 4242)
+	if err != nil {
+		t.Fatalf("Drift failed with semantic nil-screenshot observation: %v", err)
+	}
+	if report.CapabilityID != "bank.balance" || len(report.Targets) == 0 {
+		t.Fatalf("unexpected drift report: %+v", report)
+	}
+	logged, err := os.ReadFile(observeLog)
+	if err != nil {
+		t.Fatalf("read observe log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
+	if len(lines) == 0 || lines[0] == "" {
+		t.Fatal("expected at least one observe request")
+	}
+	for i, line := range lines {
+		var req struct {
+			Mode computer.ObservationMode `json:"mode"`
+		}
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			t.Fatalf("observe log line %d: %v (%s)", i, err, line)
+		}
+		if req.Mode != computer.ObservationModeSemantic {
+			t.Fatalf("observe request %d mode = %q, want %q", i, req.Mode, computer.ObservationModeSemantic)
+		}
 	}
 }

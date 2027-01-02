@@ -194,9 +194,13 @@ func AttachAXSource(ctx context.Context, desktop any, privacy computer.PrivacyPo
 // capture twice. Between attempts it waits at most 100ms, or less when a pushed
 // accessibility update arrives. A pushed update only shortens the wait: the
 // result is always a fresh capture of the session, never the pushed tree.
-func observeWithAXWakeup(ctx context.Context, observer reconciliationObserver, s computer.Session, privacy computer.PrivacyPolicy, wakeup *AXWakeup) (computer.Observation, error) {
+// Empty mode defaults to computer.ObservationModeSemantic.
+func observeWithAXWakeup(ctx context.Context, observer reconciliationObserver, s computer.Session, privacy computer.PrivacyPolicy, wakeup *AXWakeup, mode computer.ObservationMode) (computer.Observation, error) {
 	if wakeup == nil {
 		wakeup = NewAXWakeup()
+	}
+	if mode == "" {
+		mode = computer.ObservationModeSemantic
 	}
 	var last error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -209,7 +213,7 @@ func observeWithAXWakeup(ctx context.Context, observer reconciliationObserver, s
 			return computer.Observation{}, err
 		}
 		c, cancel := context.WithTimeout(ctx, 8*time.Second)
-		raw, err := observer.Observe(c, s)
+		raw, err := observeWithMode(c, observer, s, mode)
 		cancel()
 		if err != nil {
 			last = err

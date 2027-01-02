@@ -154,7 +154,7 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	var obs computer.Observation
 	for attempt := 1; ; attempt++ {
 		obsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		obs, err = client.Observe(obsCtx, session)
+		obs, err = client.ObserveMode(obsCtx, session, computer.ObservationModeSemantic)
 		cancel()
 		if err == nil {
 			break

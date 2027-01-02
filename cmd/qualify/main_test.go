@@ -470,3 +470,87 @@ func TestOnlyAnUnlinkedEngineDoesNotStopACampaign(t *testing.T) {
 		t.Fatal("a failed self-test, or a report without checks, passed")
 	}
 }
+
+func TestLatencyBudgetChecksAndValidation(t *testing.T) {
+	t.Run("negative_budgets_rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			b    latencyBudgets
+			want string
+		}{
+			{"p50", latencyBudgets{MaxP50Millis: -1}, "--max-p50-ms"},
+			{"p95", latencyBudgets{MaxP95Millis: -10}, "--max-p95-ms"},
+			{"obs_p95", latencyBudgets{MaxObservationP95Millis: -5}, "--max-observation-p95-ms"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := validateLatencyBudgets(tc.b)
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("validateLatencyBudgets(%+v) = %v, want error containing %q", tc.b, err, tc.want)
+				}
+			})
+		}
+	})
+
+	pct := &phasePercentiles{
+		Total:       latencyPercentiles{P50Millis: 4500, P95Millis: 5200, P99Millis: 5400},
+		Observation: latencyPercentiles{P50Millis: 800, P95Millis: 1200, P99Millis: 1500},
+	}
+
+	t.Run("zero_budgets_disabled", func(t *testing.T) {
+		if err := checkLatencyBudgets(pct, latencyBudgets{}); err != nil {
+			t.Fatalf("zero budgets returned error: %v", err)
+		}
+		if err := checkLatencyBudgets(nil, latencyBudgets{}); err != nil {
+			t.Fatalf("zero budgets with nil percentiles returned error: %v", err)
+		}
+	})
+
+	t.Run("within_or_equal_to_budget_passes", func(t *testing.T) {
+		if err := checkLatencyBudgets(pct, latencyBudgets{
+			MaxP50Millis:            4500,
+			MaxP95Millis:            5200,
+			MaxObservationP95Millis: 1200,
+		}); err != nil {
+			t.Fatalf("exact boundary budgets failed: %v", err)
+		}
+		if err := checkLatencyBudgets(pct, latencyBudgets{
+			MaxP50Millis:            7000,
+			MaxP95Millis:            9000,
+			MaxObservationP95Millis: 3000,
+		}); err != nil {
+			t.Fatalf("within-budget percentiles failed: %v", err)
+		}
+	})
+
+	t.Run("nil_percentiles_with_budget_fails", func(t *testing.T) {
+		err := checkLatencyBudgets(nil, latencyBudgets{MaxP50Millis: 5000})
+		if err == nil || !strings.Contains(err.Error(), "no latency percentiles") {
+			t.Fatalf("expected nil-percentiles error, got %v", err)
+		}
+	})
+
+	t.Run("breaches_report_all_exceeded_thresholds", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			b     latencyBudgets
+			wants []string
+		}{
+			{"p50", latencyBudgets{MaxP50Millis: 4000}, []string{"total p50_ms=4500", "--max-p50-ms=4000"}},
+			{"p95", latencyBudgets{MaxP95Millis: 5000}, []string{"total p95_ms=5200", "--max-p95-ms=5000"}},
+			{"obs_p95", latencyBudgets{MaxObservationP95Millis: 1000}, []string{"observation p95_ms=1200", "--max-observation-p95-ms=1000"}},
+			{"all", latencyBudgets{MaxP50Millis: 4000, MaxP95Millis: 5000, MaxObservationP95Millis: 1000}, []string{"--max-p50-ms=4000", "--max-p95-ms=5000", "--max-observation-p95-ms=1000"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := checkLatencyBudgets(pct, tc.b)
+				if err == nil {
+					t.Fatalf("expected breach error for %+v", tc.b)
+				}
+				for _, want := range tc.wants {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q missing %q", err.Error(), want)
+					}
+				}
+			})
+		}
+	})
+}
