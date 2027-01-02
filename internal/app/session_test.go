@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -467,6 +469,44 @@ func TestSessionFixtureVoiceAnswersOffline(t *testing.T) {
 	}
 	if committed(t, a) != 0 {
 		t.Fatal("the offline voice spent budget")
+	}
+}
+
+func TestSessionLocalVoiceOpensWithoutGeminiKey(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"Enter Member ID first.\"},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer llmSrv.Close()
+
+	a := diagnosticDiscoveryApp(t, "Diagnostic bank")
+	p := DefaultModelProfile()
+	p.Planner = PlannerConfig{
+		Provider: "ollama",
+		Model:    "qwen2.5:7b",
+		Endpoint: llmSrv.URL + "/v1",
+	}
+	if err := a.SetModelProfile(p); err != nil {
+		t.Fatalf("SetModelProfile: %v", err)
+	}
+
+	req := sessionRequest()
+	req.VoiceEnabled, req.LiveProvider = true, "local"
+	view := openTestSession(t, a, req)
+	if view.LiveProvider != "local" || !view.VoiceEnabled {
+		t.Fatalf("view = %+v, want voice_enabled=true live_provider=local", view)
+	}
+	res, err := a.StepSession(context.Background(), SessionStepRequest{SessionID: view.SessionID, Kind: "voice", Prompt: "what next?"})
+	if err != nil || res.Session.LastError != "" {
+		t.Fatalf("%+v %v", res.Session, err)
+	}
+	events := voiceEvents(t, a, view.SessionID, "voice_transcript", 0)
+	if last := events[len(events)-1]; !strings.Contains(last.Transcript, "Enter Member ID first.") {
+		t.Fatalf("answer: %+v", last)
 	}
 }
 

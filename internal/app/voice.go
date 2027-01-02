@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"strings"
 	"sync"
@@ -15,24 +16,35 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Jarvis/internal/voice"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
 // voiceToolRefused is the notification for a tool call the model made.
 const voiceToolRefused = "tool_refused"
 
-// VoiceStartRequest configures an opt-in Gemini Live voice session on the host.
+// VoiceStartRequest configures an opt-in live voice session on the host.
+// LiveProvider selects "gemini" (default) or "local" (local VAD/STT + llmrouter).
 type VoiceStartRequest struct {
 	// Endpoint receives the API key and raw audio, Audio is the only thing a
-	// session listens to, and Notify sees its events. None can come from an RPC.
-	Endpoint string                         `json:"-"`
-	Audio    voice.AudioSource              `json:"-"`
-	Notify   func(voice.RunnerNotification) `json:"-"`
+	// session listens to, and Notify sees its events. Local-only fields with
+	// json:"-" cannot come from an RPC.
+	Endpoint      string                         `json:"-"`
+	BaseURL       string                         `json:"-"`
+	STTWorkerCmd  string                         `json:"-"`
+	STTWorkerArgs []string                       `json:"-"`
+	Transcriber   voice.Transcriber              `json:"-"`
+	Audio         voice.AudioSource              `json:"-"`
+	Notify        func(voice.RunnerNotification) `json:"-"`
 	// offline replaces the provider with a session that sends nothing, so it
 	// needs no key and is not metered.
 	offline voice.LiveSession
 
+	LiveProvider      string `json:"live_provider,omitempty"`
+	Provider          string `json:"provider,omitempty"`
 	Model             string `json:"model,omitempty"`
+	STTURL            string `json:"stt_url,omitempty"`
+	STTModel          string `json:"stt_model,omitempty"`
 	SystemInstruction string `json:"system_instruction,omitempty"`
 	VoiceName         string `json:"voice_name,omitempty"`
 	ResumptionHandle  string `json:"resumption_handle,omitempty"`
@@ -129,6 +141,11 @@ func (a *App) scrubVoiceText(text string) string {
 	return scrubber.Clean(text)
 }
 
+// ScrubVoiceText redacts resolved credentials from voice text.
+func (a *App) ScrubVoiceText(text string) string {
+	return a.scrubVoiceText(text)
+}
+
 // AdmitVoiceOp enforces Jarvis's default-deny host-plane classification and
 // OpHumanOnly boundaries for actions triggered by a voice session. Voice input
 // never bypasses OpHumanOnly approval gates.
@@ -151,7 +168,7 @@ func (m meteredAudio) NextChunk(ctx context.Context) ([]byte, int, error) {
 	return pcm, rate, err
 }
 
-// StartVoice opens an opt-in Gemini Live voice session over req.Audio. Usage is
+// StartVoice opens an opt-in live voice session over req.Audio. Usage is
 // metered against the campaign ledger, and a session that cannot be metered
 // does not start or does not go on. The app captures no microphone or screen
 // and plays no audio, so without an audio source there is nothing to start.
@@ -162,18 +179,33 @@ func (a *App) StartVoice(ctx context.Context, req VoiceStartRequest) (VoiceStatu
 	if req.Audio == nil {
 		return VoiceStatus{}, errors.New("no audio source: this host captures no microphone; pipe PCM16LE audio to jarvis voice --mode live --audio-in -")
 	}
-	if req.Endpoint == "" {
-		req.Endpoint = voice.DefaultGeminiLiveEndpoint
+	liveProvider := strings.ToLower(strings.TrimSpace(req.LiveProvider))
+	if liveProvider == "" {
+		liveProvider = liveProviderGemini
 	}
-	if req.Model == "" {
-		req.Model = voice.DefaultGeminiLiveModel
+	if req.offline == nil {
+		switch liveProvider {
+		case liveProviderGemini:
+			if req.Endpoint == "" {
+				req.Endpoint = voice.DefaultGeminiLiveEndpoint
+			}
+			if req.Model == "" {
+				req.Model = voice.DefaultGeminiLiveModel
+			}
+			if err := voice.ValidateLiveEndpoint(req.Endpoint); err != nil {
+				return VoiceStatus{}, err
+			}
+			if err := voice.ValidateLiveModel(req.Model); err != nil {
+				return VoiceStatus{}, err
+			}
+		case liveProviderLocal:
+			// Local live sessions bypass Gemini endpoint/model validation and
+			// instead validate through llmrouter and local STT in connectLocalVoice.
+		default:
+			return VoiceStatus{}, fmt.Errorf("live provider must be %s or %s", liveProviderGemini, liveProviderLocal)
+		}
 	}
-	if err := voice.ValidateLiveEndpoint(req.Endpoint); err != nil {
-		return VoiceStatus{}, err
-	}
-	if err := voice.ValidateLiveModel(req.Model); err != nil {
-		return VoiceStatus{}, err
-	}
+	req.LiveProvider = liveProvider
 
 	runCtx, cancel := context.WithCancel(a.ctx)
 	done := make(chan struct{})
@@ -280,6 +312,9 @@ func (a *App) connectVoice(ctx context.Context, req VoiceStartRequest) (voice.Li
 	if req.offline != nil {
 		return req.offline, nil, req.offline.Connect(ctx)
 	}
+	if strings.EqualFold(strings.TrimSpace(req.LiveProvider), liveProviderLocal) {
+		return a.connectLocalVoice(ctx, req)
+	}
 	secret, err := a.voiceCredential(req.Endpoint)
 	if err != nil {
 		return nil, nil, err
@@ -292,7 +327,7 @@ func (a *App) connectVoice(ctx context.Context, req VoiceStartRequest) (voice.Li
 	if err != nil {
 		return nil, nil, fmt.Errorf("open campaign ledger: %w", err)
 	}
-	meter, err := newLiveMeter(ctx, ledger, req.Model)
+	meter, err := newLiveMeter(ctx, ledger, llmrouter.Gemini, req.Model)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -313,6 +348,115 @@ func (a *App) connectVoice(ctx context.Context, req VoiceStartRequest) (voice.Li
 		return nil, nil, errors.Join(err, session.Close(), meter.close(ctx))
 	}
 	return session, meter, nil
+}
+
+const maxLocalVoiceHistoryMessages = 40
+
+func (a *App) connectLocalVoice(ctx context.Context, req VoiceStartRequest) (voice.LiveSession, *liveMeter, error) {
+	target := a.ModelProfile().Planner.target()
+	if rawProvider := strings.TrimSpace(req.Provider); rawProvider != "" {
+		prov, model, err := llmrouter.ParseProvider(rawProvider)
+		if err != nil {
+			return nil, nil, err
+		}
+		if prov != "" && prov != target.Provider {
+			target = llmrouter.Target{Provider: prov, Model: model}
+		} else if model != "" {
+			target.Model = model
+		}
+	}
+	if model := strings.TrimSpace(req.Model); model != "" {
+		target.Model = model
+	}
+	if baseURL := strings.TrimSpace(req.BaseURL); baseURL != "" {
+		target.Endpoint = baseURL
+	}
+
+	ledger, err := openCampaignLedger(ctx, a.cfg.Root)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open campaign ledger: %w", err)
+	}
+
+	opened, err := llmrouter.Open(target, a.credentials, ledger, a.scrubVoiceText)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	transcriber := req.Transcriber
+	closeTranscriber := false
+	if transcriber == nil && (strings.TrimSpace(req.STTWorkerCmd) != "" || strings.TrimSpace(req.STTURL) != "") {
+		t, closeFn, err := a.NewLocalTranscriber(req.STTURL, req.STTModel, "", req.STTWorkerCmd, req.STTWorkerArgs)
+		if err != nil {
+			return nil, nil, err
+		}
+		transcriber = t
+		closeTranscriber = closeFn != nil
+	}
+
+	var histMu sync.Mutex
+	var history []llm.Message
+	turnHandler := func(turnCtx context.Context, inputText string) (voice.LocalTurnResult, error) {
+		histMu.Lock()
+		msgs := make([]llm.Message, len(history), len(history)+1)
+		copy(msgs, history)
+		userMsg := llm.Message{
+			Role:    llm.RoleUser,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: inputText}},
+		}
+		msgs = append(msgs, userMsg)
+		histMu.Unlock()
+
+		stream, err := opened.Provider.Stream(turnCtx, llm.Request{
+			Model:    opened.Target.Model,
+			System:   req.SystemInstruction,
+			Messages: msgs,
+		})
+		if err != nil {
+			return voice.LocalTurnResult{}, err
+		}
+		defer func() { _ = stream.Close() }()
+		for {
+			if _, err := stream.Next(); errors.Is(err, io.EOF) {
+				break
+			} else if err != nil {
+				return voice.LocalTurnResult{}, err
+			}
+		}
+		resp, err := stream.Response()
+		if err != nil {
+			return voice.LocalTurnResult{}, err
+		}
+		reply := strings.TrimSpace(resp.Message.Text())
+
+		histMu.Lock()
+		history = append(history, userMsg)
+		if reply != "" {
+			history = append(history, llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.TextBlock{Text: reply}},
+			})
+		}
+		if len(history) > maxLocalVoiceHistoryMessages {
+			history = history[len(history)-maxLocalVoiceHistoryMessages:]
+		}
+		histMu.Unlock()
+
+		return voice.LocalTurnResult{Text: reply}, nil
+	}
+
+	session := voice.NewLocalLiveSession(voice.LocalLiveConfig{
+		Transcriber:      transcriber,
+		TurnHandler:      turnHandler,
+		Scrubber:         a.scrubVoiceText,
+		CloseTranscriber: closeTranscriber,
+	})
+	if err := session.Connect(ctx); err != nil {
+		return nil, nil, errors.Join(err, session.Close())
+	}
+	// opened.Provider already reserves and settles against the campaign ledger
+	// with opened.Target.Provider (or runs zero-cost for local loopback servers),
+	// so no Gemini liveMeter is attached.
+	return session, nil, nil
 }
 
 // voiceCredential returns the Gemini key bound to the live endpoint's host. The
@@ -400,14 +544,46 @@ func (a *App) VoiceStatus() VoiceStatus {
 	return st
 }
 
+// NewLocalTranscriber constructs either a keyless loopback STT client or an
+// isolated speech worker subprocess, refusing configurations that name both or
+// neither.
+func (a *App) NewLocalTranscriber(loopbackURL, model, language, workerCmd string, workerArgs []string) (voice.Transcriber, func() error, error) {
+	hasWorker, hasURL := strings.TrimSpace(workerCmd) != "", strings.TrimSpace(loopbackURL) != ""
+	if hasWorker && hasURL {
+		return nil, nil, errors.New("choose one local STT backend: a loopback URL or a worker")
+	}
+	switch {
+	case hasWorker:
+		w, err := voice.NewSubprocessTranscriber(voice.SubprocessSTTConfig{
+			Command: workerCmd,
+			Args:    workerArgs,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return w, w.Close, nil
+	case hasURL:
+		l, err := voice.NewLoopbackSTT(voice.LoopbackSTTConfig{
+			BaseURL:  loopbackURL,
+			Model:    model,
+			Language: language,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return l, nil, nil
+	default:
+		return nil, nil, errors.New("local STT needs a backend: loopback_url, or --stt-worker on the CLI")
+	}
+}
+
 // TranscribeLocal transcribes PCM16LE audio locally using either a keyless
 // loopback OpenAI-compatible STT server or an isolated local speech worker.
 func (a *App) TranscribeLocal(ctx context.Context, req VoiceTranscribeRequest) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	hasWorker, hasURL := strings.TrimSpace(req.WorkerCmd) != "", strings.TrimSpace(req.LoopbackURL) != ""
-	if hasWorker && hasURL {
+	if strings.TrimSpace(req.WorkerCmd) != "" && strings.TrimSpace(req.LoopbackURL) != "" {
 		return "", errors.New("choose one local STT backend: a loopback URL or a worker")
 	}
 	if base64.StdEncoding.DecodedLen(len(req.PCMBase64)) > voice.MaxPCMBytes+2 {
@@ -425,30 +601,12 @@ func (a *App) TranscribeLocal(ctx context.Context, req VoiceTranscribeRequest) (
 		return "", err
 	}
 
-	var transcriber voice.Transcriber
-	switch {
-	case hasWorker:
-		w, err := voice.NewSubprocessTranscriber(voice.SubprocessSTTConfig{
-			Command: req.WorkerCmd,
-			Args:    req.WorkerArgs,
-		})
-		if err != nil {
-			return "", err
-		}
-		defer w.Close()
-		transcriber = w
-	case hasURL:
-		l, err := voice.NewLoopbackSTT(voice.LoopbackSTTConfig{
-			BaseURL:  req.LoopbackURL,
-			Model:    req.Model,
-			Language: req.Language,
-		})
-		if err != nil {
-			return "", err
-		}
-		transcriber = l
-	default:
-		return "", errors.New("local STT needs a backend: loopback_url, or --stt-worker on the CLI")
+	transcriber, closeFn, err := a.NewLocalTranscriber(req.LoopbackURL, req.Model, req.Language, req.WorkerCmd, req.WorkerArgs)
+	if err != nil {
+		return "", err
+	}
+	if closeFn != nil {
+		defer closeFn()
 	}
 
 	text, err := transcriber.Transcribe(ctx, pcm, rate)

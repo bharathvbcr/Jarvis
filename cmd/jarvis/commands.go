@@ -369,8 +369,12 @@ type logsFlags struct {
 type voiceFlags struct {
 	rootFlags
 	mode         string
+	stream       bool
+	liveProvider string
 	liveEndpoint string
 	liveModel    string
+	provider     string
+	baseURL      string
 	resumeHandle string
 	sttURL       string
 	sttModel     string
@@ -788,9 +792,13 @@ var commandRegistry = []*commandSpec{
 		flags: func(fs *flag.FlagSet) any {
 			o := &voiceFlags{}
 			addRootFlag(fs, &o.rootFlags)
-			fs.StringVar(&o.mode, "mode", "stt", "voice mode: stt (local transcription) or live (streams the audio to Gemini; prints transcripts, plays nothing)")
+			fs.StringVar(&o.mode, "mode", "stt", "voice mode: stt (local transcription) or live (streams audio to Gemini Live or local VAD+STT+llmrouter; prints transcripts, plays nothing)")
+			fs.BoolVar(&o.stream, "stream", false, "in stt mode, segment continuous PCM16LE audio locally with EnergyVAD and emit one JSON transcript per utterance")
+			fs.StringVar(&o.liveProvider, "live-provider", "", "live voice provider: gemini (default) or local")
 			fs.StringVar(&o.liveEndpoint, "live-endpoint", "", "Gemini Live WebSocket URL: Google's Live host over wss, or a literal loopback address")
-			fs.StringVar(&o.liveModel, "live-model", "", "Gemini Live model name")
+			fs.StringVar(&o.liveModel, "live-model", "", "live model name (Gemini Live model, or llmrouter model for --live-provider local)")
+			fs.StringVar(&o.provider, "provider", "", "llmrouter provider for --live-provider local (e.g. ollama, anthropic, openai, local)")
+			fs.StringVar(&o.baseURL, "base-url", "", "llmrouter endpoint override for --live-provider local")
 			fs.StringVar(&o.resumeHandle, "resume-handle", "", "Gemini Live session resumption handle")
 			fs.StringVar(&o.sttURL, "stt-url", "", "keyless loopback OpenAI-compatible STT URL (127.0.0.1 or ::1 only)")
 			fs.StringVar(&o.sttModel, "stt-model", "whisper-1", "STT model name for loopback server")
