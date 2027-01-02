@@ -714,14 +714,21 @@ func (b brokerInputInjector) binding(target InsertTarget) (tenantBinding, error)
 	if err != nil {
 		return tenantBinding{}, err
 	}
+	if err := b.validateBinding(binding, target); err != nil {
+		return tenantBinding{}, err
+	}
+	return binding, nil
+}
+
+func (b brokerInputInjector) validateBinding(binding tenantBinding, target InsertTarget) error {
 	bound, ok := parameterByName(binding.Profile.Parameters, b.param.Name)
 	if b.app.inputsCatalogOf(binding.Profile) != b.application || !ok || bound != b.param {
-		return tenantBinding{}, fmt.Errorf("desktop profile %q does not draw on inputs application %q", target.Tenant, b.application)
+		return fmt.Errorf("desktop profile %q does not draw on inputs application %q", binding.Profile.Tenant, b.application)
 	}
 	selector := workflow.Selector{Role: target.Role, Name: target.Name, Identifier: target.Identifier}
 	if !binding.Policy.AllowsStepKind("set_value") || !binding.Policy.AllowsEffect("read") ||
 		!binding.Policy.AllowsEditable(selector) || !profileAllowsReadLadder(binding.Profile, selector) {
-		return tenantBinding{}, errors.New("target control is not a reviewed editable field")
+		return errors.New("target control is not a reviewed editable field")
 	}
 	// A capture masks only the policy's sensitive targets. Any other field would
 	// show the value to the next observation.
@@ -729,9 +736,9 @@ func (b brokerInputInjector) binding(target InsertTarget) (tenantBinding, error)
 		return (s.Role != "" || s.Name != "" || s.Identifier != "") && (s.Role == "" || s.Role == target.Role) &&
 			(s.Name == "" || s.Name == target.Name) && (s.Identifier == "" || s.Identifier == target.Identifier)
 	}) {
-		return tenantBinding{}, errors.New("target control is not in the policy's sensitive_targets, so a capture would show the value")
+		return errors.New("target control is not in the policy's sensitive_targets, so a capture would show the value")
 	}
-	return binding, nil
+	return nil
 }
 
 // inputsCatalogOf names the inputs application a desktop profile's parameters

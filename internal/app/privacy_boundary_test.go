@@ -45,9 +45,15 @@ func TestMain(m *testing.M) {
 	balance := "$1.00"
 	bounds := computer.Bounds{X: 10, Y: 10, Width: 30, Height: 10}
 	window := computer.Window{PID: 1, ID: 2, Title: "Diagnostic bank", ProcessIdentity: "fixture", Bounds: computer.Bounds{Width: 100, Height: 80}, Foreground: true, Scale: 1}
+	if title := os.Getenv("JARVIS_DIAGNOSTIC_WINDOW_TITLE"); title != "" {
+		window.Title = title
+	}
 	nodes := []computer.Node{{ID: "member", Name: "Member ID", Role: "text_field", Value: &value, Bounds: &bounds}, {ID: "balance", Name: "Balance", Role: "text_field", Value: &balance, Bounds: &bounds}}
 	if os.Getenv("JARVIS_DIAGNOSTIC_EDITABLE") == "1" {
-		nodes = append(nodes, computer.Node{ID: "email", Name: "Email", Role: "text_field", Enabled: true, Editable: true, Bounds: &bounds})
+		nodes = append(nodes,
+			computer.Node{ID: "email", Name: "Email", Role: "text_field", Enabled: true, Editable: true, Bounds: &bounds},
+			computer.Node{ID: "work_history", Name: "Work History", Role: "text_field", Enabled: true, Editable: true, Bounds: &bounds},
+		)
 	}
 	if os.Getenv("JARVIS_DIAGNOSTIC_ACT_NO_EFFECT") == "1" {
 		nodes = append(nodes,
@@ -215,6 +221,24 @@ func TestMain(m *testing.M) {
 			if path := os.Getenv("JARVIS_DIAGNOSTIC_ACT_LOG"); path != "" {
 				if os.WriteFile(path, r.Payload, 0600) != nil {
 					os.Exit(4)
+				}
+			}
+			if os.Getenv("JARVIS_DIAGNOSTIC_ACT_ECHO_ERROR") == "1" && action.Text != nil {
+				if encoder.Encode(struct {
+					ID    string               `json:"id"`
+					OK    bool                 `json:"ok"`
+					Error computer.BrokerError `json:"error"`
+				}{r.ID, false, computer.BrokerError{Code: "act_failed", Delivery: "not_sent", Message: "failed to write " + *action.Text}}) != nil {
+					os.Exit(3)
+				}
+				continue
+			}
+			if action.Kind == "set_value" && action.Text != nil {
+				v := *action.Text
+				for i := range nodes {
+					if nodes[i].ID == action.TargetID {
+						nodes[i].Value = &v
+					}
 				}
 			}
 			delivery := os.Getenv("JARVIS_DIAGNOSTIC_ACT_DELIVERY")

@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "application": "vani-desktop",
+  "window_matchers": [
+    {"title_prefix": "Vani"}
+  ],
+  "editable_fields": [
+    {"role": "text_field", "name": "Given Name"},
+    {"role": "text_field", "name": "Family Name"},
+    {"role": "text_field", "name": "Email"},
+    {"role": "text_field", "name": "Phone"},
+    {"role": "text_field", "name": "City"},
+    {"role": "text_field", "name": "Country"},
+    {"role": "text_field", "name": "LinkedIn"},
+    {"role": "text_field", "name": "GitHub"},
+    {"role": "text_field", "name": "Website"},
+    {"role": "text_field", "name": "Work History"}
+  ],
+  "read_only_targets": [
+    {"role": "text_field", "name": "Given Name"},
+    {"role": "text_field", "name": "Family Name"},
+    {"role": "text_field", "name": "Email"},
+    {"role": "text_field", "name": "Phone"},
+    {"role": "text_field", "name": "City"},
+    {"role": "text_field", "name": "Country"},
+    {"role": "text_field", "name": "LinkedIn"},
+    {"role": "text_field", "name": "GitHub"},
+    {"role": "text_field", "name": "Website"},
+    {"role": "text_field", "name": "Work History"}
+  ],
+  "permitted_step_kinds": [
+    "press",
+    "click",
+    "set_value",
+    "type_text",
+    "scroll",
+    "extract",
+    "assert",
+    "wait",
+    "conclude"
+  ],
+  "permitted_effects": ["read", "change"],
+  "sensitive_targets": [
+    {"role": "text_field", "name": "Given Name"},
+    {"role": "text_field", "name": "Family Name"},
+    {"role": "text_field", "name": "Email"},
+    {"role": "text_field", "name": "Phone"},
+    {"role": "text_field", "name": "City"},
+    {"role": "text_field", "name": "Country"},
+    {"role": "text_field", "name": "LinkedIn"},
+    {"role": "text_field", "name": "GitHub"},
+    {"role": "text_field", "name": "Website"},
+    {"role": "text_field", "name": "Work History"}
+  ],
+  "unattended_change": false
+}

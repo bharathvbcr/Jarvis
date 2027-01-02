@@ -73,13 +73,14 @@ type SessionModeRequest struct {
 //   - voice: send Prompt or audio to the live voice model;
 //   - barge_in: silence the spoken answer in progress.
 type SessionStepRequest struct {
-	SessionID string                `json:"session_id"`
-	Kind      string                `json:"kind"`
-	Epoch     uint64                `json:"epoch,omitempty"`
-	ActionID  string                `json:"action_id,omitempty"`
-	Step      *discoveryStepArgs    `json:"step,omitempty"`
-	Overlay   *discoveryOverlayArgs `json:"overlay,omitempty"`
-	Prompt    string                `json:"prompt,omitempty"`
+	SessionID   string                  `json:"session_id"`
+	Kind        string                  `json:"kind"`
+	Epoch       uint64                  `json:"epoch,omitempty"`
+	ActionID    string                  `json:"action_id,omitempty"`
+	Step        *discoveryStepArgs      `json:"step,omitempty"`
+	InsertInput *SessionInsertInputArgs `json:"insert_input,omitempty"`
+	Overlay     *discoveryOverlayArgs   `json:"overlay,omitempty"`
+	Prompt      string                  `json:"prompt,omitempty"`
 	// AudioPCM16B64 is mono PCM16LE at SampleRateHz (default 16000).
 	AudioPCM16B64 string `json:"audio_pcm16_base64,omitempty"`
 	SampleRateHz  int    `json:"sample_rate_hz,omitempty"`
@@ -140,9 +141,10 @@ type SessionStepResult struct {
 }
 
 type sessionWork struct {
-	kind string
-	run  func(context.Context) (string, error)
-	done chan struct{}
+	kind   string
+	run    func(context.Context) (string, error)
+	done   chan struct{}
+	paused chan struct{}
 }
 
 type interactiveSession struct {
@@ -155,7 +157,11 @@ type interactiveSession struct {
 
 	// Only the worker goroutine uses these after the session is ready.
 	desktop *appSession
+	browser *PolicyGatedBrowserBridge
 	exec    *discoveryExecutor
+
+	watchMu sync.Mutex
+	watched []string
 
 	mu         sync.Mutex
 	mode       computer.SessionMode
@@ -169,6 +175,7 @@ type interactiveSession struct {
 	pending    []PlannedAction
 	dropped    int
 	dispatched int
+	insertSeq  uint64
 	record     func(computer.Record) error
 	clean      func(string) string
 
@@ -219,7 +226,17 @@ func (a *App) OpenSession(ctx context.Context, req SessionOpenRequest) (SessionS
 	if err != nil {
 		return SessionStepResult{}, err
 	}
-	if req.PID == 0 && binding.Profile.Application != BankApplication {
+	a.mu.Lock()
+	browserAdapter := a.browserAdapter
+	a.mu.Unlock()
+	var bridge *PolicyGatedBrowserBridge
+	if len(binding.Policy.AllowedOrigins) > 0 && browserAdapter != nil {
+		bridge, err = NewPolicyGatedBrowserBridge(binding.Policy, browserAdapter)
+		if err != nil {
+			return SessionStepResult{}, err
+		}
+	}
+	if req.PID == 0 && binding.Profile.Application != BankApplication && bridge == nil {
 		return SessionStepResult{}, errPIDRequired(binding.Profile.Application)
 	}
 	params, err := sensitiveInputs(binding.Profile, req.Inputs)
@@ -237,7 +254,7 @@ func (a *App) OpenSession(ctx context.Context, req SessionOpenRequest) (SessionS
 	e.mu.Unlock()
 	s := &interactiveSession{
 		app: a, entry: e, id: e.view.RunID, actor: "human", byAgent: a.fromAgent(ctx),
-		work: make(chan sessionWork, 1), mode: mode, epoch: 1, busy: "open",
+		work: make(chan sessionWork, 1), browser: bridge, mode: mode, epoch: 1, busy: "open",
 		record: func(computer.Record) error { return nil }, clean: a.scrubVoiceText,
 		liveProvider: live,
 	}
@@ -305,6 +322,9 @@ func (a *App) StepSession(ctx context.Context, req SessionStepRequest) (SessionS
 	switch kind {
 	case "observe":
 		return s.do(ctx, kind, req.Epoch, nil, func(ctx context.Context) (string, error) {
+			if s.exec.desktop == nil {
+				return "", errors.New("desktop broker is not attached to this browser session")
+			}
 			o, err := s.exec.observe(ctx)
 			return o.ID, err
 		})
@@ -312,7 +332,20 @@ func (a *App) StepSession(ctx context.Context, req SessionStepRequest) (SessionS
 		if req.Step == nil {
 			return SessionStepResult{}, errors.New("plan needs step")
 		}
-		return s.do(ctx, kind, req.Epoch, nil, func(ctx context.Context) (string, error) { return s.plan(ctx, *req.Step) })
+		return s.do(ctx, kind, req.Epoch, nil, func(ctx context.Context) (string, error) {
+			if s.exec.desktop == nil {
+				return "", errors.New("desktop broker is not attached to this browser session")
+			}
+			return s.plan(ctx, *req.Step)
+		})
+	case "insert_input":
+		if req.InsertInput == nil {
+			return SessionStepResult{}, errors.New("insert_input needs insert_input")
+		}
+		args := *req.InsertInput
+		return s.doWithPause(ctx, kind, req.Epoch, nil, func(ctx context.Context, paused chan<- struct{}) (string, error) {
+			return s.insertInput(ctx, args, paused)
+		})
 	case "guide":
 		if req.Overlay == nil {
 			return SessionStepResult{}, errors.New("guide needs overlay")
@@ -384,7 +417,21 @@ func (a *App) session(id string) (*interactiveSession, error) {
 // do gives one piece of work to the session's worker and waits briefly for it.
 // prepare runs under the lock once the step is admitted.
 func (s *interactiveSession) do(ctx context.Context, kind string, epoch uint64, prepare func(), run func(context.Context) (string, error)) (SessionStepResult, error) {
-	w := sessionWork{kind: kind, run: run, done: make(chan struct{})}
+	return s.doWithPause(ctx, kind, epoch, prepare, func(ctx context.Context, _ chan<- struct{}) (string, error) {
+		return run(ctx)
+	})
+}
+
+func (s *interactiveSession) doWithPause(ctx context.Context, kind string, epoch uint64, prepare func(), run func(context.Context, chan<- struct{}) (string, error)) (SessionStepResult, error) {
+	paused := make(chan struct{})
+	w := sessionWork{
+		kind:   kind,
+		done:   make(chan struct{}),
+		paused: paused,
+		run: func(runCtx context.Context) (string, error) {
+			return run(runCtx, paused)
+		},
+	}
 	s.mu.Lock()
 	if err := s.admitLocked(epoch); err != nil {
 		s.mu.Unlock()
@@ -402,7 +449,7 @@ func (s *interactiveSession) do(ctx context.Context, kind string, epoch uint64, 
 	}
 	s.mu.Unlock()
 	s.work <- w // never blocks: busy admits one piece of work at a time
-	return s.await(ctx, w.done, cursor), nil
+	return s.awaitOrPause(ctx, w.done, paused, cursor), nil
 }
 
 func (s *interactiveSession) admitLocked(epoch uint64) error {
@@ -416,10 +463,15 @@ func (s *interactiveSession) admitLocked(epoch uint64) error {
 }
 
 func (s *interactiveSession) await(ctx context.Context, done <-chan struct{}, cursor uint64) SessionStepResult {
+	return s.awaitOrPause(ctx, done, nil, cursor)
+}
+
+func (s *interactiveSession) awaitOrPause(ctx context.Context, done, paused <-chan struct{}, cursor uint64) SessionStepResult {
 	timer := time.NewTimer(sessionReplyWait)
 	defer timer.Stop()
 	select {
 	case <-done:
+	case <-paused:
 	case <-s.entry.done:
 	case <-ctx.Done():
 	case <-timer.C:
@@ -506,10 +558,10 @@ func (s *interactiveSession) serve(ctx context.Context, req SessionOpenRequest, 
 		targets: map[string]workflow.Selector{}, session: computer.Session{RunID: s.id},
 	}
 	s.exec.privacy = bankPrivacy(binding.Policy, req.Inputs)
-	// The watched values are the session's inputs, which attach does not change.
-	// It does replace exec.privacy, and requests scrub on other goroutines.
-	watched := s.exec.privacy.Watched
-	s.exec.clean = func(text string) string { return redactWatched(scrubber.Clean(text), watched) }
+	s.watchMu.Lock()
+	s.watched = slices.Clone(s.exec.privacy.Watched)
+	s.watchMu.Unlock()
+	s.exec.clean = func(text string) string { return redactWatched(scrubber.Clean(text), s.watchedSnapshot()) }
 	recorder.setScrubber(s.exec.clean)
 	s.mu.Lock()
 	s.record, s.clean = s.exec.record, s.exec.clean
@@ -579,6 +631,23 @@ func (s *interactiveSession) dispatches() int {
 // earlier attachment started, which this one goes on using.
 func (s *interactiveSession) attach(ctx context.Context, mode computer.SessionMode, pid uint32, bank *ownedBank) error {
 	b, e := s.exec.binding, s.entry
+	if pid == 0 && s.browser != nil {
+		privacy := bankPrivacy(b.Policy, s.exec.inputs)
+		privacy.Watched = mergeWatched(privacy.Watched, s.watchedSnapshot())
+		s.mu.Lock()
+		epoch := s.epoch
+		s.mu.Unlock()
+		s.exec.mu.Lock()
+		s.exec.desktop, s.exec.privacy, s.exec.mode = nil, privacy, mode
+		s.exec.session.Epoch = epoch
+		s.exec.last = nil
+		s.exec.mu.Unlock()
+		e.mu.Lock()
+		e.privacy, e.view.Mode, e.view.Observation = privacy, mode, nil
+		e.session.Epoch = epoch
+		e.mu.Unlock()
+		return nil
+	}
 	as, err := s.app.openAppSession(ctx, appSessionOptions{
 		RunID: s.id, Application: b.Profile.Application, Tenant: b.Profile.Tenant, PID: pid, Mode: mode, BankDirName: s.id,
 		ReadOnlyTargets: b.Profile.ReadOnlyTargets, WindowMatcher: b.Profile.windowMatcher(), Sandbox: b.Policy.CompileSandboxManifest(),
@@ -599,6 +668,7 @@ func (s *interactiveSession) attach(ctx context.Context, mode computer.SessionMo
 	}
 	s.desktop = as
 	privacy := capture.Scope(bankPrivacy(b.Policy, s.exec.inputs), as.session)
+	privacy.Watched = mergeWatched(privacy.Watched, s.watchedSnapshot())
 	s.exec.mu.Lock()
 	s.exec.desktop, s.exec.session, s.exec.privacy, s.exec.mode = as.client, as.session, privacy, mode
 	s.exec.last = nil
@@ -612,6 +682,9 @@ func (s *interactiveSession) attach(ctx context.Context, mode computer.SessionMo
 }
 
 func (s *interactiveSession) reattach(ctx context.Context, mode computer.SessionMode) error {
+	if s.desktop == nil && s.browser != nil {
+		return s.attach(ctx, mode, 0, nil)
+	}
 	old := s.desktop
 	pid, bank := s.exec.session.EffectiveSurface().PID, old.bank
 	s.desktop, old.bank = nil, nil
