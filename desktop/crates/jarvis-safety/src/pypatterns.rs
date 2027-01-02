@@ -42,6 +42,25 @@ pub const WINDOWS_DENY_TEXT: &str = r###"(?ix)(?:(?:^|[;&|({'\r\n"]|\$(?:\{[^\r\
         )
       | =\s*+(?:invoke-expression|iex)(?=[\s(])"###;
 
+/// Windows Defender registry, WMI, and service tampering confirmation pattern (`(?ix)`).
+///
+/// Matches all seven Defender tampering paths:
+/// - `reg add ... Windows Defender`
+/// - `Set-ItemProperty ... Windows Defender`
+/// - `New-ItemProperty ... Windows Defender`
+/// - `MSFT_MpPreference` (WMI/CIM Defender preference tampering)
+/// - `sc stop WinDefend` / `sc config WinDefend`
+/// - `Stop-Service WinDefend` / `Set-Service WinDefend`
+/// - `net stop WinDefend`
+pub const WINDOWS_ASK_TEXT: &str = r###"(?ix)(?:
+    \breg(?:\.exe)?\s++add\b[^;&|\r\n]*?windows\s++defender\b
+  | \b(?:set|new)-itemproperty\b[^;&|\r\n]*?windows\s++defender\b
+  | \bmsft_mppreference\b
+  | \bsc(?:\.exe)?\s++(?:stop|config)\b[^;&|\r\n]*?\bwindefend\b
+  | \b(?:stop|set)-service\b[^;&|\r\n]*?\bwindefend\b
+  | \bnet1?(?:\.exe)?\s++stop\b[^;&|\r\n]*?\bwindefend\b
+)"###;
+
 /// Windows start-anywhere deny pattern (`(?ix)`).
 pub const WINDOWS_DENY_TEXT_ANYWHERE: &str = r###"(?ix)(?:^|[;&|({'\r\n"]|(?:(?:\b(?:cmd|powershell|pwsh)(?:\.exe)?|%comspec%|\$env:comspec\b|\$\{env:comspec\})"?(?:(?:[\s'",@(]*+(?:-(?:ep|ex\w*+|w\w*+|v\w*+|o\w*+|if|inp\w*+|psc\w*+|config\w*+|custom\w*+|settings\w*+)\s++(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s;&|()<>"']*+)|[/-](?!(?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher|remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|format|sc|reg|vssadmin|wmic|clear-content|clear-item|clc|cli|set-content)(?:\.exe|\.com)?\b)[\w:]++))++\s*+|(?:[\s'",@(]*+[/-][\w:]++)++\s++|\s++))|\b(?:start-process|saps|start)(?:\s++-f\w*+)?\s++['"]?)\s*+
         @?(?:(?:[a-z]:|\$env:\w++|\$\{env:\w++\})?[^\s;&|(){}<>'":]*[\\/])?

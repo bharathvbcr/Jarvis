@@ -251,6 +251,109 @@ func ReadbackCrop(ctx context.Context, req ReadbackCropRequest) (ReadbackCropRes
 	}, nil
 }
 
+// OpenSession creates a stateful safety session inside the jarvis-safety Rust
+// crate for the given platform and mode.
+func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
+	resp, err := call(ctx, requestEnvelope{
+		Op:       "session_open",
+		Platform: cfg.Platform,
+		Mode:     cfg.Mode,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Kind != "session_open" || resp.SessionID == 0 {
+		return nil, fmt.Errorf("jarvis.safety: unexpected session_open response (kind=%q, id=%d)", resp.Kind, resp.SessionID)
+	}
+	return &Session{id: resp.SessionID}, nil
+}
+
+// RuleCheck evaluates action against this session's Rules inside Rust without
+// mutating held-modifier state. Fails closed with VerdictDeny on any error or
+// if the session is closed.
+func (s *Session) RuleCheck(ctx context.Context, action Action) (RuleDecision, error) {
+	if s == nil {
+		return RuleDecision{Verdict: VerdictDeny, Reason: ErrSessionClosed.Error()}, ErrSessionClosed
+	}
+	s.mu.Lock()
+	closed := s.closed
+	id := s.id
+	s.mu.Unlock()
+	if closed || id == 0 {
+		return RuleDecision{Verdict: VerdictDeny, Reason: ErrSessionClosed.Error()}, ErrSessionClosed
+	}
+	resp, err := call(ctx, requestEnvelope{
+		Op:        "session_rule_check",
+		SessionID: &id,
+		Action:    &action,
+	})
+	if err != nil {
+		return RuleDecision{Verdict: VerdictDeny, Reason: err.Error()}, err
+	}
+	if resp.Kind != "session_rule_check" || resp.Decision == nil {
+		err := fmt.Errorf("jarvis.safety: response kind %q carries no rule decision", resp.Kind)
+		return RuleDecision{Verdict: VerdictDeny, Reason: err.Error()}, err
+	}
+	return *resp.Decision, nil
+}
+
+// NoteRan records that an allowed action executed so Rust updates the session's
+// held-modifier set, returning the updated sorted held keys.
+func (s *Session) NoteRan(ctx context.Context, action Action) ([]string, error) {
+	if s == nil {
+		return nil, ErrSessionClosed
+	}
+	s.mu.Lock()
+	closed := s.closed
+	id := s.id
+	s.mu.Unlock()
+	if closed || id == 0 {
+		return nil, ErrSessionClosed
+	}
+	resp, err := call(ctx, requestEnvelope{
+		Op:        "session_note_ran",
+		SessionID: &id,
+		Action:    &action,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Kind != "session_note_ran" {
+		return nil, fmt.Errorf("jarvis.safety: unexpected response kind %q", resp.Kind)
+	}
+	return resp.Held, nil
+}
+
+// Close releases the stateful session inside Rust. Subsequent calls to Close
+// are no-ops; subsequent calls to RuleCheck fail closed with ErrSessionClosed.
+func (s *Session) Close(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	id := s.id
+	s.mu.Unlock()
+	if id == 0 {
+		return nil
+	}
+	resp, err := call(ctx, requestEnvelope{
+		Op:        "session_close",
+		SessionID: &id,
+	})
+	if err != nil {
+		return err
+	}
+	if resp.Kind != "session_close" {
+		return fmt.Errorf("jarvis.safety: unexpected response kind %q", resp.Kind)
+	}
+	return nil
+}
+
 // SelfTest exercises the jarvis.safety Gusset component opcode end-to-end:
 // fail-closed deny scanning, grapheme chunking, pre-encode privacy planning
 // and pixel blackout, and non-panicking readback error handling.

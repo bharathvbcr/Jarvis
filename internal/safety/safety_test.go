@@ -39,3 +39,39 @@ func TestByteArrayJSONRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionEnvelopeJSONRoundTrip(t *testing.T) {
+	id := uint64(42)
+	action := Action{
+		Kind:        "key",
+		Key:         "delete",
+		Modifiers:   []string{"shift"},
+		TextFocused: false,
+	}
+	raw, err := json.Marshal(requestEnvelope{
+		Op:        "session_rule_check",
+		SessionID: &id,
+		Action:    &action,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["op"] != "session_rule_check" {
+		t.Fatalf("op = %v, want session_rule_check", decoded["op"])
+	}
+	if decoded["session_id"] != float64(42) {
+		t.Fatalf("session_id = %v, want 42", decoded["session_id"])
+	}
+
+	var resp responseEnvelope
+	if err := json.Unmarshal([]byte(`{"kind":"session_rule_check","decision":{"verdict":"confirm","rule":"destructive_chord","reason":"Cmd+Q"}}`), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Kind != "session_rule_check" || resp.Decision == nil || resp.Decision.Verdict != VerdictConfirm {
+		t.Fatalf("unexpected decoded response: %+v", resp)
+	}
+}

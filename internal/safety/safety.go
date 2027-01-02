@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // ComponentNamespace is the Gusset component namespace registered for
@@ -30,6 +31,10 @@ var ErrNotLinked = errors.New("jarvis.safety: engine is not linked into this bui
 
 // ErrDenied is returned when a pre-dispatch safety scan denies an input.
 var ErrDenied = errors.New("jarvis.safety: input denied by hard-deny rule")
+
+// ErrSessionClosed is returned when a caller invokes RuleCheck or NoteRan on a
+// closed or nil Session handle.
+var ErrSessionClosed = errors.New("jarvis.safety: session is closed")
 
 // ComponentOpcode returns the deterministic nonzero 32-bit FNV-1a opcode for
 // a component namespace, matching the Rust crate's
@@ -178,6 +183,81 @@ type ReadbackCropResponse struct {
 	Data   ByteArray `json:"data"`
 }
 
+// Platform identifies the desktop OS shortcut table for a safety session.
+type Platform string
+
+const (
+	PlatformMac     Platform = "mac"
+	PlatformWindows Platform = "windows"
+	PlatformLinux   Platform = "linux"
+)
+
+// Mode controls whether confirm-level rules prompt or auto-allow.
+// Hard-deny rules (shell/Windows deny and Jarvis self-invocation) are always
+// enforced in every mode.
+type Mode string
+
+const (
+	ModeConfirm Mode = "confirm"
+	ModeAuto    Mode = "auto"
+)
+
+// Verdict is the policy outcome of a session RuleCheck call.
+type Verdict string
+
+const (
+	VerdictAllow   Verdict = "allow"
+	VerdictConfirm Verdict = "confirm"
+	VerdictDeny    Verdict = "deny"
+)
+
+// RuleDecision is the structured policy decision returned by Session.RuleCheck.
+type RuleDecision struct {
+	Verdict Verdict `json:"verdict"`
+	Reason  string  `json:"reason,omitempty"`
+	Rule    string  `json:"rule,omitempty"`
+}
+
+// SessionConfig configures a stateful Rust safety session.
+type SessionConfig struct {
+	Platform Platform `json:"platform"`
+	Mode     Mode     `json:"mode,omitempty"`
+}
+
+// Action describes a desktop or shell action evaluated by Session.RuleCheck
+// and recorded by Session.NoteRan.
+type Action struct {
+	Kind        string   `json:"kind"` // "type", "key", "hold", "release", "release_all", "menu", "click", "shell"
+	Text        string   `json:"text,omitempty"`
+	Key         string   `json:"key,omitempty"`
+	Modifiers   []string `json:"modifiers,omitempty"`
+	TextFocused bool     `json:"text_focused,omitempty"`
+	Label       string   `json:"label,omitempty"`
+	Path        []string `json:"path,omitempty"`
+	Button      string   `json:"button,omitempty"`
+	Role        string   `json:"role,omitempty"`
+	Command     string   `json:"command,omitempty"`
+}
+
+// Session is a handle to a stateful per-session Rules instance hosted inside
+// the jarvis-safety Rust crate. It retains platform, mode, and held-modifier
+// state across pooled Gusset worker calls until Close is called.
+type Session struct {
+	mu     sync.Mutex
+	id     uint64
+	closed bool
+}
+
+// ID returns the Rust session identifier (0 if nil).
+func (s *Session) ID() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.id
+}
+
 // requestEnvelope matches jarvis_safety::protocol::SafetyRequest. Text, Hide
 // and Keep are pointers so that an empty value is sent and only an operation
 // that does not use the field leaves it out.
@@ -201,21 +281,29 @@ type requestEnvelope struct {
 	RowPitch             int           `json:"row_pitch,omitempty"`
 	Origin               *[2]float64   `json:"origin,omitempty"`
 	Src                  ByteArray     `json:"src,omitempty"`
+	Platform             Platform      `json:"platform,omitempty"`
+	Mode                 Mode          `json:"mode,omitempty"`
+	SessionID            *uint64       `json:"session_id,omitempty"`
+	Action               *Action       `json:"action,omitempty"`
 }
 
 // responseEnvelope matches jarvis_safety::protocol::SafetyResponse. Denied is
 // a pointer: a deny_scan answer without it is an error, not an "allowed".
 type responseEnvelope struct {
-	Kind      string       `json:"kind"`
-	Denied    *bool        `json:"denied,omitempty"`
-	Reason    string       `json:"reason,omitempty"`
-	Chunks    []string     `json:"chunks,omitempty"`
-	Plan      *CapturePlan `json:"plan,omitempty"`
-	HideRects [][4]float64 `json:"hide_rects,omitempty"`
-	Pixels    ByteArray    `json:"pixels,omitempty"`
-	Width     uint32       `json:"width,omitempty"`
-	Height    uint32       `json:"height,omitempty"`
-	Data      ByteArray    `json:"data,omitempty"`
+	Kind      string        `json:"kind"`
+	Denied    *bool         `json:"denied,omitempty"`
+	Reason    string        `json:"reason,omitempty"`
+	Chunks    []string      `json:"chunks,omitempty"`
+	Plan      *CapturePlan  `json:"plan,omitempty"`
+	HideRects [][4]float64  `json:"hide_rects,omitempty"`
+	Pixels    ByteArray     `json:"pixels,omitempty"`
+	Width     uint32        `json:"width,omitempty"`
+	Height    uint32        `json:"height,omitempty"`
+	Data      ByteArray     `json:"data,omitempty"`
+	SessionID uint64        `json:"session_id,omitempty"`
+	Decision  *RuleDecision `json:"decision,omitempty"`
+	Held      []string      `json:"held,omitempty"`
+	Closed    *bool         `json:"closed,omitempty"`
 }
 
 func formatDenyError(reason string) error {
