@@ -3,11 +3,13 @@ package memory
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -37,11 +39,12 @@ type SelectorStat struct {
 
 // UIPathSummary summarizes a recurring redacted structural UI control path.
 type UIPathSummary struct {
-	Role        string `json:"role"`
-	Name        string `json:"name"`
-	Identifier  string `json:"identifier,omitempty"`
-	UIPath      string `json:"ui_path"`
-	Occurrences int64  `json:"occurrences"`
+	Role        string   `json:"role"`
+	Name        string   `json:"name"`
+	Identifier  string   `json:"identifier,omitempty"`
+	UIPath      string   `json:"ui_path"`
+	NativePath  []uint32 `json:"native_path,omitempty"`
+	Occurrences int64    `json:"occurrences"`
 }
 
 // QueryOptions scopes a ranked memory query for discovery, assist, or operators.
@@ -85,6 +88,7 @@ type SelectorFilter struct {
 	Application string `json:"application,omitempty"`
 	Tenant      string `json:"tenant,omitempty"`
 	Target      string `json:"target,omitempty"`
+	Query       string `json:"query,omitempty"`
 	Limit       int    `json:"limit,omitempty"`
 }
 
@@ -159,6 +163,7 @@ func (s *Store) QueryContext(ctx context.Context, opts QueryOptions) (ContextRes
 	selectors, err := s.ListSelectors(ctx, SelectorFilter{
 		Application: opts.Application,
 		Tenant:      opts.Tenant,
+		Query:       opts.Query,
 		Limit:       maxSelectors,
 	})
 	if err != nil {
@@ -166,7 +171,7 @@ func (s *Store) QueryContext(ctx context.Context, opts QueryOptions) (ContextRes
 	}
 	res.Selectors = selectors
 
-	paths, err := s.queryUIPaths(ctx, opts.Application, opts.Tenant, maxPaths)
+	paths, err := s.queryUIPaths(ctx, opts.Application, opts.Tenant, opts.Query, maxPaths)
 	if err != nil {
 		return res, err
 	}
@@ -176,10 +181,10 @@ func (s *Store) QueryContext(ctx context.Context, opts QueryOptions) (ContextRes
 
 var ftsTokenRe = regexp.MustCompile(`[A-Za-z0-9_]+`)
 
-func buildFTSQuery(raw string) string {
+func extractQueryTokens(raw string) []string {
 	tokens := ftsTokenRe.FindAllString(strings.ToLower(raw), 12)
 	if len(tokens) == 0 {
-		return ""
+		return nil
 	}
 	seen := make(map[string]bool, len(tokens))
 	parts := make([]string, 0, len(tokens))
@@ -188,7 +193,19 @@ func buildFTSQuery(raw string) string {
 			continue
 		}
 		seen[tok] = true
-		parts = append(parts, `"`+tok+`"`)
+		parts = append(parts, tok)
+	}
+	return parts
+}
+
+func buildFTSQuery(raw string) string {
+	tokens := extractQueryTokens(raw)
+	if len(tokens) == 0 {
+		return ""
+	}
+	parts := make([]string, len(tokens))
+	for i, tok := range tokens {
+		parts[i] = `"` + tok + `"`
 	}
 	return strings.Join(parts, " OR ")
 }
@@ -298,10 +315,54 @@ func scanQuirks(rows *sql.Rows) ([]QuirkRecord, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) queryUIPaths(ctx context.Context, application, tenant string, limit int) ([]UIPathSummary, error) {
+func (s *Store) queryUIPaths(ctx context.Context, application, tenant, query string, limit int) ([]UIPathSummary, error) {
+	ftsExpr := buildFTSQuery(query)
+	if ftsExpr != "" {
+		var where []string
+		var args []any
+		where = append(where, `ui_nodes_fts MATCH ?`, `n.interactive = 1`, `n.ui_path != ''`)
+		args = append(args, ftsExpr)
+		if application != "" {
+			where = append(where, `n.application = ?`)
+			args = append(args, application)
+		}
+		if tenant != "" {
+			where = append(where, `n.tenant = ?`)
+			args = append(args, tenant)
+		}
+		args = append(args, limit)
+		rows, err := s.db.QueryContext(ctx, `
+			WITH matched AS MATERIALIZED (
+				SELECT n.role, n.name, n.identifier, n.ui_path, n.native_path,
+				       bm25(ui_nodes_fts) AS rank
+				FROM ui_nodes_fts f
+				JOIN ui_nodes n ON n.id = f.rowid
+				WHERE `+strings.Join(where, " AND ")+`
+			)
+			SELECT role, name, identifier, ui_path,
+			       COALESCE(MAX(NULLIF(native_path, '')), '') AS native_path,
+			       COUNT(*) AS cnt
+			FROM matched
+			GROUP BY role, name, identifier, ui_path
+			ORDER BY MIN(rank) ASC, cnt DESC, ui_path ASC
+			LIMIT ?
+		`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("fts query ui_nodes paths: %w", err)
+		}
+		out, scanErr := scanUIPaths(rows)
+		_ = rows.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+	}
+
 	var where []string
 	var args []any
-	where = append(where, `ui_path != ''`)
+	where = append(where, `interactive = 1`, `ui_path != ''`)
 	if application != "" {
 		where = append(where, `application = ?`)
 		args = append(args, application)
@@ -312,7 +373,9 @@ func (s *Store) queryUIPaths(ctx context.Context, application, tenant string, li
 	}
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT role, name, identifier, ui_path, COUNT(*) AS cnt
+		SELECT role, name, identifier, ui_path,
+		       COALESCE(MAX(NULLIF(native_path, '')), '') AS native_path,
+		       COUNT(*) AS cnt
 		FROM ui_nodes
 		WHERE `+strings.Join(where, " AND ")+`
 		GROUP BY role, name, identifier, ui_path
@@ -323,11 +386,24 @@ func (s *Store) queryUIPaths(ctx context.Context, application, tenant string, li
 		return nil, fmt.Errorf("query ui_nodes paths: %w", err)
 	}
 	defer rows.Close()
+	return scanUIPaths(rows)
+}
+
+func scanUIPaths(rows *sql.Rows) ([]UIPathSummary, error) {
 	out := []UIPathSummary{}
 	for rows.Next() {
-		var item UIPathSummary
-		if err := rows.Scan(&item.Role, &item.Name, &item.Identifier, &item.UIPath, &item.Occurrences); err != nil {
+		var (
+			item           UIPathSummary
+			nativePathJSON string
+		)
+		if err := rows.Scan(&item.Role, &item.Name, &item.Identifier, &item.UIPath, &nativePathJSON, &item.Occurrences); err != nil {
 			return nil, err
+		}
+		if nativePathJSON != "" {
+			var path []uint32
+			if err := json.Unmarshal([]byte(nativePathJSON), &path); err == nil && len(path) > 0 {
+				item.NativePath = path
+			}
 		}
 		out = append(out, item)
 	}
@@ -434,13 +510,22 @@ func (s *Store) ListSelectors(ctx context.Context, f SelectorFilter) ([]Selector
 	if len(where) > 0 {
 		whereClause = "WHERE " + strings.Join(where, " AND ")
 	}
+	orderBy := `ORDER BY reliability_score DESC, hits DESC, target ASC`
+	if tokens := extractQueryTokens(f.Query); len(tokens) > 0 {
+		scoreExprs := make([]string, len(tokens))
+		for i, tok := range tokens {
+			scoreExprs[i] = `(CASE WHEN INSTR(LOWER(target), ?) > 0 THEN 1 ELSE 0 END)`
+			args = append(args, tok)
+		}
+		orderBy = `ORDER BY (` + strings.Join(scoreExprs, ` + `) + `) DESC, reliability_score DESC, hits DESC, target ASC`
+	}
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT application, tenant, target, strategy_index, hits, fallback_hits,
 		       failures, reliability_score, last_run_id, last_seen_at
 		FROM selector_stats
 		`+whereClause+`
-		ORDER BY reliability_score DESC, hits DESC, target ASC
+		`+orderBy+`
 		LIMIT ?
 	`, args...)
 	if err != nil {
@@ -555,6 +640,9 @@ func (s *Store) commitPurge(ctx context.Context, tx *sql.Tx, out *PurgeResult) e
 	if _, err := tx.ExecContext(ctx, `INSERT INTO app_quirks_fts(app_quirks_fts) VALUES ('rebuild')`); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO ui_nodes_fts(ui_nodes_fts) VALUES ('rebuild')`); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -616,7 +704,11 @@ func FormatPromptContext(res ContextResult, maxBytes int) string {
 	if len(res.UIPaths) > 0 {
 		if appendLine("\nObserved structural UI paths:\n") {
 			for _, p := range res.UIPaths {
-				line := fmt.Sprintf("- %s (seen=%d)\n", sanitizeFence(strings.ReplaceAll(p.UIPath, " > ", " / ")), p.Occurrences)
+				pathHint := ""
+				if len(p.NativePath) > 0 {
+					pathHint = " path=" + formatNativePath(p.NativePath)
+				}
+				line := fmt.Sprintf("- %s%s (seen=%d)\n", sanitizeFence(strings.ReplaceAll(p.UIPath, " > ", " / ")), pathHint, p.Occurrences)
 				if !appendLine(line) {
 					break
 				}
@@ -624,6 +716,19 @@ func FormatPromptContext(res ContextResult, maxBytes int) string {
 		}
 	}
 	b.WriteString(footer)
+	return b.String()
+}
+
+func formatNativePath(path []uint32) string {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, step := range path {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatUint(uint64(step), 10))
+	}
+	b.WriteByte(']')
 	return b.String()
 }
 

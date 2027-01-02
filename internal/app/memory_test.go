@@ -471,3 +471,265 @@ func TestMemoryRemembersFailedRunsAndStaysClosed(t *testing.T) {
 		t.Fatal("memory store reopened after Close")
 	}
 }
+
+func TestMemoryRecordsNoteRecoveryAndAssistBlockingModalQuirks(t *testing.T) {
+	// 1. noteRecovery + ingestFinishedRun persists blocking notice and clearing control.
+	root := t.TempDir()
+	installBankProfile(t, root, "north")
+	a, err := New(context.Background(), Config{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	binding, err := a.profile("north")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	modalID := "modal-1"
+	obs := &computer.Observation{
+		ID:      "obs-modal",
+		Surface: computer.OSWindowSurface(computer.Window{Title: "Jarvis Bank"}),
+		Nodes: []computer.Node{
+			{ID: modalID, Role: "dialog", Name: "Session Notice", Enabled: true},
+			{ID: "btn-ok", Role: "button", Name: "Dismiss", Parent: &modalID, Enabled: true},
+		},
+	}
+	e := &runEntry{
+		done:        make(chan struct{}),
+		startedAt:   time.Now().UTC(),
+		application: BankApplication,
+		tenant:      "north",
+		view:        RunView{RunID: "run-note-recovery", Operator: "human"},
+	}
+	a.noteRecovery(e, "human", "press", PolicySelector{Role: "button", Name: "Dismiss"}, obs)
+	a.rememberRun(context.Background(), e, binding, "replay", nil, nil)
+	close(e.done)
+	if !a.background.wait(10 * time.Second) {
+		t.Fatal("run was not ingested")
+	}
+
+	store, err := a.MemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.QueryContext(context.Background(), memory.QueryOptions{
+		Application: BankApplication,
+		Tenant:      "north",
+		Query:       "Session Notice",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundNote := false
+	for _, q := range res.Quirks {
+		if q.Kind == "recovery" && q.SourceRunID == "run-note-recovery" &&
+			strings.Contains(q.Description, "Session Notice") && strings.Contains(q.Description, "Dismiss") {
+			foundNote = true
+			break
+		}
+	}
+	if !foundNote {
+		t.Fatalf("expected noteRecovery quirk with blocking notice and clearing control, got %+v", res.Quirks)
+	}
+
+	// 2. App.Assist on a blocking modal records blocking notice context in app_quirks.
+	assistModalID := "assist-modal-1"
+	assistNodes := []computer.Node{
+		{ID: assistModalID, Role: "dialog", Name: "Maintenance Notice", Enabled: true},
+		{ID: "btn-back", Role: "button", Name: "Back", Enabled: true},
+		{ID: "btn-dismiss", Role: "button", Name: "Dismiss", Parent: &assistModalID, Enabled: true},
+	}
+	assistApp, entry, _, _ := newAssistTestApp(t, true, assistNodes)
+	entry.mu.Lock()
+	entry.application = BankApplication
+	entry.tenant = "north"
+	entry.mu.Unlock()
+	assistApp.assistProvider = func() llm.Provider {
+		return &fakeAssistProvider{
+			streamFn: func(_ context.Context, _ llm.Request) (llm.Stream, error) {
+				return &staticStream{resp: toolCallResponse("safe_recovery", map[string]string{"name": "Dismiss"})}, nil
+			},
+		}
+	}
+	if err := assistApp.Assist(entry.view.RunID); err != nil {
+		t.Fatalf("Assist: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		entry.mu.Lock()
+		running := entry.assistanceRunning
+		entry.mu.Unlock()
+		if !running {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	assistStore, err := assistApp.MemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundAssist bool
+	for i := 0; i < 20; i++ {
+		qRes, qErr := assistStore.QueryContext(context.Background(), memory.QueryOptions{
+			Application: BankApplication,
+			Tenant:      "north",
+			Query:       "Maintenance Notice",
+		})
+		if qErr == nil {
+			for _, q := range qRes.Quirks {
+				if q.Kind == "recovery" && q.SourceRunID == entry.view.RunID &&
+					strings.Contains(q.Description, "Maintenance Notice") && strings.Contains(q.Description, "Dismiss") {
+					foundAssist = true
+					break
+				}
+			}
+		}
+		if foundAssist {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !foundAssist {
+		t.Fatal("expected App.Assist quirk to include blocking notice name and clearing control")
+	}
+}
+
+func TestMemoryIngestsEarlierTiersAndRepeatableFailureQuirks(t *testing.T) {
+	root := t.TempDir()
+	installBankProfile(t, root, "north")
+	a, err := New(context.Background(), Config{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	binding, err := a.profile("north")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeFrame := func(dir, prefix string, obs computer.Observation) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(obs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, prefix+".json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tier1Dir := filepath.Join(t.TempDir(), "tier1")
+	tier2Dir := filepath.Join(t.TempDir(), "tier2")
+	surface := computer.OSWindowSurface(computer.Window{
+		PID:    1,
+		ID:     2,
+		Title:  "Jarvis Bank",
+		Bounds: computer.Bounds{Width: 800, Height: 600},
+		Scale:  1,
+	})
+	writeFrame(tier1Dir, "frame-000001", computer.Observation{
+		ID:       "obs-tier-1",
+		Complete: true,
+		Surface:  surface,
+		Nodes: []computer.Node{
+			{ID: "n-t1", Role: "button", Name: "TierOneControl", Enabled: true, Bounds: &computer.Bounds{X: 1, Y: 1, Width: 40, Height: 20}, Handle: computer.OSPathHandle(1, 0)},
+		},
+	})
+	writeFrame(tier2Dir, "frame-000001", computer.Observation{
+		ID:       "obs-tier-2",
+		Complete: true,
+		Surface:  surface,
+		Nodes: []computer.Node{
+			{ID: "n-t2", Role: "button", Name: "TierTwoControl", Enabled: true, Bounds: &computer.Bounds{X: 1, Y: 30, Width: 40, Height: 20}, Handle: computer.OSPathHandle(2, 0)},
+		},
+	})
+
+	e := &runEntry{
+		done:         make(chan struct{}),
+		startedAt:    time.Now().UTC(),
+		application:  BankApplication,
+		tenant:       "north",
+		earlierTiers: []*runEntry{{view: RunView{RunID: "run-multitier", EvidenceDir: tier1Dir}}},
+		view: RunView{
+			RunID:       "run-multitier",
+			EvidenceDir: tier2Dir,
+			Capability:  workflow.Capability{ID: "bank.balance", Application: BankApplication},
+		},
+	}
+	a.rememberRun(context.Background(), e, binding, "replay", nil, errors.New("selector not found for Balance"))
+	close(e.done)
+	if !a.background.wait(10 * time.Second) {
+		t.Fatal("multi-tier run was not ingested")
+	}
+
+	store, err := a.MemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.QueryContext(context.Background(), memory.QueryOptions{
+		Application: BankApplication,
+		Tenant:      "north",
+		MaxPaths:    10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenControls := map[string]bool{}
+	for _, p := range res.UIPaths {
+		seenControls[p.Name] = true
+	}
+	if !seenControls["TierOneControl"] || !seenControls["TierTwoControl"] {
+		t.Fatalf("expected frames from both earlierTiers and final tier, got %+v", res.UIPaths)
+	}
+
+	// Verify repeatable failure quirk was emitted.
+	failRes, err := store.QueryContext(context.Background(), memory.QueryOptions{
+		Application: BankApplication,
+		Tenant:      "north",
+		Query:       "selector_missing bank.balance",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundFailureQuirk := false
+	for _, q := range failRes.Quirks {
+		if q.Kind == "quirk" && q.Cue == "failure:replay:bank.balance:selector_missing" {
+			foundFailureQuirk = true
+			break
+		}
+	}
+	if !foundFailureQuirk {
+		t.Fatalf("expected structured replay failure quirk, got %+v", failRes.Quirks)
+	}
+
+	// Verify canceled runs do not emit failure quirks.
+	canceledEntry := &runEntry{
+		done:        make(chan struct{}),
+		startedAt:   time.Now().UTC(),
+		application: BankApplication,
+		tenant:      "north",
+		view:        RunView{RunID: "run-canceled", Capability: workflow.Capability{ID: "bank.cancel", Application: BankApplication}},
+	}
+	a.rememberRun(context.Background(), canceledEntry, binding, "discovery", nil, context.Canceled)
+	close(canceledEntry.done)
+	if !a.background.wait(10 * time.Second) {
+		t.Fatal("canceled run was not ingested")
+	}
+	cancelRes, err := store.QueryContext(context.Background(), memory.QueryOptions{
+		Application: BankApplication,
+		Tenant:      "north",
+		Query:       "bank.cancel",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range cancelRes.Quirks {
+		if q.SourceRunID == "run-canceled" {
+			t.Fatalf("canceled run must not emit failure quirk: %+v", q)
+		}
+	}
+}

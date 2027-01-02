@@ -21,7 +21,7 @@ import (
 
 const (
 	// SchemaVersion is the current SQLite schema migration version.
-	SchemaVersion = 1
+	SchemaVersion = 2
 
 	// DefaultDBRelPath is the relative path under the Jarvis product root.
 	DefaultDBRelPath = ".local/memory/jarvis-memory.sqlite"
@@ -251,6 +251,17 @@ func (s *Store) init(ctx context.Context) error {
 			return fmt.Errorf("record migration v1: %w", err)
 		}
 	}
+	if current < 2 {
+		if err := applyMigrationV2(ctx, tx); err != nil {
+			return fmt.Errorf("apply migration v2: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO schema_migrations(version, applied_at) VALUES (2, ?)`,
+			time.Now().UTC().Format(timeLayout),
+		); err != nil {
+			return fmt.Errorf("record migration v2: %w", err)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit migrations: %w", err)
 	}
@@ -367,6 +378,64 @@ func applyMigrationV1(ctx context.Context, tx *sql.Tx) error {
 			INSERT INTO app_quirks_fts(rowid, cue, description, application, tenant)
 			VALUES (new.id, new.cue, new.description, new.application, new.tenant);
 		END;`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("exec %q: %w", stmt[:min(len(stmt), 60)], err)
+		}
+	}
+	return nil
+}
+
+func applyMigrationV2(ctx context.Context, tx *sql.Tx) error {
+	stmts := []string{
+		`ALTER TABLE ui_nodes ADD COLUMN native_path TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE ui_nodes ADD COLUMN interactive INTEGER NOT NULL DEFAULT 0;`,
+		`UPDATE ui_nodes SET interactive = 1
+			WHERE editable = 1 OR LOWER(TRIM(role)) IN (
+				'button', 'push_button', 'toggle_button', 'axbutton',
+				'text_field', 'textfield', 'text_area', 'textarea', 'text_box', 'textbox',
+				'password_text', 'password_field', 'edit', 'input', 'file_input',
+				'search_field', 'searchbox', 'axtextfield', 'axtextarea', 'axsecuretextfield',
+				'check_box', 'checkbox', 'axcheckbox',
+				'radio_button', 'radio', 'axradiobutton',
+				'combo_box', 'combobox', 'popup_menu', 'dropdown', 'select', 'axcombobox', 'axpopupbutton',
+				'menu_item', 'menuitem', 'axmenuitem',
+				'tab', 'page_tab', 'tab_item', 'axtab',
+				'switch', 'toggle', 'axswitch',
+				'link', 'hyperlink', 'axlink',
+				'slider', 'spin_button', 'spinbutton', 'axslider', 'axincrementor',
+				'list_item', 'listitem', 'tree_item', 'treeitem', 'option',
+				'row', 'cell', 'gridcell', 'axrow', 'axcell'
+			);`,
+		`CREATE INDEX IF NOT EXISTS idx_ui_nodes_app_tenant_interactive
+			ON ui_nodes (application, tenant, interactive, ui_path);`,
+		`CREATE VIRTUAL TABLE IF NOT EXISTS ui_nodes_fts USING fts5(
+			name,
+			role,
+			identifier,
+			ancestor_name,
+			ui_path,
+			application,
+			tenant,
+			content='ui_nodes',
+			content_rowid='id'
+		);`,
+		`CREATE TRIGGER IF NOT EXISTS ui_nodes_ai AFTER INSERT ON ui_nodes BEGIN
+			INSERT INTO ui_nodes_fts(rowid, name, role, identifier, ancestor_name, ui_path, application, tenant)
+			VALUES (new.id, new.name, new.role, new.identifier, new.ancestor_name, new.ui_path, new.application, new.tenant);
+		END;`,
+		`CREATE TRIGGER IF NOT EXISTS ui_nodes_ad AFTER DELETE ON ui_nodes BEGIN
+			INSERT INTO ui_nodes_fts(ui_nodes_fts, rowid, name, role, identifier, ancestor_name, ui_path, application, tenant)
+			VALUES ('delete', old.id, old.name, old.role, old.identifier, old.ancestor_name, old.ui_path, old.application, old.tenant);
+		END;`,
+		`CREATE TRIGGER IF NOT EXISTS ui_nodes_au AFTER UPDATE ON ui_nodes BEGIN
+			INSERT INTO ui_nodes_fts(ui_nodes_fts, rowid, name, role, identifier, ancestor_name, ui_path, application, tenant)
+			VALUES ('delete', old.id, old.name, old.role, old.identifier, old.ancestor_name, old.ui_path, old.application, old.tenant);
+			INSERT INTO ui_nodes_fts(rowid, name, role, identifier, ancestor_name, ui_path, application, tenant)
+			VALUES (new.id, new.name, new.role, new.identifier, new.ancestor_name, new.ui_path, new.application, new.tenant);
+		END;`,
+		`INSERT INTO ui_nodes_fts(ui_nodes_fts) VALUES ('rebuild');`,
 	}
 	for _, stmt := range stmts {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {

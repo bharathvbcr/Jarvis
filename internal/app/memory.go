@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -101,6 +102,9 @@ func sanitizeObservationForMemory(o computer.Observation, privacy computer.Priva
 	if o.Surface.RequiresScreenshot() {
 		o.Screenshot = &computer.Screenshot{MIMEType: "image/png", Base64: minimal1x1PNGBase64, Width: 1, Height: 1}
 	}
+	if o.Surface.Kind != "" {
+		privacy = capture.ScopeSurface(privacy, o.Surface)
+	}
 	sanitized, err := computer.Sanitize(o, privacy)
 	if err != nil {
 		return computer.Observation{}, err
@@ -126,33 +130,48 @@ func sanitizeObservationForMemory(o computer.Observation, privacy computer.Priva
 	return sanitized, nil
 }
 
-// readFramesForMemory reads redacted frame-NNNNNN.json files from an evidence
-// directory without modifying any files under evidence/private/<run_id>/. It
-// returns the newest ones, in order, up to as many nodes as the store keeps for
-// an application, and how many there are.
-func readFramesForMemory(ctx context.Context, dir string, privacy computer.PrivacyPolicy, clean func(string) string, guard memory.WriteGuard) ([]memory.FrameSnapshot, int) {
-	if dir == "" {
-		return nil, 0
+// readFramesForMemory reads redacted frame-NNNNNN.json files from one or more
+// tier evidence directories in chronological order without modifying any files
+// under evidence/private/<run_id>/. It returns the newest ones, in order, up to
+// as many nodes as the store keeps for an application, and how many there are.
+func readFramesForMemory(ctx context.Context, dirs []string, privacy computer.PrivacyPolicy, clean func(string) string, guard memory.WriteGuard) ([]memory.FrameSnapshot, int) {
+	type frameFile struct {
+		dir  string
+		name string
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, 0
-	}
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, "frame-") && strings.HasSuffix(name, ".json") && validFramePrefix(strings.TrimSuffix(name, ".json")) {
-			names = append(names, name)
+	seenDirs := make(map[string]bool, len(dirs))
+	var files []frameFile
+	for _, dir := range dirs {
+		if dir == "" || seenDirs[dir] {
+			continue
+		}
+		seenDirs[dir] = true
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, "frame-") && strings.HasSuffix(name, ".json") && validFramePrefix(strings.TrimSuffix(name, ".json")) {
+				names = append(names, name)
+			}
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			files = append(files, frameFile{dir: dir, name: name})
 		}
 	}
-	slices.Sort(names)
+	if len(files) == 0 {
+		return nil, 0
+	}
 	var frames []memory.FrameSnapshot
 	nodes := 0
-	for _, name := range slices.Backward(names) {
+	for _, ff := range slices.Backward(files) {
 		if nodes >= memory.DefaultMaxNodesPerApp || ctx.Err() != nil {
 			break
 		}
-		raw, err := readBounded(filepath.Join(dir, name), 2<<20)
+		raw, err := readBounded(filepath.Join(ff.dir, ff.name), 2<<20)
 		if err != nil {
 			continue
 		}
@@ -164,14 +183,17 @@ func readFramesForMemory(ctx context.Context, dir string, privacy computer.Priva
 		if err != nil {
 			continue
 		}
+		if len(sanitized.Nodes) > 0 && nodes+len(sanitized.Nodes) > memory.DefaultMaxNodesPerApp && len(frames) > 0 {
+			break
+		}
 		frames = append(frames, memory.FrameSnapshot{
-			FramePrefix: strings.TrimSuffix(name, ".json"),
+			FramePrefix: strings.TrimSuffix(ff.name, ".json"),
 			Observation: sanitized,
 		})
 		nodes += len(sanitized.Nodes)
 	}
 	slices.Reverse(frames)
-	return frames, len(names)
+	return frames, len(files)
 }
 
 // truncateForMemory keeps an error inside the store's per-field bound.
@@ -222,6 +244,8 @@ func (a *App) ingestFinishedRun(ctx context.Context, timedOut bool, e *runEntry,
 	privacy := e.privacy
 	appName := e.application
 	tenant := e.tenant
+	earlierTiers := slices.Clone(e.earlierTiers)
+	learnedRecoveries := slices.Clone(e.learning.recoveries)
 	e.mu.Unlock()
 
 	if appName == "" {
@@ -237,8 +261,28 @@ func (a *App) ingestFinishedRun(ctx context.Context, timedOut bool, e *runEntry,
 		return
 	}
 
+	// Collect tier evidence directories in chronological order: startTier prepends
+	// each completed tier to earlierTiers, so iterate earlierTiers in reverse and
+	// finish with the final tier's EvidenceDir.
+	tierDirs := make([]string, 0, len(earlierTiers)+1)
+	for i := len(earlierTiers) - 1; i >= 0; i-- {
+		tier := earlierTiers[i]
+		if tier == nil {
+			continue
+		}
+		tier.mu.Lock()
+		dir := tier.view.EvidenceDir
+		tier.mu.Unlock()
+		if dir != "" {
+			tierDirs = append(tierDirs, dir)
+		}
+	}
+	if view.EvidenceDir != "" {
+		tierDirs = append(tierDirs, view.EvidenceDir)
+	}
+
 	clean, guard := a.memoryCleaner(privacy)
-	frames, frameCount := readFramesForMemory(ctx, view.EvidenceDir, privacy, clean, guard)
+	frames, frameCount := readFramesForMemory(ctx, tierDirs, privacy, clean, guard)
 
 	var hits []evidence.LocatorHit
 	var recoveries []evidence.RecoveryApplied
@@ -277,14 +321,23 @@ func (a *App) ingestFinishedRun(ctx context.Context, timedOut bool, e *runEntry,
 		}
 	}
 
+	cleanApp := clean(appName)
+	cleanTenant := clean(tenant)
+	cleanCapID := clean(view.Capability.ID)
+
+	quirks := learnedRecoveryQuirks(cleanApp, cleanTenant, view.RunID, failure, learnedRecoveries, clean, guard)
+	if fq, ok := runFailureQuirk(cleanApp, cleanTenant, view.RunID, kind, cleanCapID, phase, timedOut, failure, clean, guard); ok {
+		quirks = append(quirks, fq)
+	}
+
 	_ = store.IngestRun(ctx, memory.RunIngestion{
 		Profile: profileRec,
 		Run: memory.RunRecord{
 			RunID:              view.RunID,
-			Application:        clean(appName),
-			Tenant:             clean(tenant),
+			Application:        cleanApp,
+			Tenant:             cleanTenant,
 			Kind:               kind,
-			CapabilityID:       clean(view.Capability.ID),
+			CapabilityID:       cleanCapID,
 			CapabilityRevision: clean(view.Capability.Revision),
 			Phase:              phase,
 			Outcome:            clean(outcome),
@@ -300,11 +353,121 @@ func (a *App) ingestFinishedRun(ctx context.Context, timedOut bool, e *runEntry,
 		Frames:      frames,
 		LocatorHits: hits,
 		Recoveries:  recoveries,
+		Quirks:      quirks,
 		Guard:       guard,
 	})
 }
 
-func (a *App) recordAssistOutcomeQuirk(e *runEntry, targetName string, admitted bool, failure error) {
+func learnedRecoveryQuirks(appName, tenant, runID string, failure error, recoveries []RecoveryCandidate, clean func(string) string, guard memory.WriteGuard) []memory.QuirkRecord {
+	if len(recoveries) == 0 {
+		return nil
+	}
+	out := make([]memory.QuirkRecord, 0, len(recoveries))
+	seen := make(map[string]bool, len(recoveries))
+	conf := 0.85
+	if failure != nil {
+		conf = 0.70
+	}
+	for _, rec := range recoveries {
+		blockingName := truncateForMemory(clean(strings.TrimSpace(rec.BlockingName)))
+		blockingRole := truncateForMemory(clean(strings.TrimSpace(rec.BlockingRole)))
+		targetName := truncateForMemory(clean(strings.TrimSpace(rec.Target.Name)))
+		targetRole := truncateForMemory(clean(strings.TrimSpace(rec.Target.Role)))
+		actionKind := truncateForMemory(clean(strings.TrimSpace(rec.ActionKind)))
+		source := truncateForMemory(clean(strings.TrimSpace(rec.Source)))
+		if blockingName == "" || targetName == "" {
+			continue
+		}
+		if blockingRole == "" {
+			blockingRole = "notice"
+		}
+		if targetRole == "" {
+			targetRole = "control"
+		}
+		if actionKind == "" {
+			actionKind = "press"
+		}
+		if source == "" {
+			source = "recovery"
+		}
+		cue := truncateForMemory(clean(fmt.Sprintf("recovery:%s:%s", strings.ToLower(blockingName), strings.ToLower(targetName))))
+		if seen[cue] {
+			continue
+		}
+		seen[cue] = true
+		desc := truncateForMemory(clean(fmt.Sprintf("Cleared blocking %s %q via %s on %s %q (%s).", blockingRole, blockingName, actionKind, targetRole, targetName, source)))
+		if guard.ValidateText("quirk.cue", cue) != nil || guard.ValidateText("quirk.description", desc) != nil {
+			continue
+		}
+		out = append(out, memory.QuirkRecord{
+			Application: appName,
+			Tenant:      tenant,
+			Kind:        "recovery",
+			Cue:         cue,
+			Description: desc,
+			Confidence:  conf,
+			SourceRunID: runID,
+		})
+	}
+	return out
+}
+
+func runFailureQuirk(appName, tenant, runID, kind, capabilityID, phase string, timedOut bool, failure error, clean func(string) string, guard memory.WriteGuard) (memory.QuirkRecord, bool) {
+	if failure == nil || errors.Is(failure, context.Canceled) || phase == string(workflow.Cancelled) {
+		return memory.QuirkRecord{}, false
+	}
+	if kind != "discovery" && kind != "replay" {
+		return memory.QuirkRecord{}, false
+	}
+	category := classifyRunFailure(failure, timedOut)
+	cue := fmt.Sprintf("failure:%s:%s", kind, category)
+	if capabilityID != "" {
+		cue = fmt.Sprintf("failure:%s:%s:%s", kind, strings.ToLower(capabilityID), category)
+	}
+	cue = truncateForMemory(clean(cue))
+	errSummary := truncateForMemory(clean(failure.Error()))
+	if errSummary == "" {
+		return memory.QuirkRecord{}, false
+	}
+	desc := fmt.Sprintf("Repeatable %s failure [%s]: %s", kind, category, errSummary)
+	if capabilityID != "" {
+		desc = fmt.Sprintf("Repeatable %s failure [%s] for %s: %s", kind, category, capabilityID, errSummary)
+	}
+	desc = truncateForMemory(clean(desc))
+	if guard.ValidateText("quirk.cue", cue) != nil || guard.ValidateText("quirk.description", desc) != nil {
+		return memory.QuirkRecord{}, false
+	}
+	return memory.QuirkRecord{
+		Application: appName,
+		Tenant:      tenant,
+		Kind:        "quirk",
+		Cue:         cue,
+		Description: desc,
+		Confidence:  0.60,
+		SourceRunID: runID,
+	}, true
+}
+
+func classifyRunFailure(failure error, timedOut bool) string {
+	if timedOut || errors.Is(failure, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	msg := strings.ToLower(failure.Error())
+	switch {
+	case strings.Contains(msg, "ambiguous") || strings.Contains(msg, "multiple"):
+		return "selector_ambiguous"
+	case strings.Contains(msg, "not found") || strings.Contains(msg, "no match") || strings.Contains(msg, "missing") || strings.Contains(msg, "selector") || strings.Contains(msg, "locator"):
+		return "selector_missing"
+	case strings.Contains(msg, "attach") || strings.Contains(msg, "window") || strings.Contains(msg, "focus") || strings.Contains(msg, "process"):
+		return "window_attach"
+	case strings.Contains(msg, "pause") || strings.Contains(msg, "modal") || strings.Contains(msg, "notice") || strings.Contains(msg, "blocked"):
+		return "blocked_ui"
+	default:
+		return "error"
+	}
+}
+
+func (a *App) recordAssistOutcomeQuirk(e *runEntry, targetName, blockingName, blockingRole string, admitted bool, failure error) {
 	if e == nil {
 		return
 	}
@@ -328,15 +491,35 @@ func (a *App) recordAssistOutcomeQuirk(e *runEntry, targetName string, admitted 
 		tenant = "default"
 	}
 	clean, guard := a.memoryCleaner(privacy)
+	targetName = truncateForMemory(clean(strings.TrimSpace(targetName)))
+	blockingName = truncateForMemory(clean(strings.TrimSpace(blockingName)))
+	blockingRole = truncateForMemory(clean(strings.TrimSpace(blockingRole)))
+	roleLabel := blockingRole
+	if roleLabel == "" {
+		roleLabel = "notice"
+	}
+
 	cue := "assist:recovery"
 	desc := "Assisted recovery did not admit a safe action."
 	conf := 0.55
 	if admitted && targetName != "" {
-		cue = "assist:" + strings.ToLower(targetName)
-		desc = "Assisted recovery admitted safe button " + targetName + " while paused."
-		conf = 0.80
+		if blockingName != "" {
+			cue = fmt.Sprintf("assist:%s:%s", strings.ToLower(blockingName), strings.ToLower(targetName))
+			desc = fmt.Sprintf("Assisted recovery cleared blocking %s %q by pressing safe button %q while paused.", roleLabel, blockingName, targetName)
+			conf = 0.85
+		} else {
+			cue = "assist:" + strings.ToLower(targetName)
+			desc = "Assisted recovery admitted safe button " + targetName + " while paused."
+			conf = 0.80
+		}
 	} else if failure != nil {
-		desc = "Assisted recovery failed: " + clean(failure.Error())
+		errText := truncateForMemory(clean(failure.Error()))
+		if blockingName != "" {
+			cue = fmt.Sprintf("assist:failed:%s", strings.ToLower(blockingName))
+			desc = fmt.Sprintf("Assisted recovery failed on blocking %s %q: %s", roleLabel, blockingName, errText)
+		} else {
+			desc = "Assisted recovery failed: " + errText
+		}
 		conf = 0.50
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), memoryOpTimeout)
@@ -345,8 +528,8 @@ func (a *App) recordAssistOutcomeQuirk(e *runEntry, targetName string, admitted 
 		Application: clean(appName),
 		Tenant:      clean(tenant),
 		Kind:        "recovery",
-		Cue:         clean(cue),
-		Description: clean(desc),
+		Cue:         truncateForMemory(clean(cue)),
+		Description: truncateForMemory(clean(desc)),
 		Confidence:  conf,
 		SourceRunID: runID,
 	}, guard)

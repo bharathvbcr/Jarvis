@@ -388,8 +388,9 @@ func (s *Store) ingestFrameBatch(ctx context.Context, run RunRecord, frames []Fr
 		INSERT INTO ui_nodes (
 			run_id, application, tenant, observation_id, frame_prefix,
 			node_id, role, name, identifier, ancestor_name, ui_path,
+			native_path, interactive,
 			enabled, editable, value_redacted, seen_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return fmt.Errorf("prepare ui_nodes insert: %w", err)
@@ -407,10 +408,13 @@ func (s *Store) ingestFrameBatch(ctx context.Context, run RunRecord, frames []Fr
 			if n.Value != nil {
 				valStr = *n.Value
 			}
+			nativePath := encodeNativePath(n.Handle.Path)
+			interactive := boolToInt(isInteractiveNode(n))
 			if _, err := stmt.ExecContext(ctx,
 				run.RunID, run.Application, run.Tenant,
 				f.Observation.ID, f.FramePrefix,
 				n.ID, n.Role, n.Name, idStr, ancestors[i], paths[i],
+				nativePath, interactive,
 				boolToInt(n.Enabled), boolToInt(n.Editable), valStr, seenAt,
 			); err != nil {
 				return fmt.Errorf("insert ui_node: %w", err)
@@ -450,7 +454,54 @@ func validateNode(n computer.Node, guard WriteGuard) error {
 			return err
 		}
 	}
+	if nativePath := encodeNativePath(n.Handle.Path); nativePath != "" {
+		if err := guard.ValidateText("node.native_path", nativePath); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func encodeNativePath(path []uint32) string {
+	if len(path) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(path)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+var interactiveRoles = map[string]bool{
+	"button": true, "push_button": true, "toggle_button": true, "axbutton": true,
+	"text_field": true, "textfield": true, "text_area": true, "textarea": true,
+	"text_box": true, "textbox": true, "password_text": true, "password_field": true,
+	"edit": true, "input": true, "file_input": true, "search_field": true, "searchbox": true,
+	"axtextfield": true, "axtextarea": true, "axsecuretextfield": true,
+	"check_box": true, "checkbox": true, "axcheckbox": true,
+	"radio_button": true, "radio": true, "axradiobutton": true,
+	"combo_box": true, "combobox": true, "popup_menu": true, "dropdown": true, "select": true,
+	"axcombobox": true, "axpopupbutton": true,
+	"menu_item": true, "menuitem": true, "axmenuitem": true,
+	"tab": true, "page_tab": true, "tab_item": true, "axtab": true,
+	"switch": true, "toggle": true, "axswitch": true,
+	"link": true, "hyperlink": true, "axlink": true,
+	"slider": true, "spin_button": true, "spinbutton": true, "axslider": true, "axincrementor": true,
+	"list_item": true, "listitem": true, "tree_item": true, "treeitem": true, "option": true,
+	"row": true, "cell": true, "gridcell": true, "axrow": true, "axcell": true,
+}
+
+func isInteractiveNode(n computer.Node) bool {
+	if n.Editable {
+		return true
+	}
+	for _, a := range n.Actions {
+		if strings.TrimSpace(a) != "" {
+			return true
+		}
+	}
+	return interactiveRoles[strings.ToLower(strings.TrimSpace(n.Role))]
 }
 
 func validateQuirk(q *QuirkRecord, guard WriteGuard) error {
