@@ -195,3 +195,77 @@ jobs:
           name: linux-x11-qualification-reports
           path: build/qualification/*.json
           if-no-files-found: error
+
+  qualify-windows:
+    name: qualify windows desktop (interactive)
+    # Runs on a self-hosted interactive Windows desktop runner with active DWM,
+    # WGC/D3D11, UIA, and mixed-DPI scaling. Headless `windows-latest` in `gate`
+    # remains the fast build and unit-test gate and does not claim interactive
+    # desktop qualification.
+    if: >-
+      vars.ENABLE_INTERACTIVE_WINDOWS_QUALIFY == 'true' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, windows, interactive-desktop]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up build environment
+        id: build-env
+        uses: ./.github/actions/setup-build-env
+
+      - name: Verify interactive Windows desktop session (DWM, DPI)
+        shell: pwsh
+        run: |
+          $sessionId = (Get-Process -Id $PID).SessionId
+          Write-Host "Windows session ID: $sessionId"
+          if ($sessionId -eq 0) {
+            Write-Error "Interactive Windows qualification requires an interactive desktop session (SessionId > 0), not Session 0."
+            exit 1
+          }
+          $dwm = Get-Process -Name dwm -ErrorAction SilentlyContinue
+          if (-not $dwm) {
+            Write-Error "Desktop Window Manager (dwm.exe) is not running; WGC/D3D11 capture requires active DWM."
+            exit 1
+          }
+          Write-Host "DWM active (PID: $($dwm[0].Id)); verifying display DPI configuration."
+          Add-Type -AssemblyName System.Windows.Forms
+          foreach ($screen in [System.Windows.Forms.Screen]::AllScreens) {
+            Write-Host "Display $($screen.DeviceName): $($screen.Bounds.Width)x$($screen.Bounds.Height) Primary=$($screen.Primary)"
+          }
+
+      - name: Build native binaries and host
+        shell: bash
+        run: go run ./cmd/dev build --engine=false
+
+      - name: Run 40-run Windows read-only qualification campaign
+        shell: bash
+        run: |
+          mkdir -p build/qualification
+          go run ./cmd/dev qualify-windows -- \
+            --n 20 \
+            --tenants north,south \
+            --scenario balance \
+            --out build/qualification/windows-ci-balance-40.json
+
+      - name: Run Windows fault campaigns
+        shell: bash
+        run: |
+          set -euo pipefail
+          for scenario in denial overlay missing-control duplicate-control; do
+            go run ./cmd/dev qualify-windows -- \
+              --n 1 \
+              --tenants north,south \
+              --scenario "$scenario" \
+              --out "build/qualification/windows-ci-${scenario}.json"
+          done
+
+      - name: Upload Windows qualification reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-qualification-reports
+          path: build/qualification/windows-*.json
+          if-no-files-found: error

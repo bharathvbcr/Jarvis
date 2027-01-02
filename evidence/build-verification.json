@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
-  "recorded_date": "2026-12-31",
+  "recorded_date": "2027-01-02",
   "platform": "darwin/arm64",
   "jarvis_source_revision": "1eaf987dadafddba69aabab7178892c3d1082956",
   "jarvis_source_scope": "Only the upstream revisions and the upstream.lock.json entry are refreshed to match the current lockfile. The build/* digests and the checks below were recorded on 2026-09-09 at this source revision against earlier pins (Manvi 4818dc2, DevCouncil 4ccadc6) and have not been re-run; release archives are generated and attested per tag by release.yml.",
   "upstream": {
-    "manvi": "ed7db3a0816791a066611cd3816a3cae0a93cc43",
-    "devcouncil": "14a8fe710f90b4392aa60ba48d9d58b49196d5c6",
+    "manvi": "98a42309c5d032ab547820d42f95e91988361ab3",
+    "devcouncil": "fa5d6b728a7d943bf813d939892f1541bd13deef",
     "gusset": "4bf426aeaa18a3f70908b87f7385835be553bd9a"
   },
   "files": [
@@ -44,7 +44,7 @@
     },
     {
       "path": "upstream.lock.json",
-      "sha256": "994ca07a79cefb3d2ab14555c36b4becea9180567d74a0782f8a3bc47de5475b",
+      "sha256": "15ee221abb786768bc2ca182cace3072eec2f85b300f05735f2804905b6df64c",
       "bytes": 434
     }
   ],
@@ -149,7 +149,7 @@
     "Genuine human-approved creation, takeover, visual click and post-commit fault campaigns",
     "Workbench Accessibility and Screen Recording permissions",
     "Linux refreshed runtime blocked by UTM startup crash",
-    "Windows runtime deferred by user",
-    "Continuous external-input monitoring and Windows/X11 listener implementation"
+    "Windows interactive desktop qualification campaign awaiting first green interactive runner run",
+    "Continuous external-input monitoring X11 listener implementation (Win32 WH_KEYBOARD_LL/WH_MOUSE_LL hook guard implemented)"
   ]
 }
