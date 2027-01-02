@@ -26,22 +26,72 @@ const maxInputsStoreBytes = 1 << 20
 // parameterName is the capability parameter spelling workflow.Compile accepts.
 var parameterName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,95}$`)
 
+// InsertSurface identifies whether an insert-input target is a browser DOM
+// element or a native desktop control.
+const (
+	InsertSurfaceBrowser = "browser"
+	InsertSurfaceNative  = "native"
+)
+
 // InsertTarget identifies the destination control for blind secret injection.
 type InsertTarget struct {
-	Role       string `json:"role,omitempty"`
-	Name       string `json:"name,omitempty"`
-	Identifier string `json:"identifier,omitempty"`
-	Window     string `json:"window,omitempty"`
-	PID        uint32 `json:"pid,omitempty"`
-	// Tenant names the reviewed desktop profile the control belongs to. The
+	Surface     string `json:"surface,omitempty"`
+	Role        string `json:"role,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Identifier  string `json:"identifier,omitempty"`
+	Window      string `json:"window,omitempty"`
+	PID         uint32 `json:"pid,omitempty"`
+	Origin      string `json:"origin,omitempty"`
+	CSSSelector string `json:"css_selector,omitempty"`
+	FrameOrigin string `json:"frame_origin,omitempty"`
+	// Tenant names the reviewed profile the control belongs to. The
 	// built-in injector refuses a target without one.
 	Tenant string `json:"tenant,omitempty"`
 }
 
+func (t InsertTarget) hasBrowserFields() bool {
+	return strings.TrimSpace(t.Origin) != "" ||
+		strings.TrimSpace(t.CSSSelector) != "" ||
+		strings.TrimSpace(t.FrameOrigin) != ""
+}
+
+func (t InsertTarget) hasNativeFields() bool {
+	return t.PID != 0 || strings.TrimSpace(t.Window) != ""
+}
+
+func (t InsertTarget) targetSurface() string {
+	switch strings.TrimSpace(t.Surface) {
+	case InsertSurfaceBrowser:
+		return InsertSurfaceBrowser
+	case InsertSurfaceNative:
+		return InsertSurfaceNative
+	}
+	if t.hasBrowserFields() {
+		return InsertSurfaceBrowser
+	}
+	return InsertSurfaceNative
+}
+
 func (t InsertTarget) validate() error {
-	if (strings.TrimSpace(t.Name) == "" && strings.TrimSpace(t.Identifier) == "") ||
-		len(t.Name) > 512 || len(t.Identifier) > 512 || len(t.Role) > 128 || len(t.Window) > 512 || len(t.Tenant) > 128 {
-		return errors.New("insert-input target requires a bounded name or identifier")
+	surface := strings.TrimSpace(t.Surface)
+	if surface != "" && surface != InsertSurfaceBrowser && surface != InsertSurfaceNative {
+		return fmt.Errorf("unsupported insert-input surface %q", t.Surface)
+	}
+	hasBrowser := t.hasBrowserFields()
+	hasNative := t.hasNativeFields()
+	if hasBrowser && hasNative {
+		return errors.New("insert-input target cannot mix browser and native surface fields")
+	}
+	if surface == InsertSurfaceBrowser && hasNative {
+		return errors.New("browser insert-input target cannot specify native pid or window")
+	}
+	if surface == InsertSurfaceNative && hasBrowser {
+		return errors.New("native insert-input target cannot specify browser origin or selector fields")
+	}
+	if (strings.TrimSpace(t.Name) == "" && strings.TrimSpace(t.Identifier) == "" && strings.TrimSpace(t.CSSSelector) == "") ||
+		len(t.Name) > 512 || len(t.Identifier) > 512 || len(t.Role) > 128 || len(t.Window) > 512 || len(t.Tenant) > 128 ||
+		len(t.Origin) > 256 || len(t.CSSSelector) > 1024 || len(t.FrameOrigin) > 256 {
+		return errors.New("insert-input target requires a bounded name, identifier, or css_selector")
 	}
 	if strings.EqualFold(strings.TrimSpace(t.Role), "password") {
 		return errors.New("insert-input refuses password targets")
@@ -81,6 +131,21 @@ func (a *App) SetInputInjector(inj InputInjector) {
 	a.mu.Lock()
 	a.inputInjector = inj
 	a.mu.Unlock()
+}
+
+// SetBrowserAdapter installs the BrowserDOMAdapter used for browser-surface
+// blind file injection.
+func (a *App) SetBrowserAdapter(adapter BrowserDOMAdapter) {
+	a.mu.Lock()
+	a.browserAdapter = adapter
+	a.mu.Unlock()
+}
+
+func (a *App) getBrowserAdapter() BrowserDOMAdapter {
+	a.mu.Lock()
+	adapter := a.browserAdapter
+	a.mu.Unlock()
+	return adapter
 }
 
 // inputsPolicy is the reviewed catalog for an inputs application. It has no
@@ -594,23 +659,137 @@ func (a *App) inputsGet(ctx context.Context, application, key string) (workflow.
 	return value, nil
 }
 
-func scrubInsertError(err error, secretText string, blob []byte) error {
+func scrubInsertError(err error, secretText string, blob []byte, extras ...string) error {
 	if err == nil {
 		return nil
 	}
 	msg := err.Error()
-	if secretText != "" && strings.Contains(msg, secretText) {
-		msg = strings.ReplaceAll(msg, secretText, "[redacted]")
+	tokens := make([]string, 0, 4+len(extras))
+	if secretText != "" {
+		tokens = append(tokens, secretText)
 	}
 	if len(blob) > 0 {
-		if b64 := base64.StdEncoding.EncodeToString(blob); b64 != "" && strings.Contains(msg, b64) {
-			msg = strings.ReplaceAll(msg, b64, "[redacted]")
+		if b64 := base64.StdEncoding.EncodeToString(blob); b64 != "" {
+			tokens = append(tokens, b64)
 		}
-		if rawStr := string(blob); rawStr != "" && strings.Contains(msg, rawStr) {
-			msg = strings.ReplaceAll(msg, rawStr, "[redacted]")
+		if rawB64 := base64.RawStdEncoding.EncodeToString(blob); rawB64 != "" {
+			tokens = append(tokens, rawB64)
+		}
+		if rawStr := string(blob); rawStr != "" {
+			tokens = append(tokens, rawStr)
+		}
+	}
+	for _, extra := range extras {
+		if extra != "" {
+			tokens = append(tokens, extra)
+		}
+	}
+	// Replace longest tokens first so full staged paths are redacted before
+	// shorter directory or filename substrings.
+	slices.SortFunc(tokens, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+	for _, tok := range tokens {
+		if tok != "" && strings.Contains(msg, tok) {
+			msg = strings.ReplaceAll(msg, tok, "[redacted]")
 		}
 	}
 	return errors.New(msg)
+}
+
+type stagedFile struct {
+	Dir      string
+	Path     string
+	Filename string
+}
+
+func (s stagedFile) Cleanup() {
+	if s.Path != "" {
+		_ = os.Remove(s.Path)
+	}
+	if s.Dir != "" {
+		_ = os.RemoveAll(s.Dir)
+	}
+}
+
+func sanitizeUploadFilename(rawName, mimeType string) string {
+	normalized := strings.ReplaceAll(strings.TrimSpace(rawName), `\`, "/")
+	base := filepath.Base(normalized)
+	if base == "." || base == "/" || base == ".." {
+		base = ""
+	}
+	var b strings.Builder
+	for _, r := range base {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	clean := strings.TrimLeft(b.String(), ".")
+	if len(clean) > 128 {
+		ext := filepath.Ext(clean)
+		if len(ext) > 16 {
+			ext = ""
+		}
+		clean = clean[:128-len(ext)] + ext
+	}
+	if clean == "" || clean == "." || clean == ".." {
+		if mimeType == "application/pdf" {
+			return "upload.pdf"
+		}
+		return "upload.bin"
+	}
+	return clean
+}
+
+// stageEphemeralFile materializes vault file bytes into a private 0700 temp
+// directory with a 0600 file and sanitized filename. Callers must defer
+// staged.Cleanup() immediately upon success.
+func stageEphemeralFile(file workflow.FileAttachment, content []byte) (stagedFile, error) {
+	dir, err := os.MkdirTemp("", "jarvis-file-stage-*")
+	if err != nil {
+		return stagedFile{}, errors.New("failed to create private staging directory")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return stagedFile{}, errors.New("failed to lock staging directory permissions")
+	}
+	filename := sanitizeUploadFilename(file.Filename, file.MIMEType)
+	path := filepath.Join(dir, filename)
+	if filepath.Dir(path) != dir {
+		_ = os.RemoveAll(dir)
+		return stagedFile{}, errors.New("staged upload filename escaped staging directory")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return stagedFile{}, errors.New("failed to create private staged file")
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.RemoveAll(dir)
+		return stagedFile{}, errors.New("failed to lock staged file permissions")
+	}
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		_ = os.RemoveAll(dir)
+		return stagedFile{}, errors.New("failed to write staged file")
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.RemoveAll(dir)
+		return stagedFile{}, errors.New("failed to sync staged file")
+	}
+	if err := f.Close(); err != nil {
+		_ = os.RemoveAll(dir)
+		return stagedFile{}, errors.New("failed to close staged file")
+	}
+	return stagedFile{Dir: dir, Path: path, Filename: filename}, nil
 }
 
 func (a *App) inputsInsertInput(ctx context.Context, req inputsInsertRequest) (inputsInsertResult, error) {
@@ -666,7 +845,7 @@ func (a *App) inputsInsertInput(ctx context.Context, req inputsInsertRequest) (i
 		return zero, err
 	}
 	if err = injector.VerifyTarget(ctx, req.Target); err != nil {
-		return zero, scrubInsertError(err, value.Display(), blob)
+		return zero, scrubInsertError(err, value.Display(), blob, value.File.Filename)
 	}
 	// Logged before the value leaves: a failed injection may still have typed it.
 	a.inputsMu.Lock()
@@ -686,7 +865,7 @@ func (a *App) inputsInsertInput(ctx context.Context, req inputsInsertRequest) (i
 		err = errors.New("unsupported inputs value type")
 	}
 	if err != nil {
-		return zero, scrubInsertError(err, value.Display(), blob)
+		return zero, scrubInsertError(err, value.Display(), blob, value.File.Filename)
 	}
 	return inputsInsertResult{
 		Injected: true,
@@ -706,8 +885,19 @@ type brokerInputInjector struct {
 	param       workflow.Parameter
 }
 
+func (b brokerInputInjector) requiredStepKind() string {
+	if b.param.Type == "file" {
+		return computer.ActionKindSetFile
+	}
+	return "set_value"
+}
+
 func (b brokerInputInjector) binding(target InsertTarget) (tenantBinding, error) {
-	if target.PID == 0 || target.Tenant == "" {
+	return b.nativeBinding(target, "set_value")
+}
+
+func (b brokerInputInjector) nativeBinding(target InsertTarget, stepKind string) (tenantBinding, error) {
+	if b.app == nil || target.PID == 0 || target.Tenant == "" {
 		return tenantBinding{}, errors.New("insert-input requires a target pid and the tenant of a reviewed desktop profile")
 	}
 	binding, err := b.app.profile(target.Tenant)
@@ -718,8 +908,14 @@ func (b brokerInputInjector) binding(target InsertTarget) (tenantBinding, error)
 	if b.app.inputsCatalogOf(binding.Profile) != b.application || !ok || bound != b.param {
 		return tenantBinding{}, fmt.Errorf("desktop profile %q does not draw on inputs application %q", target.Tenant, b.application)
 	}
+	if len(binding.Policy.Windows) == 0 && len(binding.Policy.WindowMatchers) == 0 {
+		return tenantBinding{}, errors.New("reviewed policy does not permit native desktop targets")
+	}
+	if target.Window != "" && !binding.Policy.AllowsWindow(target.Window) {
+		return tenantBinding{}, errors.New("target window is outside reviewed policy")
+	}
 	selector := workflow.Selector{Role: target.Role, Name: target.Name, Identifier: target.Identifier}
-	if !binding.Policy.AllowsStepKind("set_value") || !binding.Policy.AllowsEffect("read") ||
+	if !binding.Policy.AllowsStepKind(stepKind) || !binding.Policy.AllowsEffect("read") ||
 		!binding.Policy.AllowsEditable(selector) || !profileAllowsReadLadder(binding.Profile, selector) {
 		return tenantBinding{}, errors.New("target control is not a reviewed editable field")
 	}
@@ -732,6 +928,70 @@ func (b brokerInputInjector) binding(target InsertTarget) (tenantBinding, error)
 		return tenantBinding{}, errors.New("target control is not in the policy's sensitive_targets, so a capture would show the value")
 	}
 	return binding, nil
+}
+
+func (b brokerInputInjector) browserBinding(target InsertTarget, stepKind string) (tenantBinding, string, DOMSelector, error) {
+	if b.app == nil || target.Tenant == "" || strings.TrimSpace(target.Origin) == "" {
+		return tenantBinding{}, "", DOMSelector{}, errors.New("browser insert-input requires a target tenant and origin")
+	}
+	origin, err := CanonicalOrigin(target.Origin)
+	if err != nil {
+		return tenantBinding{}, "", DOMSelector{}, err
+	}
+	binding, err := b.app.browserProfile(target.Tenant)
+	if err != nil {
+		return tenantBinding{}, "", DOMSelector{}, err
+	}
+	bound, ok := parameterByName(binding.Profile.Parameters, b.param.Name)
+	if b.app.inputsCatalogOf(binding.Profile) != b.application || !ok || bound != b.param {
+		return tenantBinding{}, "", DOMSelector{}, fmt.Errorf("browser profile %q does not draw on inputs application %q", target.Tenant, b.application)
+	}
+	if len(binding.Policy.AllowedOrigins) == 0 {
+		return tenantBinding{}, "", DOMSelector{}, errors.New("reviewed policy does not permit browser targets")
+	}
+	if !binding.Policy.AllowsOrigin(origin) {
+		return tenantBinding{}, "", DOMSelector{}, fmt.Errorf("%w: %q", ErrOriginDisallowedByPolicy, origin)
+	}
+	if !binding.Policy.AllowsStepKind(stepKind) || !binding.Policy.AllowsEffect("read") {
+		return tenantBinding{}, "", DOMSelector{}, fmt.Errorf("reviewed policy does not permit step kind %q", stepKind)
+	}
+	domSel := DOMSelector{
+		CSSSelector: target.CSSSelector,
+		FrameOrigin: target.FrameOrigin,
+		Role:        target.Role,
+		Name:        target.Name,
+		Identifier:  target.Identifier,
+	}
+	if !binding.Policy.AllowsDOMSelector(domSel, true) {
+		return tenantBinding{}, "", DOMSelector{}, errors.New("browser target selector is not a reviewed editable field")
+	}
+	if !slices.ContainsFunc(binding.Policy.SensitiveTargets, func(s PolicySelector) bool {
+		if s.CSSSelector == "" && s.Role == "" && s.Name == "" && s.Identifier == "" {
+			return false
+		}
+		if s.CSSSelector != "" && s.CSSSelector != domSel.CSSSelector {
+			return false
+		}
+		if len(s.ShadowPath) > 0 && !slices.Equal(s.ShadowPath, domSel.ShadowPath) {
+			return false
+		}
+		if s.FrameOrigin != "" && s.FrameOrigin != domSel.FrameOrigin {
+			return false
+		}
+		if s.Role != "" && s.Role != domSel.Role {
+			return false
+		}
+		if s.Name != "" && s.Name != domSel.Name {
+			return false
+		}
+		if s.Identifier != "" && s.Identifier != domSel.Identifier {
+			return false
+		}
+		return true
+	}) {
+		return tenantBinding{}, "", DOMSelector{}, errors.New("browser target control is not in the policy's sensitive_targets")
+	}
+	return binding, origin, domSel, nil
 }
 
 // inputsCatalogOf names the inputs application a desktop profile's parameters
@@ -779,7 +1039,11 @@ func (b brokerInputInjector) matchNode(obs computer.Observation, target InsertTa
 // withTarget opens a session on the reviewed window, finds the one matching
 // control in a fresh observation and hands it to use, which may be nil.
 func (b brokerInputInjector) withTarget(ctx context.Context, target InsertTarget, use func(*computer.Client, computer.Session, string, computer.Node) error) (err error) {
-	binding, err := b.binding(target)
+	return b.withNativeTarget(ctx, target, "set_value", use)
+}
+
+func (b brokerInputInjector) withNativeTarget(ctx context.Context, target InsertTarget, stepKind string, use func(*computer.Client, computer.Session, string, computer.Node) error) (err error) {
+	binding, err := b.nativeBinding(target, stepKind)
 	if err != nil {
 		return err
 	}
@@ -817,12 +1081,53 @@ func (b brokerInputInjector) withTarget(ctx context.Context, target InsertTarget
 }
 
 func (b brokerInputInjector) VerifyTarget(ctx context.Context, target InsertTarget) error {
-	return b.withTarget(ctx, target, nil)
+	if err := target.validate(); err != nil {
+		return err
+	}
+	stepKind := b.requiredStepKind()
+	if target.targetSurface() == InsertSurfaceBrowser {
+		binding, origin, domSel, err := b.browserBinding(target, stepKind)
+		if err != nil {
+			return err
+		}
+		adapter := b.app.getBrowserAdapter()
+		if adapter == nil {
+			return errors.New("browser file injection requires a configured browser adapter")
+		}
+		bridge, err := NewPolicyGatedBrowserBridge(binding.Policy, adapter)
+		if err != nil {
+			return err
+		}
+		res, err := bridge.QueryDOM(ctx, DOMQueryRequest{
+			ExpectedOrigin: origin,
+			Selector:       domSel,
+			Budget:         DefaultDOMBudget(),
+		})
+		if err != nil {
+			return err
+		}
+		if res.Truncated || len(res.Nodes) != 1 {
+			return fmt.Errorf("browser target verification matched %d controls, want 1", len(res.Nodes))
+		}
+		if res.Nodes[0].Disabled {
+			return errors.New("browser target control is disabled")
+		}
+		return nil
+	}
+	return b.withNativeTarget(ctx, target, stepKind, func(_ *computer.Client, session computer.Session, _ string, _ computer.Node) error {
+		if stepKind == computer.ActionKindSetFile && !session.HasCapability(computer.CapabilityFileInjection) {
+			return errors.New("native broker session does not advertise file injection capability")
+		}
+		return nil
+	})
 }
 
 // InjectText finds the control again rather than trusting VerifyTarget, whose
 // session is over.
 func (b brokerInputInjector) InjectText(ctx context.Context, target InsertTarget, text string) error {
+	if target.targetSurface() == InsertSurfaceBrowser {
+		return errors.New("text injection on browser targets is not supported by brokerInputInjector")
+	}
 	return b.withTarget(ctx, target, func(client *computer.Client, session computer.Session, observationID string, node computer.Node) error {
 		actionID, err := identifier()
 		if err != nil {
@@ -847,8 +1152,98 @@ func (b brokerInputInjector) InjectText(ctx context.Context, target InsertTarget
 	})
 }
 
-func (b brokerInputInjector) InjectFile(_ context.Context, _ InsertTarget, _ workflow.FileAttachment, _ []byte) error {
-	return errors.New("file target injection requires a configured file injector")
+// InjectFile routes blind file injection strictly by target surface: web
+// targets go through PolicyGatedBrowserBridge.WriteFile and native desktop
+// targets go through Manvi computer.Action{Kind: "set_file", Sensitive: true}
+// when the session negotiates CapabilityFileInjection. Policy checks and
+// capability checks complete before any vault bytes are staged to disk.
+func (b brokerInputInjector) InjectFile(ctx context.Context, target InsertTarget, file workflow.FileAttachment, content []byte) error {
+	if err := target.validate(); err != nil {
+		return scrubInsertError(err, "", content, file.Filename)
+	}
+	switch target.targetSurface() {
+	case InsertSurfaceBrowser:
+		return b.injectFileBrowser(ctx, target, file, content)
+	case InsertSurfaceNative:
+		return b.injectFileNative(ctx, target, file, content)
+	default:
+		return errors.New("unsupported file injection target surface")
+	}
+}
+
+func (b brokerInputInjector) injectFileBrowser(ctx context.Context, target InsertTarget, file workflow.FileAttachment, content []byte) error {
+	binding, origin, domSel, err := b.browserBinding(target, computer.ActionKindSetFile)
+	if err != nil {
+		return scrubInsertError(err, "", content, file.Filename)
+	}
+	adapter := b.app.getBrowserAdapter()
+	if adapter == nil {
+		return errors.New("browser file injection requires a configured browser adapter")
+	}
+	bridge, err := NewPolicyGatedBrowserBridge(binding.Policy, adapter)
+	if err != nil {
+		return scrubInsertError(err, "", content, file.Filename)
+	}
+	// Verify live origin/URL before staging any bytes to disk.
+	if _, err := bridge.checkCurrentTarget(ctx, origin); err != nil {
+		return scrubInsertError(err, "", content, file.Filename)
+	}
+	stage, err := stageEphemeralFile(file, content)
+	if err != nil {
+		return scrubInsertError(err, "", content, file.Filename)
+	}
+	defer stage.Cleanup()
+
+	_, err = bridge.WriteFile(ctx, DOMFileWriteRequest{
+		ExpectedOrigin: origin,
+		Selector:       domSel,
+		Files:          []string{stage.Path},
+		VerifyReadback: true,
+		Budget:         DefaultDOMBudget(),
+	})
+	if err != nil {
+		return scrubInsertError(err, "", content, stage.Path, stage.Dir, stage.Filename, file.Filename)
+	}
+	return nil
+}
+
+func (b brokerInputInjector) injectFileNative(ctx context.Context, target InsertTarget, file workflow.FileAttachment, content []byte) error {
+	err := b.withNativeTarget(ctx, target, computer.ActionKindSetFile, func(client *computer.Client, session computer.Session, observationID string, node computer.Node) error {
+		if !session.HasCapability(computer.CapabilityFileInjection) {
+			return errors.New("native broker session does not advertise file injection capability")
+		}
+		stage, err := stageEphemeralFile(file, content)
+		if err != nil {
+			return scrubInsertError(err, "", content, file.Filename)
+		}
+		defer stage.Cleanup()
+
+		actionID, err := identifier()
+		if err != nil {
+			return scrubInsertError(err, "", content, stage.Path, stage.Dir, stage.Filename, file.Filename)
+		}
+		filePath := stage.Path
+		receipt, err := client.Act(ctx, session, computer.Action{
+			ActionID:      actionID,
+			ObservationID: observationID,
+			TargetID:      node.ID,
+			Kind:          computer.ActionKindSetFile,
+			Effect:        "read",
+			FilePath:      &filePath,
+			Sensitive:     true,
+		})
+		if err != nil {
+			return scrubInsertError(err, "", content, stage.Path, stage.Dir, stage.Filename, file.Filename)
+		}
+		if receipt.Delivery != "sent" {
+			return scrubInsertError(fmt.Errorf("insert-input was not confirmed (delivery %q)", receipt.Delivery), "", content, stage.Path, stage.Dir, stage.Filename, file.Filename)
+		}
+		return nil
+	})
+	if err != nil {
+		return scrubInsertError(err, "", content, file.Filename)
+	}
+	return nil
 }
 
 func (a *App) inputsList(ctx context.Context, application string) ([]string, error) {

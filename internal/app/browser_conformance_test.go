@@ -668,6 +668,9 @@ func (s *scriptedAdapter) QueryDOM(context.Context, DOMQueryRequest) (DOMQueryRe
 func (s *scriptedAdapter) WriteDOM(context.Context, DOMWriteRequest) (DOMWriteResult, error) {
 	return s.write, nil
 }
+func (s *scriptedAdapter) WriteFile(context.Context, DOMFileWriteRequest) (DOMWriteResult, error) {
+	return s.write, nil
+}
 func (s *scriptedAdapter) VerifyReadback(context.Context, string) (ReadbackResult, error) {
 	return ReadbackResult{}, nil
 }

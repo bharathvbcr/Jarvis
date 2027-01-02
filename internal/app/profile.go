@@ -24,6 +24,11 @@ const InputsApplication = "vani"
 // window title is not this marker and is not a successful desktop load.
 const ProfileKindInputs = "inputs"
 
+// ProfileKindBrowser marks a browser-only profile loaded for browser surface
+// operations (such as blind file injection into web forms). The desktop loader
+// refuses it so browser-only profiles can never attach to OS windows.
+const ProfileKindBrowser = "browser"
+
 // ErrDesktopRefusesInputs is returned by the desktop loader. Drift and qualify
 // load profiles through that loader, so an inputs profile cannot be admitted
 // by leaving its window title empty.
@@ -223,6 +228,77 @@ func (a *App) profile(tenant string) (tenantBinding, error) {
 		}
 		out.Overlays = append(out.Overlays, tenantOverlay{Path: path, Bytes: overlayRaw, Overlay: o})
 	}
+	return a.adapterFor(p.Application).NarrowBinding(a, out)
+}
+
+// browserProfile loads a reviewed profile for browser-surface operations. It
+// accepts either a kind="browser" profile (which has no OS window and relies on
+// Policy.AllowedOrigins) or a hybrid desktop+browser profile loaded via profile().
+func (a *App) browserProfile(tenant string) (tenantBinding, error) {
+	var out tenantBinding
+	if err := validTenantID(tenant); err != nil {
+		return out, err
+	}
+	raw, err := readBounded(filepath.Join(a.cfg.Root, "profiles", tenant+".json"), 1<<20)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, fmt.Errorf("unknown tenant binding %q", tenant)
+		}
+		return out, err
+	}
+	var p Profile
+	if err = workflow.DecodeStrict(raw, &p); err != nil {
+		return out, err
+	}
+	if p.Kind != ProfileKindBrowser {
+		return a.profile(tenant)
+	}
+	if p.SchemaVersion != 1 || p.Tenant != tenant || p.Application == "" {
+		return out, errors.New("profile identity mismatch")
+	}
+	if p.WindowTitle != "" || p.WindowMatcher != nil {
+		return out, errors.New("browser profile must not declare a desktop window matcher")
+	}
+	if err = validateParameterList(p.Parameters, false); err != nil {
+		return out, err
+	}
+	if p.InputsApplication != "" {
+		inputsBinding, err := a.inputsProfile(p.InputsApplication)
+		if err != nil {
+			return out, fmt.Errorf("profile inputs_application %q: %w", p.InputsApplication, err)
+		}
+		merged, err := mergeInputsParameters(p.Parameters, inputsBinding.Profile.Parameters)
+		if err != nil {
+			return out, err
+		}
+		p.Parameters = merged
+	}
+	if p.Policy == "" {
+		p.Policy = p.Application
+	}
+	if p.Policy != p.Application {
+		return out, errors.New("profile policy reference must match application")
+	}
+	supported := false
+	for _, platform := range p.Platforms {
+		if platform == runtime.GOOS {
+			supported = true
+		}
+	}
+	if !supported {
+		return out, errors.New("profile does not support this platform")
+	}
+	policy, policyBytes, policySHA, err := a.loadPolicy(p.Policy)
+	if err != nil {
+		return out, err
+	}
+	if policy.Application != p.Application {
+		return out, errors.New("profile application does not match reviewed policy")
+	}
+	if len(policy.AllowedOrigins) == 0 {
+		return out, errors.New("browser profile policy requires at least one allowed origin")
+	}
+	out = tenantBinding{Profile: p, Policy: policy, PolicyBytes: policyBytes, PolicySHA256: policySHA, BindingBytes: raw}
 	return a.adapterFor(p.Application).NarrowBinding(a, out)
 }
 

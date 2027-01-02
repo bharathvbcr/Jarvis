@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/png"
 	"os"
@@ -130,7 +131,22 @@ func TestMain(m *testing.M) {
 			if json.Unmarshal(r.Payload, &attachReq) == nil && attachReq.PID != 0 {
 				window.PID = attachReq.PID
 			}
-			result, encodeErr = json.Marshal(computer.Session{ID: "s", RunID: r.RunID, Epoch: 1, Window: window, Mode: attachReq.Mode})
+			var caps []string
+			if rawCaps := os.Getenv("JARVIS_DIAGNOSTIC_CAPABILITIES"); rawCaps != "" {
+				for _, c := range strings.Split(rawCaps, ",") {
+					if trimmed := strings.TrimSpace(c); trimmed != "" {
+						caps = append(caps, trimmed)
+					}
+				}
+			}
+			result, encodeErr = json.Marshal(struct {
+				ID           string               `json:"session_id"`
+				RunID        string               `json:"run_id"`
+				Epoch        uint64               `json:"epoch"`
+				Window       computer.Window      `json:"window"`
+				Mode         computer.SessionMode `json:"mode,omitempty"`
+				Capabilities []string             `json:"capabilities,omitempty"`
+			}{"s", r.RunID, 1, window, attachReq.Mode, caps})
 		case "observe":
 			if os.Getenv("JARVIS_DIAGNOSTIC_BLOCK") == "1" {
 				time.Sleep(10 * time.Second)
@@ -216,6 +232,43 @@ func TestMain(m *testing.M) {
 				if os.WriteFile(path, r.Payload, 0600) != nil {
 					os.Exit(4)
 				}
+			}
+			if checkLog := os.Getenv("JARVIS_DIAGNOSTIC_FILE_CHECK_LOG"); checkLog != "" && action.FilePath != nil {
+				st, stErr := os.Stat(*action.FilePath)
+				dirSt, dirErr := os.Stat(filepath.Dir(*action.FilePath))
+				rawFile, readErr := os.ReadFile(*action.FilePath)
+				rec := map[string]any{
+					"path":      *action.FilePath,
+					"file_err":  fmt.Sprint(stErr),
+					"dir_err":   fmt.Sprint(dirErr),
+					"read_err":  fmt.Sprint(readErr),
+					"size":      len(rawFile),
+					"file_mode": "",
+					"dir_mode":  "",
+				}
+				if stErr == nil {
+					rec["file_mode"] = fmt.Sprintf("%04o", st.Mode().Perm())
+				}
+				if dirErr == nil {
+					rec["dir_mode"] = fmt.Sprintf("%04o", dirSt.Mode().Perm())
+				}
+				if rawCheck, merr := json.Marshal(rec); merr == nil {
+					_ = os.WriteFile(checkLog, rawCheck, 0600)
+				}
+			}
+			if os.Getenv("JARVIS_DIAGNOSTIC_ACT_FAIL_LEAK") == "1" && action.FilePath != nil {
+				rawFile, _ := os.ReadFile(*action.FilePath)
+				msg := fmt.Sprintf("native upload failed for %s (%s) dir=%s raw=%s b64=%s",
+					*action.FilePath, filepath.Base(*action.FilePath), filepath.Dir(*action.FilePath),
+					string(rawFile), base64.StdEncoding.EncodeToString(rawFile))
+				if encoder.Encode(struct {
+					ID    string               `json:"id"`
+					OK    bool                 `json:"ok"`
+					Error computer.BrokerError `json:"error"`
+				}{r.ID, false, computer.BrokerError{Code: "file_upload_failed", Delivery: "not_sent", Message: msg}}) != nil {
+					os.Exit(3)
+				}
+				continue
 			}
 			delivery := os.Getenv("JARVIS_DIAGNOSTIC_ACT_DELIVERY")
 			if delivery == "" {

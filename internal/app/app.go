@@ -92,6 +92,7 @@ type App struct {
 	humanActs             atomic.Uint64
 	approvalGate          InsertApprovalGate
 	inputInjector         InputInjector
+	browserAdapter        BrowserDOMAdapter
 	// uiReplayHook stands in for a tier that uses the application, in tests.
 	uiReplayHook func(*runEntry, *workflow.Program) error
 }

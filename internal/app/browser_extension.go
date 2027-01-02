@@ -203,6 +203,27 @@ func (a *ExtensionBrowserAdapter) WriteDOM(ctx context.Context, req DOMWriteRequ
 	return out, err
 }
 
+func (a *ExtensionBrowserAdapter) WriteFile(ctx context.Context, req DOMFileWriteRequest) (DOMWriteResult, error) {
+	wire := struct {
+		Op             string      `json:"op"`
+		ExpectedOrigin string      `json:"expected_origin"`
+		Selector       DOMSelector `json:"selector"`
+		Files          []string    `json:"files"`
+		VerifyReadback bool        `json:"verify_readback"`
+		Budget         DOMBudget   `json:"budget"`
+	}{
+		Op:             "dom_write_file",
+		ExpectedOrigin: req.ExpectedOrigin,
+		Selector:       req.Selector,
+		Files:          req.Files,
+		VerifyReadback: req.VerifyReadback,
+		Budget:         req.Budget.Clamped(),
+	}
+	var out DOMWriteResult
+	err := a.call(ctx, wire, &out)
+	return out, err
+}
+
 func (a *ExtensionBrowserAdapter) VerifyReadback(ctx context.Context, expectedOrigin string) (ReadbackResult, error) {
 	wire := map[string]any{
 		"op":              "dom_readback",
