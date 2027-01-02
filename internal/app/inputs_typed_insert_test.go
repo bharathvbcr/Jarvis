@@ -417,6 +417,83 @@ func TestBrokerInjectorRefusesFilesAndBareTargets(t *testing.T) {
 	}
 }
 
+func TestBrokerInputInjectorUsesSemanticObserveWithoutScreenshot(t *testing.T) {
+	root := t.TempDir()
+	installVaniInputs(t, root)
+	write := func(rel string, v any) {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("policies/"+VaniDesktopApplication+".json", PolicyDocument{
+		SchemaVersion:      1,
+		Application:        VaniDesktopApplication,
+		Windows:            []string{"Diagnostic bank"},
+		ReadOnlyTargets:    []PolicySelector{{Role: "text_field", Name: "Email"}},
+		EditableFields:     []PolicySelector{{Role: "text_field", Name: "Email"}},
+		SensitiveTargets:   []PolicySelector{{Role: "text_field", Name: "Email"}},
+		PermittedStepKinds: []string{"set_value"},
+		PermittedEffects:   []string{"read"},
+	})
+	write("profiles/"+VaniDesktopApplication+".json", Profile{
+		SchemaVersion: 1, Tenant: VaniDesktopApplication, Application: VaniDesktopApplication,
+		Platforms: []string{runtime.GOOS}, WindowTitle: "Diagnostic bank",
+		ReadOnlyTargets: []computer.Selector{{Role: "text_field", Name: "Email"}},
+	})
+
+	observeLog := filepath.Join(t.TempDir(), "observe.log")
+	t.Setenv("JARVIS_DIAGNOSTIC_BROKER", "1")
+	t.Setenv("JARVIS_DIAGNOSTIC_EDITABLE", "1")
+	t.Setenv("JARVIS_DIAGNOSTIC_OBSERVE_LOG", observeLog)
+
+	a, err := New(context.Background(), Config{Root: root, Broker: os.Args[0], Operator: OperatorAgent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	inj := brokerInputInjector{
+		app:         a,
+		application: InputsApplication,
+		param:       workflow.Parameter{Name: "email", Type: "string", Sensitive: true},
+	}
+	target := InsertTarget{Tenant: VaniDesktopApplication, PID: 4242, Role: "text_field", Name: "Email"}
+	if err := inj.VerifyTarget(context.Background(), target); err != nil {
+		t.Fatalf("VerifyTarget failed with semantic nil-screenshot observation: %v", err)
+	}
+	if err := inj.InjectText(context.Background(), target, "ada@example.com"); err != nil {
+		t.Fatalf("InjectText failed with semantic nil-screenshot observation: %v", err)
+	}
+
+	logged, err := os.ReadFile(observeLog)
+	if err != nil {
+		t.Fatalf("read observe log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d observe requests, want 2 (VerifyTarget + InjectText): %q", len(lines), string(logged))
+	}
+	for i, line := range lines {
+		var req struct {
+			Mode computer.ObservationMode `json:"mode"`
+		}
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			t.Fatalf("observe log line %d: %v (%s)", i, err, line)
+		}
+		if req.Mode != computer.ObservationModeSemantic {
+			t.Fatalf("observe request %d mode = %q, want %q", i, req.Mode, computer.ObservationModeSemantic)
+		}
+	}
+}
+
 // Blobs are named by content, so deleting one application's copy must not
 // remove a file another application still names.
 func TestInputsBlobSurvivesWhileAnotherApplicationNamesIt(t *testing.T) {

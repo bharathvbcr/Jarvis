@@ -148,3 +148,63 @@ func TestUnknownReobservationRejectsStaleForeignIncompleteAndMissingCapture(t *t
 		})
 	}
 }
+
+type modeObserverFunc struct {
+	observeCalled bool
+	modes         []computer.ObservationMode
+	fn            func(context.Context, computer.Session, computer.ObservationMode) (computer.Observation, error)
+}
+
+func (m *modeObserverFunc) Observe(ctx context.Context, s computer.Session) (computer.Observation, error) {
+	m.observeCalled = true
+	return m.fn(ctx, s, computer.ObservationModeBracketed)
+}
+
+func (m *modeObserverFunc) ObserveMode(ctx context.Context, s computer.Session, mode computer.ObservationMode) (computer.Observation, error) {
+	m.modes = append(m.modes, mode)
+	return m.fn(ctx, s, mode)
+}
+
+func TestUnknownReobservationUsesSemanticModeObserverWithoutScreenshot(t *testing.T) {
+	s, p, state, o := reconciliationFixture(t)
+	o.Mode = computer.ObservationModeSemantic
+	o.Screenshot = nil
+
+	observer := &modeObserverFunc{
+		fn: func(_ context.Context, got computer.Session, mode computer.ObservationMode) (computer.Observation, error) {
+			if got != s {
+				t.Fatal("session mismatch")
+			}
+			if mode != computer.ObservationModeSemantic {
+				t.Fatalf("mode = %q, want %q", mode, computer.ObservationModeSemantic)
+			}
+			o.CapturedAtMillis = uint64(time.Now().UnixMilli())
+			o.TreeAtMillis = o.CapturedAtMillis
+			return o, nil
+		},
+	}
+
+	report, safe := observeUnknown(context.Background(), observer, s, p, state, "change")
+	if observer.observeCalled {
+		t.Fatal("legacy Observe was called on a computer.ModeObserver")
+	}
+	if len(observer.modes) != 1 || observer.modes[0] != computer.ObservationModeSemantic {
+		t.Fatalf("ObserveMode modes = %v, want [semantic]", observer.modes)
+	}
+	if report.Status != "observed" || safe == nil || safe.Screenshot != nil {
+		t.Fatalf("unexpected semantic reconciliation result: report=%+v safe=%+v", report, safe)
+	}
+	if string(report.ObservedFacts["ui.Status"]) != `"Created successfully"` {
+		t.Fatalf("observed UI acknowledgment missing: %+v", report.ObservedFacts)
+	}
+	raw, err := json.Marshal(struct {
+		Report      Reconciliation
+		Observation *computer.Observation
+	}{report, safe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "synthetic-secret") {
+		t.Fatal("raw private value escaped semantic reconciliation sanitization")
+	}
+}

@@ -145,6 +145,9 @@ func run() (returnErr error) {
 	idleWait := flag.Duration("idle-wait", -1, "required continuous desktop idle duration before starting trials (-1=auto: 3s on macOS non-interactive, 0=skip)")
 	idleTimeout := flag.Duration("idle-timeout", 15*time.Second, "maximum time to wait for an idle desktop during the pre-campaign check")
 	applyCatalog := flag.Bool("apply-catalog", false, "fail when the campaign's stability cannot be recorded on the registered capability; without it that is only reported")
+	maxP50MS := flag.Int64("max-p50-ms", 0, "maximum allowed total p50 latency in milliseconds (0 disables)")
+	maxP95MS := flag.Int64("max-p95-ms", 0, "maximum allowed total p95 latency in milliseconds (0 disables)")
+	maxObservationP95MS := flag.Int64("max-observation-p95-ms", 0, "maximum allowed observation p95 latency in milliseconds (0 disables)")
 	flag.Parse()
 	if *boundaries {
 		return checkBoundaries()
@@ -154,6 +157,14 @@ func run() (returnErr error) {
 	}
 	if *compare != "" {
 		return compareReports(*compare, os.Stdout)
+	}
+	budgets := latencyBudgets{
+		MaxP50Millis:            *maxP50MS,
+		MaxP95Millis:            *maxP95MS,
+		MaxObservationP95Millis: *maxObservationP95MS,
+	}
+	if err := validateLatencyBudgets(budgets); err != nil {
+		return err
 	}
 	tenantNames, err := validateOptions(*count, *tenants, *scenario, *pid, *oracleState, *timeout)
 	if err != nil {
@@ -444,8 +455,53 @@ func run() (returnErr error) {
 	if !r.CampaignPassed {
 		return errors.New("campaign contains failed or blocked trials; see preserved report")
 	}
+	if err := checkLatencyBudgets(r.LatencyPercentiles, budgets); err != nil {
+		return err
+	}
 	if *applyCatalog && stabilityErr != nil {
 		return fmt.Errorf("--apply-catalog: %w", stabilityErr)
+	}
+	return nil
+}
+
+type latencyBudgets struct {
+	MaxP50Millis            int64
+	MaxP95Millis            int64
+	MaxObservationP95Millis int64
+}
+
+func validateLatencyBudgets(b latencyBudgets) error {
+	if b.MaxP50Millis < 0 {
+		return fmt.Errorf("--max-p50-ms must be >= 0 (got %d)", b.MaxP50Millis)
+	}
+	if b.MaxP95Millis < 0 {
+		return fmt.Errorf("--max-p95-ms must be >= 0 (got %d)", b.MaxP95Millis)
+	}
+	if b.MaxObservationP95Millis < 0 {
+		return fmt.Errorf("--max-observation-p95-ms must be >= 0 (got %d)", b.MaxObservationP95Millis)
+	}
+	return nil
+}
+
+func checkLatencyBudgets(p *phasePercentiles, b latencyBudgets) error {
+	if b.MaxP50Millis == 0 && b.MaxP95Millis == 0 && b.MaxObservationP95Millis == 0 {
+		return nil
+	}
+	if p == nil {
+		return errors.New("latency budget configured but no latency percentiles were recorded")
+	}
+	var breaches []string
+	if b.MaxP50Millis > 0 && p.Total.P50Millis > b.MaxP50Millis {
+		breaches = append(breaches, fmt.Sprintf("total p50_ms=%d exceeds --max-p50-ms=%d", p.Total.P50Millis, b.MaxP50Millis))
+	}
+	if b.MaxP95Millis > 0 && p.Total.P95Millis > b.MaxP95Millis {
+		breaches = append(breaches, fmt.Sprintf("total p95_ms=%d exceeds --max-p95-ms=%d", p.Total.P95Millis, b.MaxP95Millis))
+	}
+	if b.MaxObservationP95Millis > 0 && p.Observation.P95Millis > b.MaxObservationP95Millis {
+		breaches = append(breaches, fmt.Sprintf("observation p95_ms=%d exceeds --max-observation-p95-ms=%d", p.Observation.P95Millis, b.MaxObservationP95Millis))
+	}
+	if len(breaches) > 0 {
+		return fmt.Errorf("latency budget exceeded: %s", strings.Join(breaches, "; "))
 	}
 	return nil
 }

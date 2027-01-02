@@ -31,6 +31,24 @@ type reconciliationObserver interface {
 	Observe(context.Context, computer.Session) (computer.Observation, error)
 }
 
+// observeWithMode requests an explicit observation mode when observer
+// implements computer.ModeObserver, falling back to Observe for legacy
+// observers or test doubles. A bracketed request never accepts a semantic
+// observation.
+func observeWithMode(ctx context.Context, observer reconciliationObserver, session computer.Session, mode computer.ObservationMode) (computer.Observation, error) {
+	if mo, ok := observer.(computer.ModeObserver); ok {
+		obs, err := mo.ObserveMode(ctx, session, mode)
+		if err != nil {
+			return obs, err
+		}
+		if mode == computer.ObservationModeBracketed && obs.Mode == computer.ObservationModeSemantic {
+			return computer.Observation{}, errors.New("broker returned semantic observation for bracketed request")
+		}
+		return obs, nil
+	}
+	return observer.Observe(ctx, session)
+}
+
 func observeUnknown(ctx context.Context, observer reconciliationObserver, session computer.Session, privacy computer.PrivacyPolicy, state workflow.State, actionID string) (Reconciliation, *computer.Observation) {
 	report := Reconciliation{Status: "unavailable", RunID: state.RunID, SessionID: state.SessionID, Epoch: state.Epoch, ActionID: actionID, Acceptance: "incomplete", ObservedFacts: map[string]json.RawMessage{}}
 	if state.Phase != workflow.Unknown || actionID == "" || session.RunID != state.RunID || session.ID != state.SessionID || session.Epoch != state.Epoch {
@@ -42,7 +60,7 @@ func observeUnknown(ctx context.Context, observer reconciliationObserver, sessio
 	captureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	started := uint64(time.Now().UnixMilli())
-	raw, err := observer.Observe(captureCtx, session)
+	raw, err := observeWithMode(captureCtx, observer, session, computer.ObservationModeSemantic)
 	if err == nil {
 		err = captureCtx.Err()
 	}

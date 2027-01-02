@@ -175,6 +175,9 @@ jobs:
             --n 20 \
             --tenants north,south \
             --scenario balance \
+            --max-p50-ms 7000 \
+            --max-p95-ms 9000 \
+            --max-observation-p95-ms 3000 \
             --out build/qualification/linux-ci-balance-40.json
 
       - name: Run Linux X11 fault campaigns

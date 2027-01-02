@@ -94,11 +94,12 @@ func sanitizeObservationForMemory(o computer.Observation, privacy computer.Priva
 		}
 		return text
 	}
-	// Never feed real screenshots into memory sanitization. A window needs a
-	// frame for computer.Sanitize to run its node redaction, so it gets a 1x1
-	// placeholder; any other surface is sanitized without one.
+	// Never feed real screenshots into memory sanitization. A bracketed window
+	// capture needs a frame for computer.Sanitize to run its node redaction, so
+	// it gets a 1x1 placeholder; semantic observations and non-window surfaces
+	// are sanitized without one.
 	o.Screenshot = nil
-	if o.Surface.RequiresScreenshot() {
+	if o.Mode != computer.ObservationModeSemantic && o.Surface.RequiresScreenshot() {
 		o.Screenshot = &computer.Screenshot{MIMEType: "image/png", Base64: minimal1x1PNGBase64, Width: 1, Height: 1}
 	}
 	sanitized, err := computer.Sanitize(o, privacy)
