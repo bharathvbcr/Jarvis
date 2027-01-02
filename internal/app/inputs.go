@@ -805,7 +805,12 @@ func (b brokerInputInjector) withTarget(ctx context.Context, target InsertTarget
 		return err
 	}
 	defer as.close(&err, nil)
-	obs, err := as.client.Observe(ctx, as.session)
+	var obs computer.Observation
+	if use == nil {
+		obs, err = observeSemantic(ctx, as.client, as.session)
+	} else {
+		obs, err = as.client.Observe(ctx, as.session)
+	}
 	if err != nil {
 		return err
 	}

@@ -35,16 +35,18 @@ type lumaDiff struct {
 // computer.LumaGate) samples points and brightness, so it misses a small label
 // and a change of hue alone. It reports where a changed frame differs.
 type lumaFrameGate struct {
-	mu        sync.Mutex
-	width     int
-	height    int
-	threshold uint8
-	hasPrev   bool
-	prevW     uint32
-	prevH     uint32
-	prev      []uint8
-	prevSum   [sha256.Size]byte
-	skips     int
+	mu            sync.Mutex
+	width         int
+	height        int
+	threshold     uint8
+	hasPrev       bool
+	prevW         uint32
+	prevH         uint32
+	prev          []uint8
+	prevSum       [sha256.Size]byte
+	baselineObsID string
+	lastObsID     string
+	skips         int
 	// ax encodes the controls against the last tree the model was given.
 	ax *axdiff.Encoder
 }
@@ -66,6 +68,8 @@ func (g *lumaFrameGate) reset() {
 	g.hasPrev = false
 	g.prev = nil
 	g.prevW, g.prevH = 0, 0
+	g.baselineObsID = ""
+	g.lastObsID = ""
 	if g.ax != nil {
 		g.ax = axdiff.NewEncoder()
 	}
@@ -207,7 +211,42 @@ func (g *lumaFrameGate) evaluateImage(img image.Image, sum [sha256.Size]byte) lu
 	}
 }
 
+func (g *lumaFrameGate) skipUnchangedObservation(o computer.Observation) bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.hasPrev {
+		return false
+	}
+	if !capture.IsUnchangedFrom(o, g.lastObsID) && !capture.IsUnchangedFrom(o, g.baselineObsID) {
+		return false
+	}
+	g.skips++
+	if o.ID != "" {
+		g.lastObsID = o.ID
+	}
+	return true
+}
+
+func (g *lumaFrameGate) noteObservedID(obsID string, changed bool) {
+	if g == nil || obsID == "" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.lastObsID = obsID
+	if changed || g.baselineObsID == "" {
+		g.baselineObsID = obsID
+	}
+}
+
 func (g *lumaFrameGate) evaluatePNG(pngBytes []byte) (lumaDiff, error) {
+	return g.evaluatePNGForObservation("", pngBytes)
+}
+
+func (g *lumaFrameGate) evaluatePNGForObservation(obsID string, pngBytes []byte) (lumaDiff, error) {
 	if len(pngBytes) == 0 {
 		return lumaDiff{Changed: true}, errors.New("empty png")
 	}
@@ -215,7 +254,9 @@ func (g *lumaFrameGate) evaluatePNG(pngBytes []byte) (lumaDiff, error) {
 	if err != nil {
 		return lumaDiff{Changed: true}, err
 	}
-	return g.evaluateImage(img, sha256.Sum256(pngBytes)), nil
+	diff := g.evaluateImage(img, sha256.Sum256(pngBytes))
+	g.noteObservedID(obsID, diff.Changed)
+	return diff, nil
 }
 
 // encode gives the controls as changes against the last tree the model got, or
@@ -240,13 +281,26 @@ func (g *lumaFrameGate) encode(o computer.Observation) string {
 // does not decode.
 func formatDiscoveryObservationResult(o computer.Observation, gate *lumaFrameGate) (tools.Result, lumaDiff) {
 	diff := lumaDiff{Changed: true}
-	pngBytes, err := capture.PNG(o)
-	if err != nil {
-		return tools.Result{Text: err.Error(), IsError: true}, diff
-	}
-	if gate != nil && len(pngBytes) > 0 {
-		if evaluated, evalErr := gate.evaluatePNG(pngBytes); evalErr == nil {
-			diff = evaluated
+	var pngBytes []byte
+	if gate != nil && gate.skipUnchangedObservation(o) {
+		diff = lumaDiff{}
+		if o.Heartbeat {
+			var err error
+			pngBytes, err = capture.PNG(o)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}, diff
+			}
+		}
+	} else {
+		var err error
+		pngBytes, err = capture.PNG(o)
+		if err != nil {
+			return tools.Result{Text: err.Error(), IsError: true}, diff
+		}
+		if gate != nil && len(pngBytes) > 0 {
+			if evaluated, evalErr := gate.evaluatePNGForObservation(o.ID, pngBytes); evalErr == nil {
+				diff = evaluated
+			}
 		}
 	}
 	status := "changed"
@@ -256,6 +310,9 @@ func formatDiscoveryObservationResult(o computer.Observation, gate *lumaFrameGat
 	text := fmt.Sprintf("%s frame_status=%s dirty_cells=%d", gate.encode(o), status, diff.DirtyCells)
 	if b := diff.DirtyBounds; b != nil {
 		text += fmt.Sprintf(" dirty_bounds=%d,%d,%dx%d", b.X, b.Y, b.Width, b.Height)
+	}
+	if o.OCRError != "" {
+		text += fmt.Sprintf(" ocr_error=%q", o.OCRError)
 	}
 	content := llm.Content{llm.TextBlock{Text: text}}
 	if len(pngBytes) > 0 && (diff.Changed || o.Heartbeat) {

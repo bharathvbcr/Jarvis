@@ -18,6 +18,25 @@ type DriftReport struct {
 	Overlay      string                 `json:"overlay,omitempty"`
 	WindowTitle  string                 `json:"window_title"`
 	Targets      []computer.TargetDrift `json:"targets"`
+	OCRError     string                 `json:"ocr_error,omitempty"`
+}
+
+type modeObserver interface {
+	ObserveMode(ctx context.Context, s computer.Session, mode computer.ObservationMode) (computer.Observation, error)
+}
+
+type basicObserver interface {
+	Observe(ctx context.Context, s computer.Session) (computer.Observation, error)
+}
+
+// observeSemantic requests a semantic-only observation when the observer
+// supports ObserveMode, avoiding screenshot capture overhead for non-visual
+// checks.
+func observeSemantic(ctx context.Context, observer basicObserver, s computer.Session) (computer.Observation, error) {
+	if mo, ok := observer.(modeObserver); ok {
+		return mo.ObserveMode(ctx, s, computer.ObservationModeSemantic)
+	}
+	return observer.Observe(ctx, s)
 }
 
 // CompileForTenant compiles a capability and applies the profile overlay when
@@ -89,6 +108,7 @@ func BuildDriftReport(p *workflow.Program, tenant, overlayPath, windowTitle stri
 		Overlay:      overlayPath,
 		WindowTitle:  windowTitle,
 		Targets:      computer.DryResolveTargets(c.Targets, obs),
+		OCRError:     obs.OCRError,
 	}
 }
 
@@ -154,7 +174,7 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	var obs computer.Observation
 	for attempt := 1; ; attempt++ {
 		obsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		obs, err = client.Observe(obsCtx, session)
+		obs, err = observeSemantic(obsCtx, client, session)
 		cancel()
 		if err == nil {
 			break

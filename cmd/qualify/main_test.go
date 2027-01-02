@@ -234,13 +234,21 @@ func TestWaylandQualificationRequiresABrokerThatReportsThePortalBackend(t *testi
 	pinned := probe(`{"session":"x11","screen_capture":{"backend":"x11_get_image","state":"unavailable"}}`)
 	portal := probe(`{"session":"wayland","screen_capture":{"backend":"xdg_portal_pipewire","state":"available"}}`)
 	portalDown := probe(`{"session":"wayland","screen_capture":{"backend":"xdg_portal_pipewire","state":"unavailable"}}`)
-	for name, diag := range map[string]app.Diagnostic{"pinned": pinned, "portal down": portalDown, "no probe": {}} {
+	screencastAvailable := probe(`{"session":"wayland","screen_capture":{"backend":"xdg_desktop_portal_screencast","state":"available"}}`)
+	screencastUnavailable := probe(`{"session":"wayland","wayland_portal":{"backend":"xdg_desktop_portal","screen_cast":"available","pipewire":"available","stream_reader":"unavailable"},"screen_capture":{"backend":"xdg_desktop_portal_screencast","state":"unavailable"}}`)
+	for name, diag := range map[string]app.Diagnostic{"pinned": pinned, "portal down": portalDown, "screencast unavailable": screencastUnavailable, "no probe": {}} {
 		if err := requireSessionBackend("linux", "wayland", diag); err == nil {
 			t.Errorf("%s: Wayland qualification was admitted without an available portal backend", name)
 		}
 	}
+	if err := requireSessionBackend("linux", "wayland", screencastUnavailable); err == nil || !strings.Contains(err.Error(), "xdg_desktop_portal_screencast") || !strings.Contains(err.Error(), "wayland_portal.stream_reader=\"unavailable\"") {
+		t.Errorf("screencast unavailable error = %v, want stream_reader explanation", err)
+	}
 	if err := requireSessionBackend("linux", " Wayland ", portal); err != nil {
 		t.Errorf("available portal backend was refused: %v", err)
+	}
+	if err := requireSessionBackend("linux", "wayland", screencastAvailable); err != nil {
+		t.Errorf("available xdg_desktop_portal_screencast backend was refused: %v", err)
 	}
 	if err := requireSessionBackend("linux", "x11", pinned); err != nil {
 		t.Errorf("X11 session was refused: %v", err)

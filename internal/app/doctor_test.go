@@ -560,3 +560,83 @@ func TestFinalizeDiagnosticPinnedX11BrokerOnWaylandIsNotReady(t *testing.T) {
 		t.Fatalf("screen_capture = %+v", sc)
 	}
 }
+
+func TestFinalizeDiagnosticWaylandScreencastPortalDetails(t *testing.T) {
+	failing := finalizeDiagnostic(Diagnostic{
+		Platform:      "linux",
+		Architecture:  "amd64",
+		Binaries:      map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:        "ok",
+		Broker:        json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"wayland","wayland_portal":{"backend":"xdg_desktop_portal","screen_cast":"available","remote_desktop":"available","global_shortcuts":"unavailable","pipewire":"available","stream_reader":"unavailable","grant_state":"no_grant","unattended_input":"refused_without_grant"},"accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"xdg_desktop_portal_screencast","scope":"private_window","state":"unavailable"}}`),
+		Qualification: "not_tested",
+	})
+	if failing.Ready {
+		t.Fatal("expected Wayland with unavailable xdg_desktop_portal_screencast to have Ready=false")
+	}
+	sc := checkByID(t, failing.Checks, "screen_capture")
+	if sc.Status != DiagnosticStatusFail {
+		t.Fatalf("screen_capture status = %q, want fail", sc.Status)
+	}
+	for _, want := range []string{"xdg_desktop_portal_screencast", "wayland_portal.stream_reader=unavailable", "screen_cast=available", "pipewire=available"} {
+		if !strings.Contains(sc.Detail, want) {
+			t.Errorf("screen_capture detail %q missing %q", sc.Detail, want)
+		}
+	}
+	if !strings.Contains(sc.Remediation, "stream_reader") || !strings.Contains(sc.Remediation, "X11") {
+		t.Errorf("unexpected Wayland remediation: %q", sc.Remediation)
+	}
+
+	passing := finalizeDiagnostic(Diagnostic{
+		Platform:      "linux",
+		Architecture:  "amd64",
+		Binaries:      map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:        "ok",
+		Broker:        json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"wayland","wayland_portal":{"backend":"xdg_desktop_portal","screen_cast":"available","pipewire":"available","stream_reader":"available"},"accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"xdg_desktop_portal_screencast","scope":"private_window","state":"available","pre_encode_password_masking":true}}`),
+		Qualification: "not_tested",
+	})
+	if !passing.Ready {
+		t.Fatalf("expected available xdg_desktop_portal_screencast to be ready: %+v", passing.Checks)
+	}
+	scPass := checkByID(t, passing.Checks, "screen_capture")
+	if scPass.Status != DiagnosticStatusPass || !strings.Contains(scPass.Detail, "Pre-encode password masking is enabled.") {
+		t.Fatalf("unexpected passing Wayland screen_capture check: %+v", scPass)
+	}
+}
+
+func TestFinalizeDiagnosticWindowsWGCPreEncodeMaskingAndOCR(t *testing.T) {
+	diag := finalizeDiagnostic(Diagnostic{
+		Platform:      "windows",
+		Architecture:  "amd64",
+		Binaries:      map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:        "not_linked",
+		Broker:        json.RawMessage(`{"protocol_version":1,"platform":"windows","accessibility":{"backend":"uia","state":"available"},"screen_capture":{"backend":"wgc_d3d11","scope":"window","state":"not_tested","pre_encode_password_masking":true},"ocr":{"backend":"windows_media_ocr","state":"available"}}`),
+		Qualification: "not_tested",
+	})
+	if !diag.Ready {
+		t.Fatalf("expected Windows WGC not_tested + OCR available to be ready: %+v", diag.Checks)
+	}
+	sc := checkByID(t, diag.Checks, "screen_capture")
+	if sc.Status != DiagnosticStatusWarn || !strings.Contains(sc.Detail, "WGC/D3D11") || !strings.Contains(sc.Detail, "Pre-encode password masking is enabled.") {
+		t.Fatalf("unexpected Windows WGC screen_capture check: %+v", sc)
+	}
+	ocr := checkByID(t, diag.Checks, "ocr")
+	if ocr.Status != DiagnosticStatusPass || ocr.Scope != DiagnosticScopeDiscovery || !strings.Contains(ocr.Detail, "windows_media_ocr") {
+		t.Fatalf("unexpected OCR pass check: %+v", ocr)
+	}
+
+	linuxUnavailableOCR := finalizeDiagnostic(Diagnostic{
+		Platform:      "linux",
+		Architecture:  "amd64",
+		Binaries:      map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:        "ok",
+		Broker:        json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"x11","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"x11_get_image","scope":"unoccluded_window","state":"available","pre_encode_password_masking":true},"ocr":{"backend":"tesseract","state":"unavailable"}}`),
+		Qualification: "not_tested",
+	})
+	if !linuxUnavailableOCR.Ready {
+		t.Fatalf("unavailable OCR must not block core Ready=true: %+v", linuxUnavailableOCR.Checks)
+	}
+	ocrWarn := checkByID(t, linuxUnavailableOCR.Checks, "ocr")
+	if ocrWarn.Status != DiagnosticStatusWarn || ocrWarn.Scope != DiagnosticScopeDiscovery || !strings.Contains(ocrWarn.Detail, "tesseract") || !strings.Contains(ocrWarn.Remediation, "tesseract-ocr") {
+		t.Fatalf("unexpected OCR warn check: %+v", ocrWarn)
+	}
+}
