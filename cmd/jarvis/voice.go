@@ -15,7 +15,7 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/voice"
 )
 
-func runVoice(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, _ io.Writer) error {
+func runVoice(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*voiceFlags)
 	if opts.timeout > 0 {
 		var cancel context.CancelFunc
@@ -26,7 +26,7 @@ func runVoice(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot})
+	a, err := app.New(ctx, opts.appConfig(absRoot, stderr))
 	if err != nil {
 		return err
 	}

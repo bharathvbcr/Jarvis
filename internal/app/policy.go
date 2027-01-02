@@ -202,24 +202,7 @@ type PolicyDocument struct {
 func PolicySHA256(raw []byte) string { return digest(raw) }
 
 func (a *App) loadPolicy(application string) (PolicyDocument, []byte, string, error) {
-	var p PolicyDocument
-	if application == "" || strings.Contains(application, "/") || strings.Contains(application, `\`) || strings.Contains(application, "..") {
-		return p, nil, "", errors.New("invalid policy application id")
-	}
-	raw, err := readBounded(filepath.Join(a.cfg.Root, "policies", application+".json"), 1<<20)
-	if err != nil {
-		return p, nil, "", err
-	}
-	if err = workflow.DecodeStrict(raw, &p); err != nil {
-		return p, nil, "", err
-	}
-	if err = p.validate(); err != nil {
-		return p, nil, "", err
-	}
-	if p.Application != application {
-		return p, nil, "", errors.New("policy application identity mismatch")
-	}
-	return p, raw, PolicySHA256(raw), nil
+	return loadPolicyWithTrust(a.cfg.Root, a.cfg.ConfigDir, a.cfg.UntrustedRoot, application, a.cfg.WarnWriter)
 }
 
 // maxBrowserURLBytes bounds a page URL. Real ones carry long queries, so this is

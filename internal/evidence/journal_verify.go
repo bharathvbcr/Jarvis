@@ -1,12 +1,14 @@
 package evidence
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
-	"regexp"
-	"strings"
 
+	"github.com/bharathvbcr/Jarvis/internal/redact"
 	"github.com/bharathvbcr/Jarvis/internal/trace"
 )
 
@@ -15,12 +17,6 @@ type JournalVerification struct {
 	SchemaVersion int `json:"schema_version"`
 	RecordCount   int `json:"record_count"`
 	TimingCount   int `json:"timing_count"`
-}
-
-var unredactedSecretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`AIza[0-9A-Za-z\-_]{20,}`),
-	regexp.MustCompile(`sk-[A-Za-z0-9]{16,}`),
-	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._\-]{16,}`),
 }
 
 // VerifyJournalFile reads and validates a v1 or v2 events.jsonl file.
@@ -39,35 +35,72 @@ func VerifyJournalFile(path string) (JournalVerification, error) {
 
 // VerifyJournalBytes decodes every line of events.jsonl (supporting both legacy
 // v1 records without schema_version/timing and v2 records with six-clock timings)
-// and verifies that timing durations are valid and timing text is scrubbed.
+// and verifies that timing durations are valid and all serialized event text
+// fields are scrubbed of credentials and secret patterns.
 func VerifyJournalBytes(raw []byte) (JournalVerification, error) {
 	records, version, err := trace.DecodeEventsJSONL(raw)
 	result := JournalVerification{SchemaVersion: version, RecordCount: len(records)}
 	if err != nil {
 		return result, err
 	}
-	for i, rec := range records {
-		if rec.Timing == nil {
+	for _, rec := range records {
+		if rec.Timing != nil {
+			result.TimingCount++
+		}
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	scanner.Buffer(make([]byte, 0, 64<<10), trace.MaxEventsBytes)
+	lineNum := 0
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
 			continue
 		}
-		for _, text := range []string{rec.Timing.Action, rec.Timing.Mode, rec.Timing.Label} {
-			if hasUnredactedSecret(text) {
-				return result, fmt.Errorf("events.jsonl record %d: unredacted secret material in timing field", i+1)
-			}
+		lineNum++
+		var obj any
+		if err := json.Unmarshal(line, &obj); err != nil {
+			return result, fmt.Errorf("events.jsonl record %d: %w", lineNum, err)
 		}
-		result.TimingCount++
+		if field, leaked := findUnredactedSecret("", obj); leaked {
+			return result, fmt.Errorf("events.jsonl record %d: unredacted secret material in %s", lineNum, field)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return result, err
 	}
 	return result, nil
 }
 
-func hasUnredactedSecret(text string) bool {
-	if text == "" {
-		return false
-	}
-	for _, re := range unredactedSecretPatterns {
-		if re.MatchString(text) {
-			return true
+func findUnredactedSecret(path string, v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		if hasUnredactedSecret(x) {
+			if path == "" {
+				return "record", true
+			}
+			return path, true
+		}
+	case map[string]any:
+		for k, val := range x {
+			child := k
+			if path != "" {
+				child = path + "." + k
+			}
+			if field, leaked := findUnredactedSecret(child, val); leaked {
+				return field, true
+			}
+		}
+	case []any:
+		for i, val := range x {
+			child := fmt.Sprintf("%s[%d]", path, i)
+			if field, leaked := findUnredactedSecret(child, val); leaked {
+				return field, true
+			}
 		}
 	}
-	return strings.Contains(text, "BEGIN PRIVATE KEY")
+	return "", false
+}
+
+func hasUnredactedSecret(text string) bool {
+	return redact.ContainsSecret(text)
 }

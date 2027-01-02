@@ -71,7 +71,9 @@ func runMCP(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdou
 	ctx, stop := untilTerminated(ctx)
 	defer stop()
 	// With a host behind the socket this App only gates calls.
-	a, err := app.New(ctx, app.Config{Root: root, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank, Operator: operatorFor(mode)})
+	cfg := opts.appConfig(root, stderr)
+	cfg.Broker, cfg.Verifier, cfg.Bank, cfg.Operator = opts.broker, opts.verifier, opts.bank, operatorFor(mode)
+	a, err := app.New(ctx, cfg)
 	if err != nil {
 		return err
 	}

@@ -62,7 +62,7 @@ func runCatalogSign(ctx context.Context, rawOpts any, _ []string, _ io.Reader, s
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot})
+	a, err := app.New(ctx, opts.appConfig(absRoot, os.Stderr))
 	if err != nil {
 		return err
 	}
@@ -123,7 +123,9 @@ func runCatalogPromote(ctx context.Context, rawOpts any, _ []string, stdin io.Re
 	if err != nil {
 		return &exitError{code: exitUsage, err: err}
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot, Operator: operatorFor(mode)})
+	cfg := opts.appConfig(absRoot, stderr)
+	cfg.Operator = operatorFor(mode)
+	a, err := app.New(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -174,7 +176,7 @@ func runCatalogPromote(ctx context.Context, rawOpts any, _ []string, stdin io.Re
 	return writeJSON(stdout, record)
 }
 
-func runCatalogHistory(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+func runCatalogHistory(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*catalogHistoryFlags)
 	if strings.TrimSpace(opts.id) == "" {
 		return &exitError{code: exitUsage, err: errors.New("--id is required")}
@@ -183,7 +185,7 @@ func runCatalogHistory(ctx context.Context, rawOpts any, _ []string, _ io.Reader
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot})
+	a, err := app.New(ctx, opts.appConfig(absRoot, stderr))
 	if err != nil {
 		return err
 	}

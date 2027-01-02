@@ -126,7 +126,7 @@ func (a *App) configureVoice(register opRegistrar) error {
 // strings. It cannot recognise other sensitive speech, such as a member's data.
 func (a *App) scrubVoiceText(text string) string {
 	scrubber := a.newScrubber()
-	return scrubber.Clean(text)
+	return redactWatched(scrubber.Clean(text), nil)
 }
 
 // AdmitVoiceOp enforces Jarvis's default-deny host-plane classification and

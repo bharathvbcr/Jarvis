@@ -72,6 +72,32 @@ func resolveRoot(root string) (string, func(string) string, error) {
 	return absRoot, resolve, nil
 }
 
+// appConfig builds an app.Config with the trust boundary between trusted user
+// configuration (--config or DefaultUserConfigDir) and the default working
+// directory (--root .). Explicit --root invocations without --config remain
+// trusted for backward compatibility.
+func (r rootFlags) appConfig(absRoot string, stderr io.Writer) app.Config {
+	configDir := strings.TrimSpace(r.configPath)
+	explicitConfig := configDir != ""
+	if !explicitConfig {
+		configDir = app.DefaultUserConfigDir()
+	} else if absCfg, err := filepath.Abs(configDir); err == nil {
+		configDir = absCfg
+	}
+	untrusted := false
+	if explicitConfig {
+		untrusted = !app.IsTrustedConfigRoot(absRoot, configDir)
+	} else if !r.rootSet {
+		untrusted = !app.IsTrustedConfigRoot(absRoot, configDir)
+	}
+	return app.Config{
+		Root:          absRoot,
+		ConfigDir:     configDir,
+		UntrustedRoot: untrusted,
+		WarnWriter:    stderr,
+	}
+}
+
 func readWorkflowInputs(path string) (map[string]workflow.Value, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -264,7 +290,9 @@ func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 	}
 	ctx, stop := untilTerminated(ctx)
 	defer stop()
-	a, err := app.New(ctx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank})
+	cfg := opts.appConfig(absRoot, stderr)
+	cfg.Broker, cfg.Verifier, cfg.Bank = opts.broker, opts.verifier, opts.bank
+	a, err := app.New(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -333,13 +361,15 @@ func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 	return err
 }
 
-func runDoctor(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+func runDoctor(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*doctorFlags)
 	absRoot, _, err := resolveRoot(opts.root)
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank})
+	cfg := opts.appConfig(absRoot, stderr)
+	cfg.Broker, cfg.Verifier, cfg.Bank = opts.broker, opts.verifier, opts.bank
+	a, err := app.New(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -362,13 +392,13 @@ func runDoctor(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout
 	return nil
 }
 
-func runCompile(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+func runCompile(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*compileFlags)
 	absRoot, _, err := resolveRoot(opts.root)
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot})
+	a, err := app.New(ctx, opts.appConfig(absRoot, stderr))
 	if err != nil {
 		return err
 	}
@@ -390,7 +420,7 @@ func runCompile(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdou
 	}{p.Digest(), p.Capability()})
 }
 
-func runBrowserCheck(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+func runBrowserCheck(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*browserCheckFlags)
 	if opts.application == "" || opts.url == "" {
 		return &exitError{code: exitUsage, err: errors.New("--application and --url are required")}
@@ -399,7 +429,7 @@ func runBrowserCheck(ctx context.Context, rawOpts any, _ []string, _ io.Reader, 
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot})
+	a, err := app.New(ctx, opts.appConfig(absRoot, stderr))
 	if err != nil {
 		return err
 	}
@@ -419,7 +449,7 @@ func runBrowserCheck(ctx context.Context, rawOpts any, _ []string, _ io.Reader, 
 	return nil
 }
 
-func runDrift(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+func runDrift(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*driftFlags)
 	if err := validatePID(opts.pid); err != nil {
 		return err
@@ -428,7 +458,9 @@ func runDrift(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout,
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank})
+	cfg := opts.appConfig(absRoot, stderr)
+	cfg.Broker, cfg.Verifier, cfg.Bank = opts.broker, opts.verifier, opts.bank
+	a, err := app.New(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -440,13 +472,13 @@ func runDrift(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout,
 	return writeJSON(stdout, report)
 }
 
-func runCatalog(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+func runCatalog(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*catalogFlags)
 	absRoot, _, err := resolveRoot(opts.root)
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot})
+	a, err := app.New(ctx, opts.appConfig(absRoot, stderr))
 	if err != nil {
 		return err
 	}
@@ -458,13 +490,13 @@ func runCatalog(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdou
 	return writeJSON(stdout, entries)
 }
 
-func runCodegen(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+func runCodegen(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*codegenFlags)
 	absRoot, resolve, err := resolveRoot(opts.root)
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot})
+	a, err := app.New(ctx, opts.appConfig(absRoot, stderr))
 	if err != nil {
 		return err
 	}
@@ -484,13 +516,13 @@ func runCodegen(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdou
 	return err
 }
 
-func runMemoryExportOverlay(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+func runMemoryExportOverlay(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*memoryExportOverlayFlags)
 	absRoot, resolve, err := resolveRoot(opts.root)
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot})
+	a, err := app.New(ctx, opts.appConfig(absRoot, stderr))
 	if err != nil {
 		return err
 	}
@@ -556,7 +588,9 @@ func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, st
 	}
 	appCtx, cancelApp := context.WithCancel(context.Background())
 	defer cancelApp()
-	a, err := app.New(appCtx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank, Operator: operatorFor(mode)})
+	cfg := opts.appConfig(absRoot, stderr)
+	cfg.Broker, cfg.Verifier, cfg.Bank, cfg.Operator = opts.broker, opts.verifier, opts.bank, operatorFor(mode)
+	a, err := app.New(appCtx, cfg)
 	if err != nil {
 		return err
 	}
@@ -628,7 +662,9 @@ func runTask(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdo
 	}
 	appCtx, cancelApp := context.WithCancel(context.Background())
 	defer cancelApp()
-	a, err := app.New(appCtx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank, Operator: operatorFor(mode)})
+	cfg := opts.appConfig(absRoot, stderr)
+	cfg.Broker, cfg.Verifier, cfg.Bank, cfg.Operator = opts.broker, opts.verifier, opts.bank, operatorFor(mode)
+	a, err := app.New(appCtx, cfg)
 	if err != nil {
 		return err
 	}
@@ -727,7 +763,9 @@ func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, 
 	}
 	appCtx, cancelApp := context.WithCancel(context.Background())
 	defer cancelApp()
-	a, err := app.New(appCtx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank, Operator: operatorFor(mode)})
+	cfg := opts.appConfig(absRoot, stderr)
+	cfg.Broker, cfg.Verifier, cfg.Bank, cfg.Operator = opts.broker, opts.verifier, opts.bank, operatorFor(mode)
+	a, err := app.New(appCtx, cfg)
 	if err != nil {
 		return err
 	}

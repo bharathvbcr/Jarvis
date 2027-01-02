@@ -44,12 +44,34 @@ type commandSpec struct {
 
 // Shared composable flag groups.
 
+type trackedStringFlag struct {
+	value *string
+	set   *bool
+}
+
+func (f trackedStringFlag) String() string {
+	if f.value == nil {
+		return ""
+	}
+	return *f.value
+}
+
+func (f trackedStringFlag) Set(s string) error {
+	*f.value = s
+	*f.set = true
+	return nil
+}
+
 type rootFlags struct {
-	root string
+	root       string
+	rootSet    bool
+	configPath string
 }
 
 func addRootFlag(fs *flag.FlagSet, dst *rootFlags) {
-	fs.StringVar(&dst.root, "root", ".", "Jarvis product root")
+	dst.root = "."
+	fs.Var(trackedStringFlag{value: &dst.root, set: &dst.rootSet}, "root", "Jarvis product root")
+	fs.StringVar(&dst.configPath, "config", "", "trusted user configuration directory for model profiles and policies")
 }
 
 type hostBinaryFlags struct {
