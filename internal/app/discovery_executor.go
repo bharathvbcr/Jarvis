@@ -18,10 +18,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
-// discoverySettleWait bounds how long a step waits for a pushed accessibility
-// change before it captures. Only a desktop that pushes updates waits at all.
-const discoverySettleWait = 150 * time.Millisecond
-
 // The programs discovery runs on its way to a capability. They are never
 // published.
 const (
@@ -67,6 +63,7 @@ type discoveryExecutor struct {
 	repeat    *instant.RepeatState // the App's, so "again" can name an earlier run's scroll
 	frameGate *lumaFrameGate
 	wakeup    *AXWakeup
+	settle    *AXSettlePolicy
 	axPushed  bool
 
 	// mu serializes tool execution; it is held while a step waits for a human.
@@ -108,11 +105,22 @@ func toolError(format string, args ...any) discoveryToolResult {
 }
 
 // startAXWakeup subscribes to pushed accessibility updates when the desktop
-// offers them. The pinned computer.Client does not, so production captures use
-// the bounded retry wait.
+// offers them, preferring typed AXEvent notifications for settle metadata and
+// falling back to AXUpdateSource or bounded waits on unsupported platforms.
 func (x *discoveryExecutor) startAXWakeup(ctx context.Context) {
 	x.wakeup = NewAXWakeup()
+	if AttachAXEventSource(ctx, x.desktop, x.session, x.wakeup) {
+		x.axPushed = true
+		return
+	}
 	x.axPushed = AttachAXSource(ctx, x.desktop, x.privacy, x.wakeup)
+}
+
+func (x *discoveryExecutor) settlePolicy() *AXSettlePolicy {
+	if x.settle != nil {
+		return x.settle
+	}
+	return NewAXSettlePolicy(nil)
 }
 
 // execute runs one named tool. Unknown names are refused.
@@ -435,6 +443,10 @@ func (x *discoveryExecutor) runCompiled(ctx context.Context, compiled compiledDi
 	if x.last != nil {
 		before = AXElementFingerprint(x.last.Nodes)
 	}
+	var beforeSeq uint64
+	if x.wakeup != nil {
+		beforeSeq = x.wakeup.Seq()
+	}
 	ran, marks := compiled.Steps, x.clocks.take()
 	o, err := x.runProgram(ctx, compiled.Program, compiled.Capability)
 	if err != nil {
@@ -457,10 +469,8 @@ func (x *discoveryExecutor) runCompiled(ctx context.Context, compiled compiledDi
 		return toolError("%s", x.clean(unconfirmed.Error()))
 	}
 	x.keep(compiled)
-	if x.axPushed {
-		waitCtx, stop := context.WithTimeout(ctx, discoverySettleWait)
-		_, changed, _ := x.wakeup.WaitForChange(waitCtx, before, nil)
-		stop()
+	if x.axPushed && x.wakeup != nil {
+		changed, _ := x.settlePolicy().Wait(ctx, x.wakeup, beforeSeq, before)
 		if changed {
 			o = nil // the screen moved on after the program's own last capture
 		}
