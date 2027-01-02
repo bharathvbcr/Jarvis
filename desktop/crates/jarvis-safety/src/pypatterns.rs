@@ -193,3 +193,55 @@ pub const ASSIGN: &str = r#"(?:^|[ \t\n\r\x0c\x0b;&|(])([A-Za-z_][A-Za-z0-9_]*)=
 
 /// Shell variable expansion `$name` or `${name}`.
 pub const VAR_USE: &str = r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)";
+
+/// Windows Defender protection changes that require confirmation (`(?i)`).
+///
+/// Covers `Set/Add-MpPreference`, `reg add ... Windows Defender`,
+/// `Set/New-ItemProperty ... Windows Defender`, `MSFT_MpPreference`,
+/// `sc stop/config/delete WinDefend`, `Stop/Set/Suspend-Service WinDefend`,
+/// and `net stop WinDefend`.
+pub const WINDOWS_ASK_TEXT: &str = r#"(?i)\b(?:set|add)-mppreference\b|\breg(?:\.exe)?\s++add\b[^;&|\r\n]*windows\s*+defender|\b(?:set|new)-itemproperty\b[^;&|\r\n]*windows\s*+defender|\bmsft_mppreference\b|\bsc(?:\.exe)?\s++(?:stop|config|delete)\s++windefend\b|\b(?:stop|set|suspend)-service\b[^;&|\r\n]*\bwindefend\b|\bnet(?:\.exe)?\s++stop\s++windefend\b"#;
+
+/// Jarvis CLI agent invocation pattern (`(?ix)`).
+pub const JARVIS_AGENT: &str = r#"(?ix)(?:\A|(?<=[\s;&|(`'"\x03\n\x0b\x0c\r\x1c\x1d\x1e\u{0085}\u{2028}\u{2029}]))
+        (?:(?:uvx|pipx\s+run|uv\s+(?:tool\s+)?run)\s+)?
+        (?:['"][^'"\x03\n\x0b\x0c\r\x1c\x1d\x1e\u{0085}\u{2028}\u{2029}]*[\\/]|(?:[\w.~:%$-]*+[\\/])*+)
+        (?:
+            (?:pythonw?[\d.]*|pyw?)(?:\.exe)?['"]?(?:\s+-(?!m\s+jarvis(?:\.cli)?\s)[\w.-]++)*+
+            \s+-m\s+jarvis(?:\.cli)?
+            \s+(?:run|serve|connect|mcp|discover|replay)\b
+          | go(?:\.exe)?['"]?\s+run\s+(?:-[\w.=-]++\s++)*+(?:\.[\\/])?cmd[\\/]jarvis['"]?
+            \s+(?:run|serve|connect|mcp|discover|replay)\b
+          | jarvis
+            (?:
+                (?:-client)?(?:\.(?:exe|cmd|bat))?['"]?\s+(?:run|serve|connect|mcp|discover|replay)\b
+              | -brain(?:\.(?:exe|cmd|bat))?['"]?(?=\s|[;&|`)]|\z)
+              | -(?:windows(?:\.exe)?|linux)['"]?
+                (?=\s+(?:--fake\s+)?--(?:text|mode|private|brain|yes|yolo|confirm(?:ations)?|seconds)\b|\s+connect\b)
+            )
+        )"#;
+
+/// Secondary Jarvis CLI invocation pattern (`(?ix)`).
+pub const JARVIS_AGENT_V1: &str = r#"(?ix)(?:\A|(?<=[\s;&|(`'"\x03\n\x0b\x0c\r\x1c\x1d\x1e\u{0085}\u{2028}\u{2029}]))
+        (?:
+            (?:[\w.~:%$-]*[\\/])*(?:python[\d.]*|py)(?:\.exe)?['"]?(?:\s+-[\w.]+)*
+            \s+-m\s+jarvis(?:\.cli)?
+          | (?:(?:uvx|pipx\s+run|uv\s+(?:tool\s+)?run)\s+)?
+            (?:['"][^'"\x03\n\x0b\x0c\r\x1c\x1d\x1e\u{0085}\u{2028}\u{2029}]*[\\/]|(?:[\w.~:%$-]*[\\/])*)jarvis(?:-client)?(?:\.exe)?['"]?
+        )
+        \s+(?:run|serve|connect|mcp|discover|replay)\b"#;
+
+/// CLI flags that disable confirmations or enable unchecked live/yolo mode (`(?i)`).
+pub const CHECKS_OFF: &str = r#"(?i)(?<!\S)(?:--y[\w-]*|-yolo\b|--no-c[\w-]*|--confirmations(?:\s+|=)['"]?off\b|--confirm(?:\s+|=)['"]?yes\b)"#;
+
+/// Single- or double-quoted shell string without line breaks.
+pub const QUOTED: &str = r#"'[^'\x03\n\x0b\x0c\r\x1c\x1d\x1e\u{0085}\u{2028}\u{2029}]*'|"[^"\x03\n\x0b\x0c\r\x1c\x1d\x1e\u{0085}\u{2028}\u{2029}]*""#;
+
+/// Shell command terminator (separator or line break).
+pub const COMMAND_END: &str = r#"[;&|`)\x03\n\x0b\x0c\r\x1c\x1d\x1e\u{0085}\u{2028}\u{2029}]"#;
+
+/// Backslash followed by any `LINE_BREAKS` character.
+pub const CONTINUATION: &str = r#"\\[\x03\n\x0b\x0c\r\x1c\x1d\x1e\u{0085}\u{2028}\u{2029}]"#;
+
+/// Backslash followed by CRLF (`\\\r\n`).
+pub const CRLF_CONTINUATION: &str = r#"\\\r\n"#;
