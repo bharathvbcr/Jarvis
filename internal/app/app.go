@@ -21,6 +21,7 @@ import (
 
 	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Jarvis/internal/childenv"
+	"github.com/bharathvbcr/Jarvis/internal/decide"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Jarvis/internal/instant"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
@@ -74,7 +75,7 @@ type App struct {
 	assistProvider func() llm.Provider
 	adapters       map[string]TargetAdapter
 	defaultAdapter TargetAdapter
-	assistDecider  func() *DeciderRouter
+	assistDecider  func() *decide.Router
 	taskMemory     *TaskMemoryStore
 	hints          *HintStore
 	distillWG      sync.WaitGroup

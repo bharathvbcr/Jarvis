@@ -25,6 +25,9 @@ type RouterAnswer struct {
 	// SlotBackend maps slot name to the backend whose reading it is. A slot no
 	// backend was asked about has no entry.
 	SlotBackend map[string]string `json:"slot_backend,omitempty"`
+	// SlotAttempts records every primary backend's sanitized reading per slot
+	// in the order backends were evaluated.
+	SlotAttempts map[string][]SlotReading `json:"slot_attempts,omitempty"`
 	// ShadowCostUSD is what the shadow backend cost; it is not part of CostUSD.
 	ShadowCostUSD float64 `json:"shadow_cost_usd,omitzero"`
 }
@@ -48,11 +51,16 @@ type Router struct {
 	OnDisagree func(task, slot string, primary, shadow SlotReading)
 	// Timeout, when positive, bounds the whole Decide call in addition to ctx.
 	Timeout time.Duration
+	// ShadowGrace, when positive, bounds how long Route waits for the shadow
+	// backend after the primary chain completes before canceling it and
+	// recording Unavailable.
+	ShadowGrace time.Duration
 
-	backends     []Backend
-	mu           sync.Mutex
-	disabled     map[int]bool
-	shadowErrors atomic.Int64
+	backends       []Backend
+	mu             sync.Mutex
+	disabled       map[int]bool
+	shadowDisabled atomic.Bool
+	shadowErrors   atomic.Int64
 }
 
 var _ Decider = (*Router)(nil)
@@ -73,6 +81,28 @@ func (r *Router) Backends() []string {
 		out[i] = b.Name()
 	}
 	return out
+}
+
+// PrimaryBackends returns a shallow copy of the primary chain's backends.
+func (r *Router) PrimaryBackends() []Backend {
+	return append([]Backend(nil), r.backends...)
+}
+
+// BackendByName returns the first backend in the primary chain (or Shadow)
+// whose Name matches name, or nil if none matches.
+func (r *Router) BackendByName(name string) Backend {
+	if name == "" {
+		return nil
+	}
+	for _, b := range r.backends {
+		if b.Name() == name {
+			return b
+		}
+	}
+	if r.Shadow != nil && r.Shadow.Name() == name {
+		return r.Shadow
+	}
+	return nil
 }
 
 // Decide implements Decider.
@@ -234,17 +264,48 @@ func (r *Router) Route(ctx context.Context, q Question) (RouterAnswer, error) {
 		defer cancel()
 	}
 
-	var shadowCh chan shadowResult
-	if r.Shadow != nil && r.Shadow.Serves(q.Task) && r.sampled(q) {
-		shadowCh = make(chan shadowResult, 1)
-		go func() {
-			a, err := call(ctx, r.Shadow, q)
-			shadowCh <- shadowResult{a, err}
-		}()
+	var (
+		shadowCh       chan shadowResult
+		shadowCancel   context.CancelFunc
+		shadowAuthSkip bool
+	)
+	if r.Shadow != nil {
+		shadowDisabled := r.shadowDisabled.Load()
+		if !shadowDisabled {
+			if ad, ok := findAuthDisabler(r.Shadow); ok && ad.AuthDisabled() {
+				r.shadowDisabled.Store(true)
+				shadowDisabled = true
+			}
+		}
+		if shadowDisabled {
+			if r.sampled(q) {
+				shadowAuthSkip = true
+			}
+		} else if r.Shadow.Serves(q.Task) && r.sampled(q) {
+			var shadowCtx context.Context
+			shadowCtx, shadowCancel = context.WithCancel(ctx)
+			defer shadowCancel()
+			shadowCh = make(chan shadowResult, 1)
+			go func() {
+				a, err := call(shadowCtx, r.Shadow, q)
+				shadowCh <- shadowResult{a, err}
+			}()
+		}
 	}
 
 	final := make(map[string]SlotReading, len(q.Slots))
 	owner := make(map[string]string, len(q.Slots))
+	attempts := make(map[string][]SlotReading, len(q.Slots))
+	recordAttempt := func(slot string, rd SlotReading, backendName string) {
+		tagged := rd
+		if backendName != "" {
+			if tagged.Detail != "" {
+				tagged.Detail += ";"
+			}
+			tagged.Detail += "backend=" + backendName
+		}
+		attempts[slot] = append(attempts[slot], tagged)
+	}
 	pending := append([]Slot(nil), q.Slots...)
 	var cost float64
 	var answeredBy []string
@@ -269,8 +330,10 @@ func (r *Router) Route(ctx context.Context, q Question) (RouterAnswer, error) {
 				reason = ReasonNotServed
 			}
 			for _, s := range pending {
+				rd := SlotReading{Reading: NotAsked, NotAskedReason: reason, Detail: string(reason)}
+				recordAttempt(s.Name, rd, b.Name())
 				if prev, has := final[s.Name]; !has || (prev.Reading == NotAsked && prev.IsStructuralNotAsked() && !IsStructuralNotAskedReason(string(reason))) {
-					final[s.Name] = SlotReading{Reading: NotAsked, NotAskedReason: reason, Detail: string(reason)}
+					final[s.Name] = rd
 					owner[s.Name] = b.Name()
 				}
 			}
@@ -286,7 +349,9 @@ func (r *Router) Route(ctx context.Context, q Question) (RouterAnswer, error) {
 			}
 			d := errDetail(ctx, err)
 			for _, s := range pending {
-				final[s.Name] = SlotReading{Reading: Unavailable, Detail: d}
+				rd := SlotReading{Reading: Unavailable, Detail: d}
+				recordAttempt(s.Name, rd, b.Name())
+				final[s.Name] = rd
 				owner[s.Name] = b.Name()
 			}
 			continue
@@ -296,6 +361,7 @@ func (r *Router) Route(ctx context.Context, q Question) (RouterAnswer, error) {
 		for _, s := range pending {
 			rd, present := ans.Slots[s.Name]
 			rd = sanitize(s, rd, present)
+			recordAttempt(s.Name, rd, b.Name())
 			// A backend that declined to ask (NotAsked) must not overwrite a
 			// more informative earlier reading, and a later NotAsked must not
 			// mask an earlier transient NotAsked (such as budget or auth).
@@ -331,8 +397,9 @@ func (r *Router) Route(ctx context.Context, q Question) (RouterAnswer, error) {
 	}
 
 	out := RouterAnswer{
-		Answer:      Answer{Backend: "router", Slots: final, CostUSD: cost},
-		SlotBackend: owner,
+		Answer:       Answer{Backend: "router", Slots: final, CostUSD: cost},
+		SlotBackend:  owner,
+		SlotAttempts: attempts,
 	}
 	if len(answeredBy) > 0 {
 		out.Backend = strings.Join(answeredBy, "+")
@@ -348,7 +415,13 @@ func (r *Router) Route(ctx context.Context, q Question) (RouterAnswer, error) {
 	}
 
 	if shadowCh != nil {
-		r.compareShadow(ctx, q, &out, shadowCh)
+		r.compareShadow(ctx, q, &out, shadowCh, shadowCancel)
+	} else if shadowAuthSkip {
+		m := make(map[string]SlotReading, len(q.Slots))
+		for _, s := range q.Slots {
+			m[s.Name] = SlotReading{Reading: NotAsked, NotAskedReason: ReasonAuth, Detail: string(ReasonAuth) + ";backend=" + r.Shadow.Name()}
+		}
+		out.Shadow = m
 	}
 	return out, nil
 }
@@ -365,17 +438,43 @@ func (r *Router) shadowUnavailable(q Question, detail string) map[string]SlotRea
 	return m
 }
 
-func (r *Router) compareShadow(ctx context.Context, q Question, out *RouterAnswer, ch chan shadowResult) {
+func (r *Router) compareShadow(ctx context.Context, q Question, out *RouterAnswer, ch chan shadowResult, cancelShadow context.CancelFunc) {
+	defer cancelShadow()
 	var res shadowResult
-	select {
-	case res = <-ch:
-	case <-ctx.Done():
-		r.shadowErrors.Add(1)
-		out.Shadow = r.shadowUnavailable(q, errDetail(ctx, ctx.Err()))
-		return
+	if r.ShadowGrace > 0 {
+		select {
+		case res = <-ch:
+		default:
+			timer := time.NewTimer(r.ShadowGrace)
+			defer timer.Stop()
+			select {
+			case res = <-ch:
+			case <-timer.C:
+				r.shadowErrors.Add(1)
+				cancelShadow()
+				out.Shadow = r.shadowUnavailable(q, "deadline")
+				return
+			case <-ctx.Done():
+				r.shadowErrors.Add(1)
+				cancelShadow()
+				out.Shadow = r.shadowUnavailable(q, errDetail(ctx, ctx.Err()))
+				return
+			}
+		}
+	} else {
+		select {
+		case res = <-ch:
+		case <-ctx.Done():
+			r.shadowErrors.Add(1)
+			out.Shadow = r.shadowUnavailable(q, errDetail(ctx, ctx.Err()))
+			return
+		}
 	}
 	out.ShadowCostUSD = cleanCost(res.ans.CostUSD)
 	if res.err != nil {
+		if errors.Is(res.err, ErrAuth) {
+			r.shadowDisabled.Store(true)
+		}
 		r.shadowErrors.Add(1)
 		out.Shadow = r.shadowUnavailable(q, errDetail(ctx, res.err))
 		return

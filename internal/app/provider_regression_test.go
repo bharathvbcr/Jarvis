@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/bharathvbcr/Jarvis/internal/decide"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -176,11 +177,15 @@ func TestRejectedKeyIsNotTriedAgainUntilItChanges(t *testing.T) {
 	}
 	ask := func(want int32) {
 		t.Helper()
-		router, err := a.buildAssistRouter(t.Context(), a.ModelProfile().Decider, AssistOptions{}, nil, nil)
+		opened, err := a.openDecideRouter(t.Context(), a.ModelProfile().Decider, decideRouterOptions{ToolMode: true})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := router.Route(t.Context(), DeciderQuestion{Prompt: "p", Options: []string{"Back"}}); err != nil {
+		if _, err := opened.Router.Route(t.Context(), decide.Question{
+			Task:   "jarvis.assisted_recovery",
+			Prompt: "p",
+			Slots:  []decide.Slot{{Name: "action", Options: []string{"Back"}}},
+		}); err != nil {
 			t.Fatal(err)
 		}
 		if got := calls.Load(); got != want {
@@ -231,11 +236,15 @@ func TestJevKeepsTheChargeOfAnAnswerItCannotRead(t *testing.T) {
 			t.Setenv("TEST_JEV_KEY", "synthetic-key-0123456789")
 			cfg := jevProfile(srv.URL + "/v1/systemone").Decider.DeciderBackendConfig
 			cfg.KeyEnv = "TEST_JEV_KEY"
-			b, err := newJevDeciderBackend(cfg, nil, ledger)
+			b, err := newJevDecideBackend(cfg, nil, ledger)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = b.Decide(t.Context(), DeciderQuestion{Prompt: "p", Options: []string{"Back"}})
+			_, err = b.Decide(t.Context(), decide.Question{
+				Task:   "jarvis.assisted_recovery",
+				Prompt: "p",
+				Slots:  []decide.Slot{{Name: "action", Options: []string{"Back"}}},
+			})
 			if tc.body == "" && err == nil {
 				t.Fatal("a redirect was followed")
 			}
@@ -266,7 +275,12 @@ func TestLLMDeciderReportsARejectedKeyAndASpentBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = a.Close() })
-	q := DeciderQuestion{Prompt: "p", ContextText: "c", Options: []string{"Back"}}
+	q := decide.Question{
+		Task:    "jarvis.assisted_recovery",
+		Prompt:  "p",
+		Context: []byte("c"),
+		Slots:   []decide.Slot{{Name: "action", Options: []string{"Back"}}},
+	}
 	for name, tc := range map[string]struct {
 		capUSD float64
 		detail string
@@ -280,13 +294,13 @@ func TestLLMDeciderReportsARejectedKeyAndASpentBudget(t *testing.T) {
 			}}}); err != nil {
 				t.Fatal(err)
 			}
-			router, err := a.buildAssistRouter(t.Context(), a.ModelProfile().Decider, AssistOptions{}, nil, nil)
+			opened, err := a.openDecideRouter(t.Context(), a.ModelProfile().Decider, decideRouterOptions{ToolMode: true})
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := router.Route(t.Context(), q)
-			if err != nil || got.Primary.Detail != tc.detail {
-				t.Fatalf("answer = %+v, %v; want detail %q", got.Primary, err, tc.detail)
+			got, err := opened.Router.Route(t.Context(), q)
+			if err != nil || !strings.HasPrefix(got.Slots["action"].Detail, tc.detail) {
+				t.Fatalf("answer = %+v, %v; want detail prefix %q", got.Slots["action"], err, tc.detail)
 			}
 		})
 	}
@@ -296,13 +310,17 @@ func TestLLMDeciderReportsARejectedKeyAndASpentBudget(t *testing.T) {
 }
 
 func TestUnbuildableShadowIsRecordedAndDoesNotStopTheDecider(t *testing.T) {
-	good := &stubDeciderBackend{name: "good", provider: "ollama", model: "m", fn: func(context.Context, DeciderQuestion) (DeciderBackendResult, error) {
-		return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderAnswered, Value: "Back"}}, nil
+	good := &stubDecideBackend{name: "good", provider: "ollama", model: "m", fn: func(context.Context, decide.Question) (decide.Answer, error) {
+		return decide.Answer{Backend: "good", Slots: map[string]decide.SlotReading{"action": {Reading: decide.Answered, Value: "Back"}}}, nil
 	}}
-	router := NewDeciderRouter(good)
-	router.Shadow = &failedDeciderBackend{cfg: DeciderBackendConfig{Name: "bad", Provider: "openai"}, err: errors.New("no ledger")}
-	got, err := router.Route(t.Context(), DeciderQuestion{Prompt: "p", Options: []string{"Back"}})
-	if err != nil || got.Primary.Value != "Back" || got.Shadow == nil || got.Shadow.Reading != DeciderUnavailable || got.Shadow.Backend != "bad" {
+	router := decide.NewRouter(good)
+	router.Shadow = &failedDecideBackend{cfg: DeciderBackendConfig{Name: "bad", Provider: "openai"}, err: errors.New("no ledger")}
+	got, err := router.Route(t.Context(), decide.Question{
+		Task:   "jarvis.assisted_recovery",
+		Prompt: "p",
+		Slots:  []decide.Slot{{Name: "action", Options: []string{"Back"}}},
+	})
+	if err != nil || got.Slots["action"].Value != "Back" || got.Shadow["action"].Reading != decide.Unavailable || !strings.Contains(got.Shadow["action"].Detail, "backend=bad") {
 		t.Fatalf("answer = %+v, %v", got, err)
 	}
 }

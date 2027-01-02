@@ -287,12 +287,17 @@ func TestIndependentPlannerAndDeciderResolution(t *testing.T) {
 	if ok, reason := a.deciderReady(AssistOptions{}); !ok {
 		t.Fatalf("deciderReady() = false (%s) for local decider, want true", reason)
 	}
-	router, err := a.buildAssistRouter(context.Background(), a.ModelProfile().Decider, AssistOptions{}, nil, nil)
+	opened, err := a.openDecideRouter(context.Background(), a.ModelProfile().Decider, decideRouterOptions{ToolMode: true})
 	if err != nil {
-		t.Fatalf("buildAssistRouter: %v", err)
+		t.Fatalf("openDecideRouter: %v", err)
 	}
-	if len(router.backends) != 1 || router.backends[0].Provider() != ProviderLocal || router.backends[0].Model() != "qwen2.5-vl" {
-		t.Fatalf("assist router backend = %+v, want local:qwen2.5-vl", router.backends)
+	primaries := opened.Router.PrimaryBackends()
+	if len(primaries) != 1 {
+		t.Fatalf("assist router backends = %+v, want 1", primaries)
+	}
+	meta, ok := primaries[0].(decideBackendMeta)
+	if !ok || meta.Provider() != ProviderLocal || meta.Model() != "qwen2.5-vl" {
+		t.Fatalf("assist router backend = %+v, want local:qwen2.5-vl", primaries[0])
 	}
 	// Planner profile remains independently anthropic:claude-opus-5-6.
 	gotProf := a.ModelProfile()

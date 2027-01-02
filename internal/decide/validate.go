@@ -49,8 +49,8 @@ func ValidateQuestion(q Question) error {
 			return invalid("duplicate slot name %q", s.Name)
 		}
 		names[s.Name] = true
-		if n := len(s.Options); n < 2 || n > MaxOptions {
-			return invalid("slot %q has %d options, want 2..%d", s.Name, n, MaxOptions)
+		if n := len(s.Options); n < 1 || n > MaxOptions {
+			return invalid("slot %q has %d options, want 1..%d", s.Name, n, MaxOptions)
 		}
 		seen := make(map[string]bool, len(s.Options))
 		for _, o := range s.Options {
