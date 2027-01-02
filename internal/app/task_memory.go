@@ -1,18 +1,21 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/Jarvis/internal/filelock"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -24,9 +27,11 @@ const (
 	taskMemorySchemaVersion = 1
 	maxTaskMemoryBytes      = 16 << 20
 	// taskMemoryLockTimeout bounds the wait for another process's write.
-	taskMemoryLockTimeout   = 5 * time.Second
-	maxTrajectoriesStored   = 256
-	maxDescriptionsPerEntry = 32
+	taskMemoryLockTimeout           = 5 * time.Second
+	maxTrajectoriesStored           = 256
+	maxDescriptionsPerEntry         = 32
+	defaultTrajectoryHintLimit      = 3
+	defaultTrajectoryPromptMaxBytes = 2048
 )
 
 // UIFingerprint captures non-sensitive structural metadata of the target window
@@ -603,4 +608,215 @@ func (s *TaskMemoryStore) AppendTrajectory(rec TrajectoryRecord, clean func(stri
 		doc.Trajectories = doc.Trajectories[len(doc.Trajectories)-maxTrajectoriesStored:]
 	}
 	return s.saveLocked(doc)
+}
+
+// MatchTrajectories filters persisted trajectories by tenant and application,
+// ranks them deterministically by task token overlap, window fingerprint match,
+// outcome, and recency, and returns up to limit matches.
+func (s *TaskMemoryStore) MatchTrajectories(tenant, application, task string, fp UIFingerprint, limit int) ([]TrajectoryRecord, error) {
+	if s == nil {
+		return nil, nil
+	}
+	tenant = strings.TrimSpace(tenant)
+	application = strings.TrimSpace(application)
+	if application == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = defaultTrajectoryHintLimit
+	}
+	recs, err := s.Trajectories()
+	if err != nil {
+		return nil, err
+	}
+	if len(recs) == 0 {
+		return nil, nil
+	}
+
+	wantHash := ""
+	if strings.TrimSpace(task) != "" {
+		wantHash = IntentHash(tenant, application, task)
+	}
+	qTokens := tokenizeSemantic(task)
+
+	type rankedTrajectory struct {
+		rec   TrajectoryRecord
+		score float64
+		index int
+	}
+	var matches []rankedTrajectory
+	for i, rec := range recs {
+		if len(rec.Steps) == 0 {
+			continue
+		}
+		if strings.TrimSpace(rec.Application) != application {
+			continue
+		}
+		if strings.TrimSpace(rec.Tenant) != tenant {
+			continue
+		}
+		exactTask := wantHash != "" && (rec.IntentHash == wantHash || IntentHash(rec.Tenant, rec.Application, rec.Task) == wantHash)
+		textScore := 0.0
+		if exactTask {
+			textScore = 1.0
+		} else if len(qTokens) > 0 && strings.TrimSpace(rec.Task) != "" {
+			tokSim := tokenCosineSimilarity(qTokens, tokenizeSemantic(rec.Task))
+			triSim := trigramSimilarity(task, rec.Task)
+			textScore = 0.75*tokSim + 0.25*triSim
+		}
+		fpSim := fingerprintSimilarity(fp, rec.WindowFingerprint)
+		if !exactTask && textScore == 0 && fpSim == 0 {
+			continue
+		}
+		matches = append(matches, rankedTrajectory{
+			rec:   rec,
+			score: textScore + 0.25*fpSim,
+			index: i,
+		})
+	}
+	if len(matches) == 0 {
+		return nil, nil
+	}
+
+	slices.SortStableFunc(matches, func(a, b rankedTrajectory) int {
+		aBucket := math.Round(a.score * 1000)
+		bBucket := math.Round(b.score * 1000)
+		return cmp.Or(
+			cmp.Compare(bBucket, aBucket),
+			boolTrueFirst(a.rec.Succeeded, b.rec.Succeeded),
+			strings.Compare(b.rec.RecordedAt, a.rec.RecordedAt),
+			cmp.Compare(b.index, a.index),
+			strings.Compare(a.rec.RunID, b.rec.RunID),
+		)
+	})
+
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+	out := make([]TrajectoryRecord, len(matches))
+	for i, m := range matches {
+		out[i] = m.rec
+	}
+	return out, nil
+}
+
+func boolTrueFirst(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return -1
+	default:
+		return 1
+	}
+}
+
+func (a *App) trajectoryPromptContext(tenant, application, task string, fp UIFingerprint, clean func(string) string) string {
+	if a == nil || a.taskMemory == nil || strings.TrimSpace(application) == "" {
+		return ""
+	}
+	matched, err := a.taskMemory.MatchTrajectories(tenant, application, task, fp, defaultTrajectoryHintLimit)
+	if err != nil || len(matched) == 0 {
+		return ""
+	}
+	return formatTrajectoryPromptContext(matched, defaultTrajectoryPromptMaxBytes, clean)
+}
+
+// formatTrajectoryPromptContext formats matched trajectories into a compact,
+// scrubbed, byte-capped advisory section for the initial discovery prompt.
+func formatTrajectoryPromptContext(trajectories []TrajectoryRecord, maxBytes int, clean func(string) string) string {
+	if len(trajectories) == 0 || maxBytes <= 0 {
+		return ""
+	}
+	scrub := clean
+	if scrub == nil {
+		scrub = func(s string) string { return s }
+	}
+	collapse := func(s string, maxLen int) string {
+		s = strings.Join(strings.Fields(scrub(s)), " ")
+		if maxLen > 0 && len(s) > maxLen {
+			s = truncateUTF8Bytes(s, maxLen)
+		}
+		return s
+	}
+
+	const header = "Prior task trajectories (advisory hints from previous runs; verify on the current screen):"
+	if len(header) >= maxBytes {
+		return truncateUTF8Bytes(scrub(header), maxBytes)
+	}
+
+	var b strings.Builder
+	b.WriteString(header)
+	added := 0
+	for _, rec := range trajectories {
+		taskText := collapse(rec.Task, 120)
+		outcome := "succeeded"
+		if !rec.Succeeded {
+			if reason := collapse(rec.FailureReason, 120); reason != "" {
+				outcome = "failed: " + reason
+			} else {
+				outcome = "failed"
+			}
+		}
+		steps := make([]string, 0, len(rec.Steps))
+		for _, step := range rec.Steps {
+			kind := collapse(step.Kind, 40)
+			if kind == "" {
+				continue
+			}
+			targetName := ""
+			if step.Target != "" {
+				if sel, ok := rec.Targets[step.Target]; ok {
+					targetName = collapse(sel.Primary().Name, 64)
+				}
+				if targetName == "" {
+					targetName = collapse(step.Target, 64)
+				}
+			}
+			if targetName != "" {
+				steps = append(steps, fmt.Sprintf("%s(%q)", kind, targetName))
+			} else {
+				steps = append(steps, kind)
+			}
+		}
+		if len(steps) == 0 {
+			continue
+		}
+		line := fmt.Sprintf("\n- Task: %q [%s] Steps: %s", taskText, outcome, strings.Join(steps, " -> "))
+		line = scrub(line)
+		if b.Len()+len(line) > maxBytes {
+			if added == 0 {
+				rem := maxBytes - b.Len()
+				if rem > 4 {
+					b.WriteString(truncateUTF8Bytes(line, rem))
+					added++
+				}
+			}
+			break
+		}
+		b.WriteString(line)
+		added++
+	}
+	if added == 0 {
+		return ""
+	}
+	out := scrub(b.String())
+	if len(out) > maxBytes {
+		out = truncateUTF8Bytes(out, maxBytes)
+	}
+	return out
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		if maxBytes <= 0 {
+			return ""
+		}
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }

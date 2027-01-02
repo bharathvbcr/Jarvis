@@ -544,12 +544,13 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 			return
 		}
 		outcome, fast, err = runDiscoveryTask(ctx, discoveryTask{
-			text:     req.Task,
-			model:    planner.Model,
-			exec:     exec,
-			planner:  lines,
-			contract: req.ContractPath != "",
-			memory:   a.memoryPromptContext(ctx, binding.Profile.Application, binding.Profile.Tenant, clean(req.Task), clean),
+			text:         req.Task,
+			model:        planner.Model,
+			exec:         exec,
+			planner:      lines,
+			contract:     req.ContractPath != "",
+			memory:       a.memoryPromptContext(ctx, binding.Profile.Application, binding.Profile.Tenant, clean(req.Task), clean),
+			trajectories: a.trajectoryPromptContext(binding.Profile.Tenant, binding.Profile.Application, clean(req.Task), FingerprintFromObservation(exec.last, clean), clean),
 		}, b, log, registry)
 		if stopErr := exec.stopped(); stopErr != nil {
 			// The step's own failure names the cause; the loop only saw the
@@ -661,7 +662,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		FastPathHits:        fast.hits,
 		FastPathEvents:      fast.events,
 	}
-	if exec.splitter != nil && len(exec.splitter.backends) > 0 {
+	if exec.splitter != nil && exec.splitter.hasBackends() {
 		metadata.DoneModel, metadata.RiskModel = describeDeciders(models.Done), describeDeciders(models.Risk)
 	}
 	if err := writeJSON(filepath.Join(e.view.EvidenceDir, "discovery.json"), metadata); err != nil && failure == nil {
@@ -734,8 +735,9 @@ func registerDiscoveryTools(registry *tools.Registry, exec *discoveryExecutor, p
 }
 
 type discoveryTask struct {
-	text   string
-	memory string // what is remembered about this application, if anything
+	text         string
+	memory       string // what is remembered about this application, if anything
+	trajectories string // scrubbed prior trajectory hints for this tenant/app, if any
 	// contract is set when the caller named an acceptance contract. The task then
 	// has to end in a verified capability, which one plain command cannot.
 	contract bool
@@ -827,6 +829,9 @@ func runDiscoveryTask(ctx context.Context, task discoveryTask, b *bus.Bus, log *
 	prompt := exec.clean(discoveryInitialPrompt(task.text, names, exec.hints)) + hint + discoveryModePrompt(exec.mode)
 	if task.memory != "" {
 		prompt += "\n\n" + task.memory
+	}
+	if task.trajectories != "" {
+		prompt += "\n\n" + task.trajectories
 	}
 	outcome, err := loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: prompt}}})
 	return outcome, fast, err
