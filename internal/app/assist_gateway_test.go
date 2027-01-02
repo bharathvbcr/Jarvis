@@ -24,11 +24,11 @@ func TestAssistProviderPassesLiveBudgetMetering(t *testing.T) {
 	defer a.Close()
 	a.credentials.Set("gemini", credentials.NewSecret("test-gemini-secret-key-123456", "test"))
 
-	backend, err := a.buildDeciderBackend(t.Context(), a.ModelProfile().Decider.EffectiveBackends()[0], nil, nil)
+	backend, err := a.openDecideBackend(t.Context(), a.ModelProfile().Decider.EffectiveBackends()[0], decideRouterOptions{ToolMode: true})
 	if err != nil {
-		t.Fatalf("buildDeciderBackend: %v", err)
+		t.Fatalf("openDecideBackend: %v", err)
 	}
-	llmBackend, ok := backend.(*llmDeciderBackend)
+	llmBackend, ok := backend.(*llmDecideBackend)
 	if !ok {
 		t.Fatalf("default decider is %T", backend)
 	}

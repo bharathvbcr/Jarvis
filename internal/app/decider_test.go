@@ -15,46 +15,48 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/decide"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 )
 
-type stubDeciderBackend struct {
+type stubDecideBackend struct {
 	name     string
 	provider string
 	model    string
 	priceRev string
 	calls    atomic.Int32
-	fn       func(ctx context.Context, q DeciderQuestion) (DeciderBackendResult, error)
+	fn       func(ctx context.Context, q decide.Question) (decide.Answer, error)
 }
 
-func (s *stubDeciderBackend) Name() string          { return s.name }
-func (s *stubDeciderBackend) Provider() string      { return s.provider }
-func (s *stubDeciderBackend) Model() string         { return s.model }
-func (s *stubDeciderBackend) PriceRevision() string { return s.priceRev }
-func (s *stubDeciderBackend) Decide(ctx context.Context, q DeciderQuestion) (DeciderBackendResult, error) {
+func (s *stubDecideBackend) Name() string          { return s.name }
+func (s *stubDecideBackend) Provider() string      { return s.provider }
+func (s *stubDecideBackend) Model() string         { return s.model }
+func (s *stubDecideBackend) PriceRevision() string { return s.priceRev }
+func (s *stubDecideBackend) Serves(string) bool    { return true }
+func (s *stubDecideBackend) Decide(ctx context.Context, q decide.Question) (decide.Answer, error) {
 	s.calls.Add(1)
 	return s.fn(ctx, q)
 }
 
 func TestJevDeciderSystemOneAndGeminiWire(t *testing.T) {
-	t.Run("systemone_ok_invalid_and_auth", func(t *testing.T) {
+	t.Run("systemone_ok_multislot_invalid_and_auth", func(t *testing.T) {
 		var mode atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch mode.Load() {
 			case 0:
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"answers":{"action":{"choice":"Back","confidence":0.95}},"usage":{"cost":0.0005}}`))
+				_, _ = w.Write([]byte(`{"answers":{"action":{"choice":"Back","confidence":0.95},"risk":{"choice":"safe","confidence":0.88}},"usage":{"cost":0.0005}}`))
 			case 1:
 				// Out-of-set Rule-7 violation.
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"answers":{"action":{"choice":"DeleteAccount","confidence":0.99}}}`))
+				_, _ = w.Write([]byte(`{"answers":{"action":{"choice":"DeleteAccount","confidence":0.99},"risk":{"choice":"safe","confidence":0.88}}}`))
 			case 2:
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 			}
 		}))
 		defer srv.Close()
 
-		b, err := newJevDeciderBackend(DeciderBackendConfig{
+		b, err := newJevDecideBackend(DeciderBackendConfig{
 			Name:     "local-jev",
 			Kind:     DeciderKindJev,
 			Provider: ProviderLocal,
@@ -63,20 +65,27 @@ func TestJevDeciderSystemOneAndGeminiWire(t *testing.T) {
 			Wire:     DeciderWireSystemOne,
 		}, nil, nil)
 		if err != nil {
-			t.Fatalf("newJevDeciderBackend: %v", err)
+			t.Fatalf("newJevDecideBackend: %v", err)
 		}
 
-		q := DeciderQuestion{
-			Prompt:      "Pick safe target",
-			ContextText: "bank modal",
-			Options:     []string{"Back", "Dismiss"},
+		q := decide.Question{
+			Task:    "jarvis.assisted_recovery",
+			Prompt:  "Pick safe target",
+			Context: []byte("bank modal"),
+			Slots: []decide.Slot{
+				{Name: "action", Options: []string{"Back", "Dismiss"}},
+				{Name: "risk", Options: []string{"safe", "risky"}},
+			},
 		}
 		res, err := b.Decide(context.Background(), q)
 		if err != nil {
 			t.Fatalf("Decide(ok): %v", err)
 		}
-		if res.Reading.Value != "Back" || res.Reading.Reading != DeciderAnswered {
-			t.Fatalf("reading = %+v, want value=Back reading=answered", res.Reading)
+		if got := res.Slots["action"]; got.Value != "Back" || got.Reading != decide.Answered || got.Jev == nil || got.Jev.Probability != 0.95 {
+			t.Fatalf("action slot = %+v, want answered Back with JevCalib 0.95", got)
+		}
+		if got := res.Slots["risk"]; got.Value != "safe" || got.Reading != decide.Answered || got.Jev == nil || got.Jev.Probability != 0.88 {
+			t.Fatalf("risk slot = %+v, want answered safe with JevCalib 0.88", got)
 		}
 
 		// Out-of-set choice must be rejected by Rule-7 allowlist.
@@ -85,14 +94,14 @@ func TestJevDeciderSystemOneAndGeminiWire(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Decide(out-of-set) err = %v, want nil with failed reading", err)
 		}
-		if res.Reading.Reading != DeciderFailed || res.Reading.Detail != "unknown_choice" {
-			t.Fatalf("Decide(out-of-set) reading = %+v, want failed/unknown_choice", res.Reading)
+		if got := res.Slots["action"]; got.Reading != decide.Failed || got.Detail != "unknown_choice" {
+			t.Fatalf("Decide(out-of-set) reading = %+v, want failed/unknown_choice", got)
 		}
 
-		// 401 must return ErrDeciderAuth.
+		// 401 must return decide.ErrAuth.
 		mode.Store(2)
-		if _, err := b.Decide(context.Background(), q); !errors.Is(err, ErrDeciderAuth) {
-			t.Fatalf("Decide(401) = %v, want ErrDeciderAuth", err)
+		if _, err := b.Decide(context.Background(), q); !errors.Is(err, decide.ErrAuth) {
+			t.Fatalf("Decide(401) = %v, want decide.ErrAuth", err)
 		}
 	})
 
@@ -110,7 +119,7 @@ func TestJevDeciderSystemOneAndGeminiWire(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		b, err := newJevDeciderBackend(DeciderBackendConfig{
+		b, err := newJevDecideBackend(DeciderBackendConfig{
 			Name:     "gemini-jev",
 			Kind:     DeciderKindJev,
 			Provider: ProviderGemini,
@@ -120,18 +129,19 @@ func TestJevDeciderSystemOneAndGeminiWire(t *testing.T) {
 			KeyEnv:   "TEST_JEV_GEMINI_KEY",
 		}, nil, ledger)
 		if err != nil {
-			t.Fatalf("newJevDeciderBackend(gemini): %v", err)
+			t.Fatalf("newJevDecideBackend(gemini): %v", err)
 		}
-		res, err := b.Decide(context.Background(), DeciderQuestion{
-			Prompt:      "Dismiss?",
-			ContextText: "modal open",
-			Options:     []string{"Back", "Dismiss"},
+		res, err := b.Decide(context.Background(), decide.Question{
+			Task:    "jarvis.assisted_recovery",
+			Prompt:  "Dismiss?",
+			Context: []byte("modal open"),
+			Slots:   []decide.Slot{{Name: "action", Options: []string{"Back", "Dismiss"}}},
 		})
 		if err != nil {
 			t.Fatalf("Decide(gemini): %v", err)
 		}
-		if res.Reading.Value != "Dismiss" || res.Reading.Reading != DeciderAnswered || sawKey != "test-key-xyz" {
-			t.Fatalf("reading=%+v sawKey=%q", res.Reading, sawKey)
+		if got := res.Slots["action"]; got.Value != "Dismiss" || got.Reading != decide.Answered || sawKey != "test-key-xyz" {
+			t.Fatalf("reading=%+v sawKey=%q", got, sawKey)
 		}
 	})
 }
@@ -171,74 +181,94 @@ func TestLappiDeciderUnixSocket(t *testing.T) {
 				}
 				switch mode.Load() {
 				case 0:
-					_, _ = c.Write([]byte(`{"schema_version":1,"status":"ok","slots":{"action":{"value":"Back","score":0.88}}}` + "\n"))
+					_, _ = c.Write([]byte(`{"schema_version":1,"status":"ok","slots":{"action":{"value":"Back","score":0.88,"conformal_set":["Back"]},"risk":{"value":"safe","score":0.92,"conformal_set":["safe"]}}}` + "\n"))
 				case 1:
-					_, _ = c.Write([]byte(`{"schema_version":1,"status":"ok","slots":{"action":{"noul":true}}}` + "\n"))
+					_, _ = c.Write([]byte(`{"schema_version":1,"status":"ok","slots":{"action":{"noul":true},"risk":{"noul":true}}}` + "\n"))
 				case 2:
-					_, _ = c.Write([]byte(`{"schema_version":1,"status":"ok","slots":{"action":{"value":"RawClick(10,20)","score":0.99}}}` + "\n"))
+					_, _ = c.Write([]byte(`{"schema_version":1,"status":"ok","slots":{"action":{"value":"RawClick(10,20)","score":0.99},"risk":{"value":"safe","score":0.9}}}` + "\n"))
 				}
 			}(conn)
 		}
 	}()
 
-	b, err := newLappiDeciderBackend(DeciderBackendConfig{
+	b, err := newLappiDecideBackend(DeciderBackendConfig{
 		Name:   "local-lappi",
 		Kind:   DeciderKindLappi,
 		Model:  "lappi-small",
 		Socket: sockPath,
 	})
 	if err != nil {
-		t.Fatalf("newLappiDeciderBackend: %v", err)
+		t.Fatalf("newLappiDecideBackend: %v", err)
 	}
-	q := DeciderQuestion{Prompt: "Recover", Options: []string{"Back", "Dismiss"}}
+	q := decide.Question{
+		Task:   "jarvis.assisted_recovery",
+		Prompt: "Recover",
+		Slots: []decide.Slot{
+			{Name: "action", Options: []string{"Back", "Dismiss"}},
+			{Name: "risk", Options: []string{"safe", "risky"}},
+		},
+	}
 
-	// Case 0: valid allowlisted choice.
+	// Case 0: valid allowlisted choices with LappiCalib across multiple slots.
 	res, err := b.Decide(context.Background(), q)
-	if err != nil || res.Reading.Value != "Back" || res.Reading.Reading != DeciderAnswered {
-		t.Fatalf("lappi ok = (%+v, %v)", res.Reading, err)
+	if err != nil {
+		t.Fatalf("lappi ok err = %v", err)
+	}
+	if got := res.Slots["action"]; got.Value != "Back" || got.Reading != decide.Answered || got.Lappi == nil || got.Lappi.Score != 0.88 {
+		t.Fatalf("lappi action = %+v", got)
+	}
+	if got := res.Slots["risk"]; got.Value != "safe" || got.Reading != decide.Answered || got.Lappi == nil || got.Lappi.Score != 0.92 {
+		t.Fatalf("lappi risk = %+v", got)
 	}
 
 	// Case 1: noul status abstains cleanly.
 	mode.Store(1)
 	res, err = b.Decide(context.Background(), q)
-	if err != nil || res.Reading.Value != "" || res.Reading.Reading != DeciderAbstained {
-		t.Fatalf("lappi noul = (%+v, %v)", res.Reading, err)
+	if err != nil || res.Slots["action"].Value != "" || res.Slots["action"].Reading != decide.Abstained {
+		t.Fatalf("lappi noul = (%+v, %v)", res.Slots["action"], err)
 	}
 
 	// Case 2: out-of-set choice rejected by Rule-7.
 	mode.Store(2)
 	res, err = b.Decide(context.Background(), q)
-	if err != nil || res.Reading.Reading != DeciderFailed || res.Reading.Detail != "unknown_choice" {
-		t.Fatalf("lappi out-of-set = (%+v, %v), want failed/unknown_choice", res.Reading, err)
+	if err != nil || res.Slots["action"].Reading != decide.Failed || res.Slots["action"].Detail != "unknown_choice" {
+		t.Fatalf("lappi out-of-set = (%+v, %v), want failed/unknown_choice", res.Slots["action"], err)
 	}
 }
 
 func TestDeciderRouterFallbackAndAuthDisable(t *testing.T) {
-	primary := &stubDeciderBackend{
+	primary := &stubDecideBackend{
 		name:     "primary-auth-fail",
 		provider: ProviderOpenRouter,
 		model:    "m1",
-		fn: func(ctx context.Context, q DeciderQuestion) (DeciderBackendResult, error) {
-			return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderUnavailable, Detail: "auth"}}, ErrDeciderAuth
+		fn: func(ctx context.Context, q decide.Question) (decide.Answer, error) {
+			return decide.Answer{Backend: "primary-auth-fail"}, decide.ErrAuth
 		},
 	}
-	secondary := &stubDeciderBackend{
+	secondary := &stubDecideBackend{
 		name:     "secondary-local",
 		provider: ProviderLocal,
 		model:    "qwen2.5-vl",
 		priceRev: localPriceRevision,
-		fn: func(ctx context.Context, q DeciderQuestion) (DeciderBackendResult, error) {
-			return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderAnswered, Value: "Dismiss"}}, nil
+		fn: func(ctx context.Context, q decide.Question) (decide.Answer, error) {
+			return decide.Answer{
+				Backend: "secondary-local",
+				Slots:   map[string]decide.SlotReading{"action": {Reading: decide.Answered, Value: "Dismiss"}},
+			}, nil
 		},
 	}
-	router := NewDeciderRouter(primary, secondary)
-	q := DeciderQuestion{Prompt: "Recover", Options: []string{"Back", "Dismiss"}}
+	router := decide.NewRouter(primary, secondary)
+	q := decide.Question{
+		Task:   "jarvis.assisted_recovery",
+		Prompt: "Recover",
+		Slots:  []decide.Slot{{Name: "action", Options: []string{"Back", "Dismiss"}}},
+	}
 
 	res1, err := router.Route(context.Background(), q)
 	if err != nil {
 		t.Fatalf("Route 1: %v", err)
 	}
-	if res1.Primary.Backend != "secondary-local" || res1.Primary.Value != "Dismiss" {
+	if res1.SlotBackend["action"] != "secondary-local" || res1.Slots["action"].Value != "Dismiss" {
 		t.Fatalf("res1 = %+v, want secondary-local Dismiss", res1)
 	}
 	if primary.calls.Load() != 1 || secondary.calls.Load() != 1 {
@@ -250,7 +280,7 @@ func TestDeciderRouterFallbackAndAuthDisable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Route 2: %v", err)
 	}
-	if res2.Primary.Backend != "secondary-local" {
+	if res2.SlotBackend["action"] != "secondary-local" {
 		t.Fatalf("res2 = %+v", res2)
 	}
 	if primary.calls.Load() != 1 || secondary.calls.Load() != 2 {
@@ -273,13 +303,13 @@ func TestPerBackendDailySpendCapIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	backend := func(name string, capUSD float64) *jevDeciderBackend {
+	backend := func(name string, capUSD float64) *jevDecideBackend {
 		t.Helper()
 		auth, err := roleAuthorizer(ctx, root, RoleDecider, name, capUSD, campaign)
 		if err != nil {
 			t.Fatal(err)
 		}
-		b, err := newJevDeciderBackend(DeciderBackendConfig{
+		b, err := newJevDecideBackend(DeciderBackendConfig{
 			Name: name, Kind: DeciderKindJev, Provider: ProviderLocal, Model: "m", Endpoint: paid.URL + "/v1/systemone",
 			InputUSDPerMTok: 1, OutputUSDPerMTok: 1, DailyCapUSD: capUSD,
 		}, nil, auth)
@@ -288,18 +318,22 @@ func TestPerBackendDailySpendCapIsolation(t *testing.T) {
 		}
 		return b
 	}
-	q := DeciderQuestion{Prompt: "Recover", Options: []string{"Back"}}
+	q := decide.Question{
+		Task:   "jarvis.assisted_recovery",
+		Prompt: "Recover",
+		Slots:  []decide.Slot{{Name: "action", Options: []string{"Back"}}},
+	}
 	a, b := backend("a", 0.01), backend("b", 1)
-	if res, err := a.Decide(ctx, q); err != nil || res.Reading.Reading != DeciderAnswered || res.CostUSD != 0.009 {
+	if res, err := a.Decide(ctx, q); err != nil || res.Slots["action"].Reading != decide.Answered || res.CostUSD != 0.009 {
 		t.Fatalf("first decision = %+v, %v", res, err)
 	}
-	if res, err := a.Decide(ctx, q); err != nil || res.Reading.Reading != DeciderNotAsked || res.Reading.Detail != "budget" {
+	if res, err := a.Decide(ctx, q); err != nil || res.Slots["action"].Reading != decide.NotAsked || res.Slots["action"].NotAskedReason != decide.ReasonBudget {
 		t.Fatalf("decision over the daily cap = %+v, %v", res, err)
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("the capped backend sent %d requests, want 1", calls.Load())
 	}
-	if res, err := b.Decide(ctx, q); err != nil || res.Reading.Reading != DeciderAnswered {
+	if res, err := b.Decide(ctx, q); err != nil || res.Slots["action"].Reading != decide.Answered {
 		t.Fatalf("unrelated backend blocked: %+v, %v", res, err)
 	}
 	report, err := InspectCampaignBudget(ctx, root)
@@ -316,7 +350,7 @@ func TestPerBackendDailySpendCapIsolation(t *testing.T) {
 		_, _ = w.Write([]byte(`{"answers":{"action":{"choice":"Back","confidence":0.9}}}`))
 	}))
 	defer srv.Close()
-	localBackend, err := newJevDeciderBackend(DeciderBackendConfig{
+	localBackend, err := newJevDecideBackend(DeciderBackendConfig{
 		Name:     "local-zero-cost",
 		Kind:     DeciderKindJev,
 		Provider: ProviderLocal,
@@ -324,11 +358,11 @@ func TestPerBackendDailySpendCapIsolation(t *testing.T) {
 		Endpoint: srv.URL + "/v1/systemone",
 	}, nil, nil)
 	if err != nil {
-		t.Fatalf("newJevDeciderBackend local: %v", err)
+		t.Fatalf("newJevDecideBackend local: %v", err)
 	}
-	res, err := localBackend.Decide(ctx, DeciderQuestion{Prompt: "Recover", Options: []string{"Back"}})
-	if err != nil || res.Reading.Reading != DeciderAnswered || res.Reading.Value != "Back" {
-		t.Fatalf("localBackend Decide = (%+v, %v), want answered Back", res.Reading, err)
+	res, err := localBackend.Decide(ctx, q)
+	if err != nil || res.Slots["action"].Reading != decide.Answered || res.Slots["action"].Value != "Back" {
+		t.Fatalf("localBackend Decide = (%+v, %v), want answered Back", res.Slots["action"], err)
 	}
 }
 
@@ -339,30 +373,36 @@ func TestAssistShadowIsolationAndEvidence(t *testing.T) {
 	}
 	a, entry, run, _ := newAssistTestApp(t, true, nodes)
 
-	primary := &stubDeciderBackend{
+	primary := &stubDecideBackend{
 		name:     "primary-local",
 		provider: ProviderLocal,
 		model:    "qwen2.5-vl",
 		priceRev: localPriceRevision,
-		fn: func(ctx context.Context, q DeciderQuestion) (DeciderBackendResult, error) {
-			return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderAnswered, Value: "Back"}}, nil
+		fn: func(ctx context.Context, q decide.Question) (decide.Answer, error) {
+			return decide.Answer{
+				Backend: "primary-local",
+				Slots:   map[string]decide.SlotReading{"action": {Reading: decide.Answered, Value: "Back"}},
+			}, nil
 		},
 	}
-	shadow := &stubDeciderBackend{
+	shadow := &stubDecideBackend{
 		name:     "shadow-openrouter",
 		provider: ProviderOpenRouter,
 		model:    "google/gemini-2.5-flash",
 		priceRev: catalogPriceRevision,
-		fn: func(ctx context.Context, q DeciderQuestion) (DeciderBackendResult, error) {
-			return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderAnswered, Value: "Dismiss"}}, nil
+		fn: func(ctx context.Context, q decide.Question) (decide.Answer, error) {
+			return decide.Answer{
+				Backend: "shadow-openrouter",
+				Slots:   map[string]decide.SlotReading{"action": {Reading: decide.Answered, Value: "Dismiss"}},
+			}, nil
 		},
 	}
 	var disagreed atomic.Bool
-	a.assistDecider = func() *DeciderRouter {
-		r := NewDeciderRouter(primary)
+	a.assistDecider = func() *decide.Router {
+		r := decide.NewRouter(primary)
 		r.Shadow = shadow
 		r.ShadowGrace = 500 * time.Millisecond
-		r.OnDisagree = func(p, s DeciderSlotReading) { disagreed.Store(true) }
+		r.OnDisagree = func(_, _ string, p, s decide.SlotReading) { disagreed.Store(true) }
 		return r
 	}
 
@@ -395,10 +435,10 @@ func TestAssistShadowIsolationAndEvidence(t *testing.T) {
 	if ev.Role != RoleDecider || ev.Provider != ProviderLocal || ev.Model != "qwen2.5-vl" || ev.PriceRevision != localPriceRevision {
 		t.Fatalf("evidence identity = %+v", ev)
 	}
-	if ev.Primary.Value != "Back" || ev.Primary.Reading != DeciderAnswered {
+	if ev.Primary.Value != "Back" || ev.Primary.Reading != decide.Answered {
 		t.Fatalf("evidence primary = %+v, want answered Back", ev.Primary)
 	}
-	if ev.Shadow == nil || ev.Shadow.Value != "Dismiss" || ev.Shadow.Reading != DeciderAnswered {
+	if ev.Shadow == nil || ev.Shadow.Value != "Dismiss" || ev.Shadow.Reading != decide.Answered {
 		t.Fatalf("evidence shadow = %+v, want answered Dismiss", ev.Shadow)
 	}
 }
@@ -411,32 +451,38 @@ func TestAssistSlowShadowDoesNotBlockPrimaryDeadline(t *testing.T) {
 	a, _, run, _ := newAssistTestApp(t, true, nodes)
 
 	var shadowCanceled atomic.Bool
-	primary := &stubDeciderBackend{
+	primary := &stubDecideBackend{
 		name:     "fast-primary",
 		provider: ProviderLocal,
 		model:    "qwen2.5-vl",
 		priceRev: localPriceRevision,
-		fn: func(ctx context.Context, q DeciderQuestion) (DeciderBackendResult, error) {
-			return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderAnswered, Value: "Back"}}, nil
+		fn: func(ctx context.Context, q decide.Question) (decide.Answer, error) {
+			return decide.Answer{
+				Backend: "fast-primary",
+				Slots:   map[string]decide.SlotReading{"action": {Reading: decide.Answered, Value: "Back"}},
+			}, nil
 		},
 	}
-	slowShadow := &stubDeciderBackend{
+	slowShadow := &stubDecideBackend{
 		name:     "hung-shadow",
 		provider: ProviderOpenRouter,
 		model:    "slow-model",
-		fn: func(ctx context.Context, q DeciderQuestion) (DeciderBackendResult, error) {
+		fn: func(ctx context.Context, q decide.Question) (decide.Answer, error) {
 			select {
 			case <-ctx.Done():
 				shadowCanceled.Store(true)
-				return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderUnavailable, Detail: "deadline"}}, ctx.Err()
+				return decide.Answer{}, ctx.Err()
 			case <-time.After(5 * time.Second):
-				return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderAnswered, Value: "Back"}}, nil
+				return decide.Answer{
+					Backend: "hung-shadow",
+					Slots:   map[string]decide.SlotReading{"action": {Reading: decide.Answered, Value: "Back"}},
+				}, nil
 			}
 		},
 	}
-	var routerRef *DeciderRouter
-	a.assistDecider = func() *DeciderRouter {
-		r := NewDeciderRouter(primary)
+	var routerRef *decide.Router
+	a.assistDecider = func() *decide.Router {
+		r := decide.NewRouter(primary)
 		r.Shadow = slowShadow
 		r.ShadowGrace = 40 * time.Millisecond
 		routerRef = r

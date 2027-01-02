@@ -534,7 +534,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 			failure = err
 			return
 		}
-		if exec.splitter, err = a.openSplitDecider(ctx, models, ledger, clean); err != nil {
+		if exec.splitter, err = a.openDiscoverySplitDecider(ctx, models, ledger, clean); err != nil {
 			failure = err
 			return
 		}
@@ -661,7 +661,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		FastPathHits:        fast.hits,
 		FastPathEvents:      fast.events,
 	}
-	if exec.splitter != nil && len(exec.splitter.backends) > 0 {
+	if exec.splitter.hasBackends() {
 		metadata.DoneModel, metadata.RiskModel = describeDeciders(models.Done), describeDeciders(models.Risk)
 	}
 	if err := writeJSON(filepath.Join(e.view.EvidenceDir, "discovery.json"), metadata); err != nil && failure == nil {

@@ -28,6 +28,7 @@ type Question struct {
 	Task     string            `json:"task"`
 	Prompt   string            `json:"question"`
 	Context  []byte            `json:"-"`
+	ImagePNG []byte            `json:"-"` // optional screenshot attachment for multimodal backends; text-only backends ignore it
 	Slots    []Slot            `json:"slots"`
 	Facts    map[string]string `json:"facts,omitempty"` // structure-only record of any narrowing the caller did
 	RecordID string            `json:"record_id,omitempty"`

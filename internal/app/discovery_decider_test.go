@@ -1,17 +1,26 @@
 package app
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/decide"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
 type funcDecideBackend struct {
@@ -202,15 +211,15 @@ func TestSplitDeciderOpensOnlyBackendsWithAKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := a.openSplitDecider(context.Background(), models, ledger, nil)
+	s, err := a.openDiscoverySplitDecider(context.Background(), models, ledger, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s == nil || len(s.backends) != 1 || s.backends[0].Name() != "desk:small" {
+	if s == nil || len(s.done.Backends()) != 1 || s.done.Backends()[0] != "desk:small" {
 		t.Fatalf("opened %+v, want the local backend only", s)
 	}
 	models.Done, models.Risk = models.Done[:1], models.Risk[:1]
-	if s, err = a.openSplitDecider(context.Background(), models, ledger, nil); err != nil || s != nil {
+	if s, err = a.openDiscoverySplitDecider(context.Background(), models, ledger, nil); err != nil || s != nil {
 		t.Fatalf("a keyless decider was opened: %+v, %v", s, err)
 	}
 }
@@ -242,5 +251,208 @@ func TestModelSplitDeciderUsesConfiguredModelsAndOnlyListedAnswers(t *testing.T)
 		if r := parseDecideReply(text, []decide.Slot{{Name: "risk", Options: []string{"safe", "risky"}}})["risk"]; r.Reading == decide.Answered {
 			t.Fatalf("reply %q read as an answer: %+v", text, r)
 		}
+	}
+}
+
+func TestDiscoverySplitDeciderUsesLappiJevShadowAndTimeout(t *testing.T) {
+	// 1. Lappi Unix socket: answers step_done directly, abstains (noul) on other slots so jev handles fallback.
+	base := "/tmp"
+	if runtime.GOOS == "windows" {
+		base = os.TempDir()
+	}
+	sockDir, err := os.MkdirTemp(base, "lappi-disc-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "d.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen unix: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				line, err := bufio.NewReader(c).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req struct {
+					Slots []struct {
+						Name string `json:"name"`
+					} `json:"slots"`
+				}
+				if err := json.Unmarshal(line, &req); err != nil {
+					return
+				}
+				slots := map[string]any{}
+				for _, s := range req.Slots {
+					if s.Name == "step_done" {
+						slots[s.Name] = map[string]any{"value": "done", "score": 0.91, "conformal_set": []string{"done"}}
+					} else {
+						slots[s.Name] = map[string]any{"noul": true}
+					}
+				}
+				raw, _ := json.Marshal(map[string]any{"schema_version": 1, "status": "ok", "slots": slots})
+				_, _ = c.Write(append(raw, '\n'))
+			}(conn)
+		}
+	}()
+
+	// 2. Jev HTTP Decisions API fallback: answers risk, needs_replan, and route_target.
+	jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Questions map[string]json.RawMessage `json:"questions"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		answers := map[string]any{}
+		for slot := range req.Questions {
+			switch slot {
+			case "risk":
+				answers[slot] = map[string]any{"choice": "risky", "confidence": 0.93}
+			case "needs_replan":
+				answers[slot] = map[string]any{"choice": "replan", "confidence": 0.89}
+			case "route_target":
+				answers[slot] = map[string]any{"choice": "Search", "confidence": 0.95}
+			default:
+				answers[slot] = map[string]any{"choice": "done", "confidence": 0.9}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": answers})
+	}))
+	defer jevSrv.Close()
+
+	// 3. Shadow Jev HTTP server to confirm Shadow and ShadowGraceMS are wired for discovery.
+	var shadowCalls atomic.Int32
+	shadowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		shadowCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"step_done":{"choice":"done","confidence":0.8},"risk":{"choice":"safe","confidence":0.8},"needs_replan":{"choice":"continue","confidence":0.8},"route_target":{"choice":"Search","confidence":0.8}}}`))
+	}))
+	defer shadowSrv.Close()
+
+	root := t.TempDir()
+	profile := DefaultModelProfile()
+	profile.Decider = DeciderConfig{
+		Backends: []DeciderBackendConfig{
+			{Name: "local-lappi", Kind: DeciderKindLappi, Model: "lappi-small", Socket: sockPath},
+			{Name: "local-jev", Kind: DeciderKindJev, Provider: ProviderLocal, Model: "jev-local", Endpoint: jevSrv.URL + "/v1/systemone"},
+		},
+		Shadow:        &DeciderBackendConfig{Name: "shadow-jev", Kind: DeciderKindJev, Provider: ProviderLocal, Model: "jev-shadow", Endpoint: shadowSrv.URL + "/v1/systemone"},
+		TimeoutMS:     3500,
+		ShadowGraceMS: 400,
+	}
+	a, err := New(context.Background(), Config{Root: root, ModelProfile: &profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	planner, err := a.planner(DiscoveryRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	models, err := a.splitDeciderFor(DiscoveryRequest{}, planner)
+	if err != nil {
+		t.Fatalf("splitDeciderFor: %v", err)
+	}
+	if len(models.Done) != 2 || models.Done[0].Kind != DeciderKindLappi || models.Done[1].Kind != DeciderKindJev {
+		t.Fatalf("Done chain = %+v, want [lappi, jev]", models.Done)
+	}
+	if models.Shadow == nil || models.Shadow.Name != "shadow-jev" || models.TimeoutMS != 3500 || models.ShadowGraceMS != 400 {
+		t.Fatalf("models shadow/timeouts = %+v", models)
+	}
+
+	// Host isolation: explicit req.Provider / req.BaseURL keeps deciders on the caller's host and drops Shadow.
+	isoReq := DiscoveryRequest{Provider: "ollama:planner", BaseURL: "http://127.0.0.1:9/v1"}
+	isoPlanner, err := a.planner(isoReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isoModels, err := a.splitDeciderFor(isoReq, isoPlanner)
+	if err != nil {
+		t.Fatalf("splitDeciderFor(isolated): %v", err)
+	}
+	if len(isoModels.Done) != 1 || isoModels.Done[0].Endpoint != "http://127.0.0.1:9/v1" || isoModels.Shadow != nil {
+		t.Fatalf("host isolation violated: %+v", isoModels)
+	}
+
+	ledger, err := openCampaignLedger(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	splitter, err := a.openDiscoverySplitDecider(context.Background(), models, ledger, nil)
+	if err != nil {
+		t.Fatalf("openDiscoverySplitDecider: %v", err)
+	}
+	if splitter == nil || splitter.done == nil || splitter.risk == nil {
+		t.Fatalf("splitter = %+v, want non-nil done and risk routers", splitter)
+	}
+	if splitter.done.Timeout != 3500*time.Millisecond || splitter.done.ShadowGrace != 400*time.Millisecond || splitter.done.Shadow == nil {
+		t.Fatalf("done router settings = timeout:%v grace:%v shadow:%v", splitter.done.Timeout, splitter.done.ShadowGrace, splitter.done.Shadow)
+	}
+	if splitter.risk.Timeout != 3500*time.Millisecond || splitter.risk.ShadowGrace != 400*time.Millisecond || splitter.risk.Shadow == nil {
+		t.Fatalf("risk router settings = timeout:%v grace:%v shadow:%v", splitter.risk.Timeout, splitter.risk.ShadowGrace, splitter.risk.Shadow)
+	}
+
+	obs := computer.Observation{
+		Surface: computer.OSWindowSurface(computer.Window{Title: "Bank"}),
+		Nodes: []computer.Node{
+			{ID: "n1", Role: "button", Name: "Search", Enabled: true},
+			{ID: "n2", Role: "button", Name: "Export", Enabled: true},
+		},
+	}
+	exec := &discoveryExecutor{
+		task:     "search accounts",
+		splitter: splitter,
+		last:     &obs,
+		clean:    func(s string) string { return s },
+	}
+	compiled := compiledDiscoveryPlan{
+		Targets: map[string]workflow.Selector{
+			"t1": {Strategies: []workflow.Selector{{Role: "button", Name: "Search"}}},
+		},
+		Steps: []workflow.Step{{ID: "s1", Kind: "press", Target: "t1", Effect: "read"}},
+	}
+
+	// checkRisk routes through lappi (abstains) -> jev (answers risky).
+	if !exec.checkRisk(context.Background(), compiled) {
+		t.Fatal("checkRisk = false, want true from jev fallback")
+	}
+
+	// verifySteps routes step_done -> lappi ("done") and needs_replan -> jev ("replan").
+	var out discoveryToolResult
+	exec.verifySteps(context.Background(), compiled, &obs, &out)
+	if !out.Replan || !strings.Contains(out.Text, "step_done=done") || !strings.Contains(out.Text, "needs_replan=replan") {
+		t.Fatalf("verifySteps out = %+v", out)
+	}
+
+	// routeTarget routes through lappi (abstains) -> jev (answers "Search").
+	policy := PolicyDocument{
+		Windows: []string{"Bank"},
+		ReadOnlyTargets: []PolicySelector{
+			{Role: "button", Name: "Search"},
+			{Role: "button", Name: "Export"},
+		},
+	}
+	target, decided, audit := splitter.routeTarget(context.Background(), "search accounts", obs, policy)
+	if !decided || target != "Search" || audit.Backend != "local-jev" {
+		t.Fatalf("routeTarget = (%q, %v, %+v), want Search from local-jev", target, decided, audit)
+	}
+
+	// Verify step_done audit came from lappi and shadow was invoked across all 4 questions.
+	audits := splitter.snapshot()
+	if len(audits) != 4 || audits[1].Backend != "local-lappi" || audits[1].Value != "done" {
+		t.Fatalf("audits = %+v", audits)
+	}
+	if shadowCalls.Load() != 4 {
+		t.Fatalf("shadowCalls = %d, want 4", shadowCalls.Load())
 	}
 }
