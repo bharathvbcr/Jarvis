@@ -228,6 +228,9 @@ func replayDrifted(view RunView) bool {
 // capability. A run a person stopped, or that never ran to a result, says
 // nothing about the capability and is not counted.
 func (a *App) recordReplayOutcome(p *workflow.Program, view RunView) {
+	if a.replayOutcomeHook != nil {
+		a.replayOutcomeHook(p, view)
+	}
 	succeeded := replaySucceeded(view)
 	switch view.State.Phase {
 	case workflow.Completed, workflow.Concluded, workflow.Failed, workflow.Unknown:

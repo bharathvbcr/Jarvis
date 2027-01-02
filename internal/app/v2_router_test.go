@@ -762,3 +762,223 @@ func TestV2BoundedLRUEvictionAllowsOver512Runs(t *testing.T) {
 		t.Fatalf("most recent run %s should still be present", lastID)
 	}
 }
+
+func TestRankTiersReliabilityAndLatency(t *testing.T) {
+	now := time.Now().UTC()
+	stale := now.Add(-(tierCooldown + time.Minute)).Format(time.RFC3339Nano)
+	recent := now.Add(-time.Minute).Format(time.RFC3339Nano)
+
+	t.Run("chronically flaky off_desktop ranks below healthy ui after cooldown", func(t *testing.T) {
+		plans := []tierPlan{
+			{name: "api", kind: "off_desktop"},
+			{name: "ui", kind: "ui"},
+		}
+		health := map[string]TierHealth{
+			"api": {
+				Tier: "api", Kind: "off_desktop",
+				Attempts: 4, Successes: 1, ConsecutiveFailures: 1,
+				LatenciesMillis: []int64{20}, UpdatedAt: stale,
+			},
+			"ui": {
+				Tier: "ui", Kind: "ui",
+				Attempts: 3, Successes: 3, ConsecutiveFailures: 0,
+				LatenciesMillis: []int64{200}, UpdatedAt: stale,
+			},
+		}
+		rankTiers(plans, health, now)
+		if plans[0].name != "ui" || plans[1].name != "api" {
+			t.Fatalf("order = [%s %s], want [ui api]", plans[0].name, plans[1].name)
+		}
+	})
+
+	t.Run("single transient failure still retries after cooldown", func(t *testing.T) {
+		plans := []tierPlan{
+			{name: "ui", kind: "ui"},
+			{name: "api", kind: "off_desktop"},
+		}
+		health := map[string]TierHealth{
+			"api": {
+				Tier: "api", Kind: "off_desktop",
+				Attempts: 1, Successes: 0, ConsecutiveFailures: 1,
+				UpdatedAt: stale,
+			},
+			"ui": {
+				Tier: "ui", Kind: "ui",
+				Attempts: 1, Successes: 1, ConsecutiveFailures: 0,
+				LatenciesMillis: []int64{50}, UpdatedAt: stale,
+			},
+		}
+		rankTiers(plans, health, now)
+		if plans[0].name != "api" || plans[1].name != "ui" {
+			t.Fatalf("order = [%s %s], want [api ui]", plans[0].name, plans[1].name)
+		}
+	})
+
+	t.Run("faster proven ui or hybrid outranks slower off_desktop", func(t *testing.T) {
+		plans := []tierPlan{
+			{name: "api", kind: "off_desktop"},
+			{name: "hybrid", kind: "hybrid"},
+			{name: "ui", kind: "ui"},
+		}
+		health := map[string]TierHealth{
+			"api": {
+				Tier: "api", Kind: "off_desktop",
+				Attempts: 4, Successes: 4, LatenciesMillis: []int64{500}, UpdatedAt: stale,
+			},
+			"hybrid": {
+				Tier: "hybrid", Kind: "hybrid",
+				Attempts: 4, Successes: 4, LatenciesMillis: []int64{120}, UpdatedAt: stale,
+			},
+			"ui": {
+				Tier: "ui", Kind: "ui",
+				Attempts: 4, Successes: 4, LatenciesMillis: []int64{80}, UpdatedAt: stale,
+			},
+		}
+		rankTiers(plans, health, now)
+		got := []string{plans[0].name, plans[1].name, plans[2].name}
+		if !slices.Equal(got, []string{"ui", "hybrid", "api"}) {
+			t.Fatalf("order = %v, want [ui hybrid api]", got)
+		}
+	})
+
+	t.Run("untried tier does not outrank proven fast tier of same kind", func(t *testing.T) {
+		plans := []tierPlan{
+			{name: "api_untried", kind: "off_desktop"},
+			{name: "api_proven", kind: "off_desktop"},
+		}
+		health := map[string]TierHealth{
+			"api_proven": {
+				Tier: "api_proven", Kind: "off_desktop",
+				Attempts: 2, Successes: 2, LatenciesMillis: []int64{120}, UpdatedAt: stale,
+			},
+		}
+		rankTiers(plans, health, now)
+		if plans[0].name != "api_proven" || plans[1].name != "api_untried" {
+			t.Fatalf("order = [%s %s], want [api_proven api_untried]", plans[0].name, plans[1].name)
+		}
+	})
+
+	t.Run("cooling-down tier stays last regardless of reliability or latency", func(t *testing.T) {
+		plans := []tierPlan{
+			{name: "api", kind: "off_desktop"},
+			{name: "ui", kind: "ui"},
+		}
+		health := map[string]TierHealth{
+			"api": {
+				Tier: "api", Kind: "off_desktop",
+				Attempts: 10, Successes: 9, ConsecutiveFailures: 1,
+				LatenciesMillis: []int64{10}, UpdatedAt: recent,
+			},
+			"ui": {
+				Tier: "ui", Kind: "ui",
+				Attempts: 5, Successes: 4, ConsecutiveFailures: 0,
+				LatenciesMillis: []int64{300}, UpdatedAt: stale,
+			},
+		}
+		rankTiers(plans, health, now)
+		if plans[0].name != "ui" || plans[1].name != "api" {
+			t.Fatalf("order = [%s %s], want [ui api]", plans[0].name, plans[1].name)
+		}
+	})
+}
+
+func TestV2FallbackRecordsExecutedTierReplayOutcome(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, contractPath := setupV2TestRoot(t, []string{u.Hostname()}, nil, nil)
+	verifier := filepath.Join(root, "dcverify")
+	writeStubVerifier(t, verifier)
+
+	a, err := New(context.Background(), Config{Root: root, Verifier: verifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+
+	var recordedProgram *workflow.Program
+	var recordedCount atomic.Int32
+	a.replayOutcomeHook = func(p *workflow.Program, _ RunView) {
+		recordedProgram = p
+		recordedCount.Add(1)
+	}
+	a.uiReplayHook = func(entry *runEntry, _ *workflow.Program) error {
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		entry.view.State = workflow.State{
+			Phase:   workflow.Concluded,
+			Outputs: map[string]workflow.Value{"balance": {Type: "string", Text: "425000"}},
+		}
+		entry.view.Report = &evidence.Report{OK: true, Verdict: "passed", RunID: entry.view.RunID}
+		return nil
+	}
+
+	apiStep := map[string]any{
+		"id":          "fetch_balance",
+		"kind":        "http_request",
+		"effect":      "read",
+		"output":      "balance",
+		"output_type": "string",
+		"http": map[string]any{
+			"method":         "GET",
+			"url":            srv.URL + "/balance",
+			"extract_path":   "balance",
+			"timeout_millis": 2000,
+		},
+	}
+	capDoc := map[string]any{
+		"schema_version": 2,
+		"id":             "bank.v2.fallback.telemetry",
+		"revision":       "1",
+		"application":    "jarvis-bank",
+		"description":    "Fallback Replay Telemetry Attribution",
+		"targets": map[string]any{
+			"balance": map[string]any{
+				"strategies": []map[string]any{{"role": "text_field", "name": "Balance"}},
+				"rationale":  "Balance field",
+				"stability":  "semantic",
+			},
+		},
+		"outputs":  []map[string]any{{"name": "balance", "type": "string", "description": "Verified balance"}},
+		"outcomes": successOutcomes("balance"),
+		"steps":    []map[string]any{apiStep, concludeOK()},
+		"tiers": []map[string]any{
+			{"name": "api", "kind": "off_desktop", "steps": []map[string]any{apiStep, concludeOK()}},
+			{"name": "ui", "kind": "ui", "steps": []map[string]any{
+				{"id": "read_balance", "kind": "extract", "target": "balance", "effect": "read", "output": "balance", "output_type": "string"},
+				concludeOK(),
+			}},
+		},
+		"limits": v2Limits(),
+	}
+	capPath := filepath.Join(root, "capabilities", "fallback_telemetry.json")
+	rawCap, _ := json.Marshal(capDoc)
+	if err := os.WriteFile(capPath, rawCap, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	id, err := a.Start(StartRequest{
+		CapabilityPath: capPath,
+		ContractPath:   contractPath,
+		Tenant:         "north",
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	v := waitForRunFinished(t, a, id, 10*time.Second)
+	if v.ExecutionTier != "ui" {
+		t.Fatalf("ExecutionTier = %q, want ui", v.ExecutionTier)
+	}
+	if recordedCount.Load() != 1 || recordedProgram == nil {
+		t.Fatalf("recordReplayOutcome called %d times (program=%v), want 1", recordedCount.Load(), recordedProgram)
+	}
+	if recordedProgram.Tier() != "ui" {
+		t.Fatalf("recordReplayOutcome received tier %q, want ui", recordedProgram.Tier())
+	}
+}
