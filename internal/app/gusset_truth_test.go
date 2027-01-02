@@ -52,6 +52,8 @@ var (
 	// Historical records in CHANGELOG.md and specs/ are intentionally excluded.
 	gussetGuardedFiles = []string{
 		"README.md",
+		"docs/architecture.md",
+		"docs/development.md",
 		"REPORT.md",
 		"internal/app/doctor.go",
 		"internal/app/app.go",

@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Shortened `README.md` to an overview and moved its detail into `docs/`: `operations.md`, `applications.md`, `architecture.md`, `tasks.md`, `discovery.md`, `voice.md`, `evidence.md` and `development.md`.
 - `jarvis discover`, `jarvis.discovery.start` and the discovery that `jarvis run` falls back to are dry runs unless a mode says otherwise (`--live`, or `mode: "drive"`). A dry run records `planned-capability.json` and publishes nothing; one that ends without a plan fails.
 - `events.jsonl` records carry `schema_version: 2` and, for timed actions, six clocks from capture to feedback. Version 1 journals still load.
 - An agent-operated replay, discovery or task, whether from `--yolo` or a yolo MCP client on a person's host, refuses a change step unless the policy sets `unattended_change: true`. The shipped bank policy does not. `--unattended` accepts only a revision a person promoted.

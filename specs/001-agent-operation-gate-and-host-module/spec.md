@@ -31,8 +31,8 @@ As an agent operator, an agent can call only operations that were deliberately c
   - **Given** an agent running `jarvis call jarvis.run.act` (human-only) or `jarvis call jarvis.run.get` (process-scoped)
   - **When** the gate evaluates the call without yolo mode
   - **Then** the human-only call returns `E_AGENT_REFUSED` and the process-scoped call returns `E_PROCESS_SCOPED`, with no side effect.
-- **Scenario 3: The README op table matches the code**
-  - **Given** the table of operations in `README.md`
+- **Scenario 3: The documented op table matches the code**
+  - **Given** the table of operations in `docs/operations.md`
   - **When** `TestREADMEOpsTableMatchesAgentOps` runs
   - **Then** it fails if the table and `agentOps` disagree.
 

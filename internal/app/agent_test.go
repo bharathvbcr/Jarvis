@@ -76,11 +76,11 @@ func TestEveryServedJarvisOpIsClassified(t *testing.T) {
 	}
 }
 
-// readmeOpsTable parses the ops table in README.md: rows of
+// opsTable parses the ops table in docs/operations.md: rows of
 // "| `jarvis.X` | class | notes |". It returns op -> class.
-func readmeOpsTable(t *testing.T) map[string]string {
+func opsTable(t *testing.T) map[string]string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "operations.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,30 +95,31 @@ func readmeOpsTable(t *testing.T) map[string]string {
 		}
 		op := strings.Trim(strings.TrimSpace(cells[1]), "`")
 		if _, dup := rows[op]; dup {
-			t.Errorf("README lists %s twice", op)
+			t.Errorf("docs/operations.md lists %s twice", op)
 		}
 		rows[op] = strings.TrimSpace(cells[2])
 	}
 	return rows
 }
 
-// TestREADMEOpsTableMatchesAgentOps keeps the README's ops table from drifting
+// TestREADMEOpsTableMatchesAgentOps keeps the documented ops table (moved from
+// the README to docs/operations.md) from drifting
 // from the agentOps classification: every op listed under its class, and every
 // classified op listed.
 func TestREADMEOpsTableMatchesAgentOps(t *testing.T) {
-	rows := readmeOpsTable(t)
+	rows := opsTable(t)
 	for op, p := range agentOps {
 		got, ok := rows[op]
 		switch {
 		case !ok:
-			t.Errorf("%s is classified %s in agentOps but missing from the README ops table", op, p.class)
+			t.Errorf("%s is classified %s in agentOps but missing from the docs/operations.md table", op, p.class)
 		case got != string(p.class):
-			t.Errorf("README lists %s as %q, agentOps classifies it %s", op, got, p.class)
+			t.Errorf("docs/operations.md lists %s as %q, agentOps classifies it %s", op, got, p.class)
 		}
 	}
 	for op := range rows {
 		if _, ok := agentOps[op]; !ok {
-			t.Errorf("README lists %s, which agentOps does not classify", op)
+			t.Errorf("docs/operations.md lists %s, which agentOps does not classify", op)
 		}
 	}
 }

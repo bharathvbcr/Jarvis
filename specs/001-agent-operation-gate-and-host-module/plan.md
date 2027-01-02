@@ -20,7 +20,7 @@ Judged against the nine articles of DevCouncil's `constitution.md`. That documen
 | **II: CLI as First-Class Consumer** | PASSED | `jarvis ops`, `jarvis call`, `replay --events` and `discover --events` are the agent surface (`docs/agent-cli.md`). |
 | **III: Test-First** | N/A | Not verifiable from the repository; tests exist for each rule but their authoring order was not examined. |
 | **IV: Zero Ambient Authority & Fail-Closed** | PASSED | `agentOps` is default-deny; an unclassified op is refused and fails `TestEveryServedJarvisOpIsClassified`; `jarvis.inputs.get` is refused in every mode. |
-| **V: Single Source of Truth** | PASSED | Classification lives once in `agentOps`; the README table is checked against it by `TestREADMEOpsTableMatchesAgentOps`. |
+| **V: Single Source of Truth** | PASSED | Classification lives once in `agentOps`; the table in `docs/operations.md` is checked against it by `TestREADMEOpsTableMatchesAgentOps`. |
 | **VI: Memory & Allocator Symmetry** | N/A | Go host code; the Rust allocator rules belong to the native crates. |
 | **VII: Simplicity Limit (<= 3 modules)** | N/A | Jarvis is a product repo with several binaries (`cmd/jarvis`, `cmd/qualify`, `cmd/dev`) and Rust crates, not a library. |
 | **VIII: Anti-Abstraction** | N/A | Not assessed. |

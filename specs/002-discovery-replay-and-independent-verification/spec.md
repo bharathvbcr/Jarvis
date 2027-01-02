@@ -96,6 +96,6 @@ As a release owner, a campaign counts a run as a success only when it truly was 
   - Windows runtime qualification is deferred (`docs/requirements-evidence.md`, Optional 5).
   - Replay, drift and verification evidence under `evidence/` binds historical executable hashes; a final source rebuild needs its own qualification.
 - **Edge Cases**:
-  - `README.md` calls the $25 limit a hard cap; `internal/app/ledger.go` names it `campaignLedgerSoftCap`. The code is followed here.
+  - The $25 limit is a soft cap, as `internal/app/ledger.go` names it (`campaignLedgerSoftCap`). `README.md` used to call it a hard cap; that diagram is now in `docs/architecture.md` and says soft cap.
   - Interactive qualification refuses piped input and never sends an approval unless the full displayed `approve ...` command is typed (`cmd/qualify/README.md`).
 - **Open Questions**: None; open gates are tasks T-010 to T-012.

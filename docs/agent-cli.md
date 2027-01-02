@@ -214,7 +214,7 @@ the run to the agent:
   catalog status alone says only "approved"; a person promoting the same
   revision again is what admits it. An approved revision with no promotion
   record is refused too, because nothing says who approved it. Damaged run hints
-  (README, "What a run learns") also refuse an unattended or agent-operated run.
+  ([What a run learns](applications.md#what-a-run-learns)) also refuse an unattended or agent-operated run.
 - **`cmd/qualify`** refuses to start when `JARVIS_AGENT_MODE` is set, and its
   interactive approver requires a terminal. It builds its own App with no
   operator, so the per-run refusal of an operator-marked run is defence in depth

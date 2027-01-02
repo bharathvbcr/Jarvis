@@ -8,13 +8,13 @@ import (
 )
 
 func TestReadmeModelProfileIsValid(t *testing.T) {
-	raw, err := os.ReadFile("../../README.md")
+	raw, err := os.ReadFile("../../docs/discovery.md")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, rest, ok := strings.Cut(string(raw), "```json\n{\n  \"planner\"")
 	if !ok {
-		t.Fatal("README has no model profile example")
+		t.Fatal("docs/discovery.md has no model profile example")
 	}
 	body, _, _ := strings.Cut(rest, "```")
 	var profile ModelProfile
