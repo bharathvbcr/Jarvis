@@ -1978,9 +1978,10 @@ type Diagnostic struct {
 	// (a cgo-off build), or the failure. Live policy decisions run in Go
 	// fnmatch, but text input needs the engine: not_linked fails a Unix build,
 	// which can link it, and is only a warning on Windows, which cannot.
-	Gusset string            `json:"gusset"`
-	Ready  bool              `json:"ready"`
-	Checks []DiagnosticCheck `json:"checks"`
+	Gusset                   string            `json:"gusset"`
+	PreEncodePasswordMasking bool              `json:"pre_encode_password_masking,omitempty"`
+	Ready                    bool              `json:"ready"`
+	Checks                   []DiagnosticCheck `json:"checks"`
 }
 
 // gussetStatus renders the result of gussetcheck.SelfTest for the doctor report.
