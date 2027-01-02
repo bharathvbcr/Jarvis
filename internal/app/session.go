@@ -50,7 +50,8 @@ type SessionOpenRequest struct {
 	Mode   computer.SessionMode      `json:"mode,omitempty"`
 	Inputs map[string]workflow.Value `json:"inputs,omitempty"`
 	// VoiceEnabled opens a live voice session beside this one. LiveProvider is
-	// gemini (the default) or fixture, which answers offline.
+	// gemini (the default), local (local VAD/STT + llmrouter), or fixture,
+	// which answers offline.
 	VoiceEnabled bool   `json:"voice_enabled,omitempty"`
 	LiveProvider string `json:"live_provider,omitempty"`
 }

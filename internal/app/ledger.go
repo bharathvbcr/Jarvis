@@ -98,8 +98,9 @@ const liveHoldNanoUSD int64 = 100_000_000
 // carries one open reservation; when the ledger refuses the next one, charge
 // returns the error and the session has to stop.
 type liveMeter struct {
-	ledger *budget.Ledger
-	model  string
+	ledger   *budget.Ledger
+	provider string
+	model    string
 
 	mu         sync.Mutex
 	id         uint64
@@ -107,16 +108,20 @@ type liveMeter struct {
 	unreported bool // something billable happened since the last report
 }
 
-func newLiveMeter(ctx context.Context, ledger *budget.Ledger, model string) (*liveMeter, error) {
+func newLiveMeter(ctx context.Context, ledger *budget.Ledger, provider, model string) (*liveMeter, error) {
 	if ledger == nil {
 		return nil, errors.New("campaign ledger is required")
 	}
-	m := &liveMeter{ledger: ledger, model: model}
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == "" {
+		provider = llmrouter.Gemini
+	}
+	m := &liveMeter{ledger: ledger, provider: provider, model: model}
 	return m, m.hold(ctx)
 }
 
 func (m *liveMeter) hold(ctx context.Context) error {
-	id, err := m.ledger.Reserve(ctx, budget.ReserveRequest{Provider: "gemini", Model: m.model, AmountNanoUSD: liveHoldNanoUSD})
+	id, err := m.ledger.Reserve(ctx, budget.ReserveRequest{Provider: m.provider, Model: m.model, AmountNanoUSD: liveHoldNanoUSD})
 	if err != nil {
 		return fmt.Errorf("reserve live voice budget: %w", err)
 	}
@@ -159,7 +164,7 @@ func (m *liveMeter) charge(ctx context.Context, u LiveMediaUsage) (int64, error)
 	}
 	m.held = false
 	if _, err := m.ledger.Settle(ctx, budget.SettleRequest{
-		AttemptID: m.id, Provider: "gemini", Model: m.model, ChargeNanoUSD: charge,
+		AttemptID: m.id, Provider: m.provider, Model: m.model, ChargeNanoUSD: charge,
 		Usage: llm.Usage{
 			InputTokens:  u.TextInputTokens + u.AudioInputTokens + u.VideoInputTokens,
 			OutputTokens: u.TextOutputTokens + u.AudioOutputTokens,

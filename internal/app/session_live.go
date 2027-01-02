@@ -15,6 +15,9 @@ import (
 
 const (
 	liveProviderGemini = "gemini"
+	// liveProviderLocal segments audio locally with EnergyVAD, transcribes via
+	// local STT, and routes text turns through llmrouter.
+	liveProviderLocal = "local"
 	// liveProviderFixture answers offline, with silence for speech. It needs no
 	// key and spends nothing.
 	liveProviderFixture = "fixture"
@@ -39,10 +42,10 @@ func normalizeLiveProvider(name string, enabled bool) (string, error) {
 		return "", nil
 	case name == "":
 		return liveProviderGemini, nil
-	case name == liveProviderGemini || name == liveProviderFixture:
+	case name == liveProviderGemini || name == liveProviderLocal || name == liveProviderFixture:
 		return name, nil
 	}
-	return "", fmt.Errorf("live provider must be %s or %s", liveProviderGemini, liveProviderFixture)
+	return "", fmt.Errorf("live provider must be %s, %s or %s", liveProviderGemini, liveProviderLocal, liveProviderFixture)
 }
 
 type sessionAudio struct {
@@ -76,8 +79,11 @@ func (s *sessionAudioSource) NextChunk(ctx context.Context) ([]byte, int, error)
 func (s *interactiveSession) startVoice(ctx context.Context) error {
 	audio := make(chan sessionAudio, 4)
 	req := VoiceStartRequest{Audio: &sessionAudioSource{in: audio}, Notify: s.onVoice, SystemInstruction: sessionVoiceInstruction}
-	if s.liveProvider == liveProviderFixture {
+	switch s.liveProvider {
+	case liveProviderFixture:
 		req.offline = newFixtureLive()
+	case liveProviderLocal:
+		req.LiveProvider = liveProviderLocal
 	}
 	if _, err := s.app.StartVoice(ctx, req); err != nil {
 		return err

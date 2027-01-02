@@ -67,7 +67,7 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 		"ops":                   {"root", "timeout", "yolo"},
 		"call":                  {"root", "timeout", "yolo", "params"},
 		"logs":                  {"path", "tail", "json"},
-		"voice":                 {"root", "mode", "live-endpoint", "live-model", "resume-handle", "stt-url", "stt-model", "stt-worker", "audio-in", "sample-rate", "timeout"},
+		"voice":                 {"root", "mode", "stream", "live-provider", "live-endpoint", "live-model", "provider", "base-url", "resume-handle", "stt-url", "stt-model", "stt-worker", "audio-in", "sample-rate", "timeout"},
 	}
 
 	for _, spec := range commandRegistry {

@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Jarvis/internal/voice"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 )
@@ -36,7 +39,7 @@ func TestRecordLiveUsageMetersAudioAndVideoTokensInLedger(t *testing.T) {
 		int64(50)*campaignLiveAudioOutputRate +
 		int64(40)*campaignLiveVideoInputRate
 
-	meter, err := newLiveMeter(ctx, ledger, "gemini-2.5-flash-native-audio-preview")
+	meter, err := newLiveMeter(ctx, ledger, llmrouter.Gemini, "gemini-2.5-flash-native-audio-preview")
 	if err != nil {
 		t.Fatalf("newLiveMeter: %v", err)
 	}
@@ -350,5 +353,192 @@ func TestTranscribeLocalRefusesBadInput(t *testing.T) {
 		if _, err := a.TranscribeLocal(context.Background(), req); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+func TestNormalizeLiveProviderAndMCPSchemaAcceptLocal(t *testing.T) {
+	for _, want := range []string{"gemini", "local", "fixture"} {
+		got, err := normalizeLiveProvider(want, true)
+		if err != nil || got != want {
+			t.Fatalf("normalizeLiveProvider(%q, true) = %q, %v; want %q", want, got, err, want)
+		}
+	}
+	got, err := normalizeLiveProvider("", true)
+	if err != nil || got != "gemini" {
+		t.Fatalf("normalizeLiveProvider(\"\", true) = %q, %v; want gemini", got, err)
+	}
+	if _, err := normalizeLiveProvider("unknown", true); err == nil {
+		t.Fatal("expected error for unknown live_provider")
+	}
+
+	def, ok := mcpToolDefs["jarvis.session.open"]
+	if !ok {
+		t.Fatal("jarvis.session.open missing from mcpToolDefs")
+	}
+	if !strings.Contains(def.schema, `"enum":["gemini","local","fixture"]`) {
+		t.Fatalf("jarvis.session.open schema does not allow local: %s", def.schema)
+	}
+}
+
+func TestStartVoiceLocalSucceedsWithoutGeminiKeyAndMetersActualProvider(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"Click the submit button.\"},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":200}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	a, err := New(context.Background(), Config{Root: t.TempDir()})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	defer a.Close()
+
+	// Configure a priced non-Gemini llmrouter provider in the model profile without
+	// any GEMINI_API_KEY present.
+	p := DefaultModelProfile()
+	p.Planner = PlannerConfig{
+		Provider:         "openai-compatible:gpt-4.1",
+		Endpoint:         srv.URL,
+		InputUSDPerMTok:  2,
+		OutputUSDPerMTok: 8,
+	}
+	if err := a.SetModelProfile(p); err != nil {
+		t.Fatalf("SetModelProfile: %v", err)
+	}
+
+	doneCh := make(chan string, 1)
+	errCh := make(chan string, 1)
+	if _, err := a.StartVoice(context.Background(), VoiceStartRequest{
+		LiveProvider: "local",
+		Audio:        quietSource{},
+		Notify: func(n voice.RunnerNotification) {
+			if n.Kind == string(voice.EventTurnComplete) {
+				select {
+				case doneCh <- n.Text:
+				default:
+				}
+			}
+			if n.Kind == string(voice.EventError) {
+				select {
+				case errCh <- n.Text:
+				default:
+				}
+			}
+		},
+	}); err != nil {
+		t.Fatalf("StartVoice(local) without GEMINI_API_KEY failed: %v", err)
+	}
+	defer a.StopVoice()
+
+	if err := a.sendVoiceText(context.Background(), a.VoiceDone(), "where is submit?"); err != nil {
+		t.Fatalf("sendVoiceText: %v", err)
+	}
+
+	select {
+	case reply := <-doneCh:
+		if reply != "Click the submit button." {
+			t.Fatalf("reply = %q, want %q", reply, "Click the submit button.")
+		}
+	case errText := <-errCh:
+		t.Fatalf("local live voice error: %s (status=%+v)", errText, a.VoiceStatus())
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for local live voice turn (status=%+v)", a.VoiceStatus())
+	}
+
+	// Verify campaign ledger recorded the llmrouter turn spend (1000*2000 + 200*8000).
+	wantCharge := int64(1000)*2000 + int64(200)*8000
+	if got := committed(t, a); got != wantCharge {
+		t.Fatalf("ledger committed = %d, want %d", got, wantCharge)
+	}
+
+	// Verify liveMeter itself also attributes reservations/settlements to its provider.
+	ledger, err := openCampaignLedger(context.Background(), a.cfg.Root)
+	if err != nil {
+		t.Fatalf("openCampaignLedger: %v", err)
+	}
+	m, err := newLiveMeter(context.Background(), ledger, llmrouter.OpenAI, "gpt-4.1")
+	if err != nil {
+		t.Fatalf("newLiveMeter(openai): %v", err)
+	}
+	if m.provider != llmrouter.OpenAI {
+		t.Fatalf("liveMeter.provider = %q, want %q", m.provider, llmrouter.OpenAI)
+	}
+	snap, err := ledger.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("ledger.Snapshot: %v", err)
+	}
+	foundOpenAI := false
+	for _, att := range snap.InFlight {
+		if att.Provider == llmrouter.OpenAI {
+			foundOpenAI = true
+		}
+	}
+	if !foundOpenAI {
+		t.Fatalf("expected in-flight reservation attributed to %q, got %+v", llmrouter.OpenAI, snap.InFlight)
+	}
+	if err := m.close(context.Background()); err != nil {
+		t.Fatalf("meter.close: %v", err)
+	}
+}
+
+func TestStartVoiceLocalZeroCostLoopbackOllamaWithoutAnyAPIKey(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	// Mock local OpenAI-compatible Ollama server on 127.0.0.1.
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"Use the Member ID field.\"},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer llmSrv.Close()
+
+	a, err := New(context.Background(), Config{Root: t.TempDir()})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	defer a.Close()
+
+	doneCh := make(chan string, 1)
+	if _, err := a.StartVoice(context.Background(), VoiceStartRequest{
+		LiveProvider: "local",
+		Provider:     "ollama",
+		Model:        "qwen2.5:7b",
+		BaseURL:      llmSrv.URL + "/v1",
+		Audio:        quietSource{},
+		Notify: func(n voice.RunnerNotification) {
+			if n.Kind == string(voice.EventTurnComplete) {
+				select {
+				case doneCh <- n.Text:
+				default:
+				}
+			}
+		},
+	}); err != nil {
+		t.Fatalf("StartVoice(local/ollama): %v", err)
+	}
+	defer a.StopVoice()
+
+	if err := a.sendVoiceText(context.Background(), a.VoiceDone(), "which field next?"); err != nil {
+		t.Fatalf("sendVoiceText: %v", err)
+	}
+
+	select {
+	case reply := <-doneCh:
+		if reply != "Use the Member ID field." {
+			t.Fatalf("reply = %q, want %q", reply, "Use the Member ID field.")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ollama local live reply")
+	}
+	if got := committed(t, a); got != 0 {
+		t.Fatalf("local loopback ollama spent %d nano-USD, want 0", got)
 	}
 }
