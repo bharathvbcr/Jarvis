@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/decide"
+	"github.com/bharathvbcr/Jarvis/internal/decide/local"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -54,6 +56,9 @@ type splitQuestion struct {
 	Observation *computer.Observation
 	// Options replaces the kind's options; target routing supplies them.
 	Options []string
+	// Facts carries structured metadata (such as target label and window title)
+	// for deterministic backends like internal/decide/local.
+	Facts map[string]string
 }
 
 // splitDecisionAudit records one split-decider answer for discovery.json.
@@ -179,7 +184,7 @@ func (a *App) splitDeciderFor(req DiscoveryRequest, planner PlannerConfig) (spli
 func (a *App) openSplitDecider(ctx context.Context, models splitDeciderModels, ledger *budget.Ledger, clean func(string) string) (*splitDecider, error) {
 	opened := map[DeciderBackendConfig]*llmDecideBackend{}
 	var used []*llmDecideBackend
-	open := func(configs []DeciderBackendConfig) (*decide.Router, error) {
+	open := func(configs []DeciderBackendConfig, withLocalRiskTail bool) (*decide.Router, error) {
 		var backends []decide.Backend
 		for _, cfg := range configs {
 			b := opened[cfg]
@@ -205,16 +210,19 @@ func (a *App) openSplitDecider(ctx context.Context, models splitDeciderModels, l
 			}
 			backends = append(backends, b)
 		}
+		if withLocalRiskTail {
+			backends = append(backends, local.New())
+		}
 		if len(backends) == 0 {
 			return nil, nil
 		}
 		return decide.NewRouter(backends...), nil
 	}
-	done, err := open(models.Done)
+	done, err := open(models.Done, false)
 	if err != nil {
 		return nil, err
 	}
-	risk, err := open(models.Risk)
+	risk, err := open(models.Risk, true)
 	if err != nil {
 		return nil, err
 	}
@@ -297,8 +305,13 @@ func (s *splitDecider) askOne(ctx context.Context, task string, q splitQuestion)
 		Context: summarizeSanitizedContext(task, q.Observation),
 		Slots:   []decide.Slot{{Name: slot, Options: options}},
 	}
-	if q.Observation != nil {
-		question.Facts = map[string]string{"window": q.Observation.Surface.Title}
+	if len(q.Facts) > 0 || q.Observation != nil {
+		facts := make(map[string]string, len(q.Facts)+1)
+		maps.Copy(facts, q.Facts)
+		if q.Observation != nil && facts["window"] == "" {
+			facts["window"] = q.Observation.Surface.Title
+		}
+		question.Facts = facts
 	}
 	start := time.Now()
 	answer, err := router.Route(ctx, question)

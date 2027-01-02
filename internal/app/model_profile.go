@@ -41,6 +41,7 @@ const (
 	DeciderKindLLM   = "llm"
 	DeciderKindJev   = "jev"
 	DeciderKindLappi = "lappi"
+	DeciderKindLocal = "local"
 
 	DeciderWireSystemOne = ""
 	DeciderWireGemini    = "gemini"
@@ -392,8 +393,17 @@ func (b DeciderBackendConfig) normalizeAndValidate(defaultName string) (DeciderB
 			b.Model = "lappi"
 		}
 		zeroCost = true
+	case DeciderKindLocal:
+		if b.Endpoint != "" || b.KeyEnv != "" || b.Region != "" {
+			return DeciderBackendConfig{}, errors.New("a local decider runs offline; remove endpoint, key_env and region")
+		}
+		b.Provider = DeciderKindLocal
+		if b.Model == "" {
+			b.Model = DeciderKindLocal
+		}
+		zeroCost = true
 	default:
-		return DeciderBackendConfig{}, fmt.Errorf("unsupported decider kind %q (must be llm, jev, or lappi)", b.Kind)
+		return DeciderBackendConfig{}, fmt.Errorf("unsupported decider kind %q (must be llm, jev, lappi, or local)", b.Kind)
 	}
 	if b.TimeoutMS < 0 || b.TimeoutMS > maxDeciderTimeoutMS {
 		return DeciderBackendConfig{}, fmt.Errorf("timeout_ms must be within [0, %d]", maxDeciderTimeoutMS)

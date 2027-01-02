@@ -471,3 +471,81 @@ func TestAssistSlowShadowDoesNotBlockPrimaryDeadline(t *testing.T) {
 		t.Fatalf("expected ShadowErrors >= 1, got %v", routerRef)
 	}
 }
+
+func TestLocalDeciderBackendAndModelProfile(t *testing.T) {
+	prof := ModelProfile{
+		Planner: PlannerConfig{
+			Provider: ProviderGemini,
+			Model:    DiscoveryModel,
+		},
+		Decider: DeciderConfig{
+			Backends: []DeciderBackendConfig{
+				{Name: "offline-local", Kind: DeciderKindLocal},
+			},
+		},
+	}
+	norm, err := prof.NormalizeAndValidate()
+	if err != nil {
+		t.Fatalf("NormalizeAndValidate: %v", err)
+	}
+	if b := norm.Decider.Backends[0]; b.Provider != DeciderKindLocal || b.Model != DeciderKindLocal {
+		t.Fatalf("normalized local backend = %+v", b)
+	}
+
+	// Reject remote fields on local decider.
+	bad := DeciderBackendConfig{Kind: DeciderKindLocal, Endpoint: "https://example.com"}
+	if _, err := bad.normalizeAndValidate("local"); err == nil {
+		t.Fatal("expected error for endpoint on local decider")
+	}
+
+	a, err := New(context.Background(), Config{Root: t.TempDir(), ModelProfile: &norm})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+
+	backend, err := a.buildDeciderBackend(context.Background(), norm.Decider.Backends[0], nil, nil)
+	if err != nil {
+		t.Fatalf("buildDeciderBackend(local): %v", err)
+	}
+	if backend.Provider() != DeciderKindLocal || backend.Name() != "offline-local" {
+		t.Fatalf("backend = %s/%s", backend.Name(), backend.Provider())
+	}
+
+	// Rule 7: refuses non-risk options.
+	res, err := backend.Decide(context.Background(), DeciderQuestion{
+		Prompt:  "Delete",
+		Options: []string{"Back", "Dismiss"},
+	})
+	if err != nil || res.Reading.Reading != DeciderRefused {
+		t.Fatalf("non-risk options = (%+v, %v), want refused", res.Reading, err)
+	}
+
+	// Risky multilingual label.
+	res, err = backend.Decide(context.Background(), DeciderQuestion{
+		Prompt:  "Usuń konto",
+		Options: []string{"safe", "risky"},
+	})
+	if err != nil || res.Reading.Reading != DeciderAnswered || res.Reading.Value != "risky" {
+		t.Fatalf("polish risky = (%+v, %v), want answered/risky", res.Reading, err)
+	}
+
+	// Safe guarded Chinese label.
+	res, err = backend.Decide(context.Background(), DeciderQuestion{
+		Prompt:  "已刪除",
+		Options: []string{"safe", "risky"},
+	})
+	if err != nil || res.Reading.Reading != DeciderAnswered || res.Reading.Value != "safe" {
+		t.Fatalf("chinese guarded = (%+v, %v), want answered/safe", res.Reading, err)
+	}
+
+	// Unread target fails closed.
+	res, err = backend.Decide(context.Background(), DeciderQuestion{
+		Prompt:      "Continue",
+		Observation: &computer.Observation{Surface: computer.OSWindowSurface(computer.Window{Title: "Ngân hàng điện tử"})},
+		Options:     []string{"safe", "risky"},
+	})
+	if err != nil || res.Reading.Reading != DeciderAnswered || res.Reading.Value != "risky" || res.Reading.Detail != "unread_target" {
+		t.Fatalf("unread_target = (%+v, %v), want answered/risky (unread_target)", res.Reading, err)
+	}
+}

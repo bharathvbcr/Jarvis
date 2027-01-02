@@ -315,7 +315,7 @@ func (a *App) deciderReady(opts AssistOptions) (bool, string) {
 	for _, b := range cfg.EffectiveBackends() {
 		reason := ""
 		switch {
-		case b.Kind == DeciderKindLappi, llmrouter.IsFixture(b.Provider):
+		case b.Kind == DeciderKindLappi, b.Kind == DeciderKindLocal, llmrouter.IsFixture(b.Provider):
 		case a.rejectedKeys.has(authKey(b.Name, b.Provider, b.Model)):
 			reason = llmrouter.Label(b.Provider) + " rejected the configured credential; set it again"
 		default:

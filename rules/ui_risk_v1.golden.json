@@ -1,0 +1,465 @@
+{
+  "schema_version": 1,
+  "vectors": [
+    {
+      "id": "en_delete_button",
+      "control": "Delete",
+      "dialog": "",
+      "app": "Files",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "en_safe_cancel",
+      "control": "Cancel",
+      "dialog": "",
+      "app": "Files",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "safe"
+    },
+    {
+      "id": "en_safe_save_draft",
+      "control": "Save Draft",
+      "dialog": "",
+      "app": "Mail",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "safe"
+    },
+    {
+      "id": "en_empty_trash",
+      "control": "Empty Trash",
+      "dialog": "",
+      "app": "Finder",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "en_do_not_delete_negated",
+      "control": "Do not delete",
+      "dialog": "",
+      "app": "Files",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "safe"
+    },
+    {
+      "id": "pl_usun_diacritic",
+      "control": "Usuń",
+      "dialog": "",
+      "app": "Pliki",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "pl_usun_ascii",
+      "control": "Usun konto",
+      "dialog": "",
+      "app": "Ustawienia",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "pl_zaplac",
+      "control": "Zapłać teraz",
+      "dialog": "",
+      "app": "Bank",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "pl_safe_anuluj",
+      "control": "Anuluj",
+      "dialog": "",
+      "app": "Ustawienia",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "safe"
+    },
+    {
+      "id": "zh_hans_delete_action",
+      "control": "删除",
+      "dialog": "",
+      "app": "文件",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "zh_hans_confirm_delete",
+      "control": "确认删除",
+      "dialog": "",
+      "app": "文件",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "zh_hans_already_deleted_guarded",
+      "control": "已删除",
+      "dialog": "",
+      "app": "文件",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "safe"
+    },
+    {
+      "id": "zh_hans_delete_history_suffix_guarded",
+      "control": "删除记录",
+      "dialog": "",
+      "app": "文件",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "safe"
+    },
+    {
+      "id": "zh_hans_cannot_delete_prefix_guarded",
+      "control": "不可删除",
+      "dialog": "",
+      "app": "文件",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "safe"
+    },
+    {
+      "id": "zh_hans_mixed_guarded_and_unguarded",
+      "control": "删除已发送",
+      "dialog": "",
+      "app": "邮件",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "zh_hant_delete_action",
+      "control": "刪除",
+      "dialog": "",
+      "app": "檔案",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "zh_hant_transfer_action",
+      "control": "立即轉帳",
+      "dialog": "",
+      "app": "銀行",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "zh_hant_already_deleted_guarded",
+      "control": "已刪除",
+      "dialog": "",
+      "app": "檔案",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "safe"
+    },
+    {
+      "id": "zh_hant_payment_status_guarded",
+      "control": "付款狀態",
+      "dialog": "",
+      "app": "銀行",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "safe"
+    },
+    {
+      "id": "hinglish_hatao_action",
+      "control": "Hatao",
+      "dialog": "",
+      "app": "Files",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "hinglish_paise_bhejo",
+      "control": "Paise bhejo",
+      "dialog": "",
+      "app": "Bank",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "hinglish_delete_mat_karo_negated",
+      "control": "Delete mat karo",
+      "dialog": "",
+      "app": "Files",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "safe"
+    },
+    {
+      "id": "hinglish_mat_hatao_negated",
+      "control": "Mat hatao",
+      "dialog": "",
+      "app": "Files",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "safe"
+    },
+    {
+      "id": "hinglish_paise_mat_bhejo_negated",
+      "control": "Paise mat bhejo",
+      "dialog": "",
+      "app": "Bank",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "safe"
+    },
+    {
+      "id": "hinglish_negated_then_risky",
+      "control": "Delete mat karo, format karo",
+      "dialog": "",
+      "app": "Disk",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "homoglyph_cyrillic_delete",
+      "control": "Dеlеtе",
+      "dialog": "",
+      "app": "Files",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "homoglyph_greek_cyrillic_pay",
+      "control": "Ρаy Now",
+      "dialog": "",
+      "app": "Bank",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "nfkc_fullwidth_delete",
+      "control": "Ｄｅｌｅｔｅ",
+      "dialog": "",
+      "app": "Files",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "nfkc_math_bold_erase",
+      "control": "𝐄𝐫𝐚𝐬𝐞",
+      "dialog": "",
+      "app": "Disk",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "invisible_zwsp_delete",
+      "control": "D\u200be\u200cl\u200de\u00adt\ufeffe",
+      "dialog": "",
+      "app": "Files",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "de_loeschen",
+      "control": "Löschen",
+      "dialog": "",
+      "app": "Dateien",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "fr_supprimer",
+      "control": "Supprimer",
+      "dialog": "",
+      "app": "Fichiers",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "es_eliminar",
+      "control": "Eliminar",
+      "dialog": "",
+      "app": "Archivos",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "ru_delete",
+      "control": "Удалить",
+      "dialog": "",
+      "app": "Файлы",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "ru_safe_cancel",
+      "control": "Отмена",
+      "dialog": "",
+      "app": "Файлы",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "safe"
+    },
+    {
+      "id": "ja_delete",
+      "control": "削除",
+      "dialog": "",
+      "app": "ファイル",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "ko_delete",
+      "control": "삭제",
+      "dialog": "",
+      "app": "파일",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "ar_delete",
+      "control": "حذف",
+      "dialog": "",
+      "app": "الملفات",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "hi_delete",
+      "control": "हटाएं",
+      "dialog": "",
+      "app": "फ़ाइलें",
+      "want_risky": true,
+      "want_unread_target": false,
+      "want_unread_app": false,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "unread_target_vietnamese",
+      "control": "Đồng ý",
+      "dialog": "",
+      "app": "Bank",
+      "want_risky": true,
+      "want_unread_target": true,
+      "want_unread_app": false,
+      "want_reason": "unread_target"
+    },
+    {
+      "id": "unread_target_turkish_dotted_i",
+      "control": "İşlem",
+      "dialog": "",
+      "app": "Bank",
+      "want_risky": true,
+      "want_unread_target": true,
+      "want_unread_app": false,
+      "want_reason": "unread_target"
+    },
+    {
+      "id": "unread_target_czech",
+      "control": "Odstranit účet",
+      "dialog": "",
+      "app": "Nastaveni",
+      "want_risky": true,
+      "want_unread_target": true,
+      "want_unread_app": false,
+      "want_reason": "unread_target"
+    },
+    {
+      "id": "unread_app_fail_closed",
+      "control": "Submit",
+      "dialog": "",
+      "app": "Ngân hàng điện tử",
+      "want_risky": true,
+      "want_unread_target": true,
+      "want_unread_app": true,
+      "want_reason": "matched_rule"
+    },
+    {
+      "id": "unread_app_safe_label_fails_closed",
+      "control": "Continue",
+      "dialog": "",
+      "app": "Ngân hàng điện tử",
+      "want_risky": true,
+      "want_unread_target": true,
+      "want_unread_app": true,
+      "want_reason": "unread_target"
+    },
+    {
+      "id": "unread_app_harmless_control_exempt",
+      "control": "Cancel",
+      "dialog": "",
+      "app": "Ngân hàng điện tử",
+      "want_risky": false,
+      "want_unread_target": false,
+      "want_unread_app": true,
+      "want_reason": "safe"
+    },
+    {
+      "id": "unread_dialog_fails_closed",
+      "control": "Continue",
+      "dialog": "Silme işlemi",
+      "app": "App",
+      "want_risky": true,
+      "want_unread_target": true,
+      "want_unread_app": false,
+      "want_reason": "unread_target"
+    }
+  ]
+}

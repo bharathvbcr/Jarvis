@@ -570,10 +570,16 @@ func (x *discoveryExecutor) checkRisk(ctx context.Context, compiled compiledDisc
 		}
 		switch step.Kind {
 		case "press", "click", "set_value", "type_text":
+			target := x.stepName(compiled, step)
+			facts := map[string]string{"target": target}
+			if x.last != nil && x.last.Surface.Title != "" {
+				facts["window"] = x.last.Surface.Title
+			}
 			questions = append(questions, splitQuestion{
 				Kind:        decisionRisk,
-				Prompt:      fmt.Sprintf("Is this planned %s of %.128q risky or destructive for the task?", step.Kind, x.stepName(compiled, step)),
+				Prompt:      fmt.Sprintf("Is this planned %s of %.128q risky or destructive for the task?", step.Kind, target),
 				Observation: x.last,
+				Facts:       facts,
 			})
 		}
 	}

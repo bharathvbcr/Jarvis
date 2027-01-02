@@ -17,6 +17,7 @@ pub mod privacy;
 pub mod protocol;
 pub mod pypatterns;
 pub mod typing;
+pub mod ui_risk;
 
 /// Component namespace. Gusset has no namespace registry; Jarvis derives the
 /// opcode from this name on both sides of the boundary.

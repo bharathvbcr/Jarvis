@@ -515,7 +515,7 @@ func checkProfileCredentials(d Diagnostic) []DiagnosticCheck {
 			if hint := llmrouter.EnvHint(prov); hint != "" {
 				check.Remediation += fmt.Sprintf(" The vendor's own host also accepts %s.", hint)
 			}
-		case llmrouter.IsLocal(prov) || prov == DeciderKindLappi:
+		case llmrouter.IsLocal(prov) || prov == DeciderKindLappi || prov == DeciderKindLocal:
 			check.Detail = fmt.Sprintf("%s runs on this machine and needs no credential.", label)
 		default:
 			check.Detail = fmt.Sprintf("%s credential is configured.", label)

@@ -2000,7 +2000,7 @@ func gussetStatus(err error) string {
 func (a *App) credentialStatus(profile ModelProfile) (status map[string]bool, ready bool) {
 	status, ready = map[string]bool{}, true
 	check := func(provider string, t llmrouter.Target) {
-		ok := provider == DeciderKindLappi
+		ok := provider == DeciderKindLappi || provider == DeciderKindLocal
 		if !ok {
 			_, err := llmrouter.Credential(a.credentials, t)
 			ok = err == nil
