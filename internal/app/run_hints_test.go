@@ -808,3 +808,309 @@ func TestAssistOffersPolicyButtonsAndAsksForAllButBackOrDismiss(t *testing.T) {
 		t.Fatalf("Back was offered against the policy: %+v", r)
 	}
 }
+
+func testMultiTierBankCapabilityRaw() []byte {
+	return []byte(`{
+  "schema_version": 2,
+  "id": "bank.v2.multitier.hints",
+  "revision": "1",
+  "application": "jarvis-bank",
+  "description": "Multi-tier capability for hint isolation and overlay export",
+  "outcomes": [{"id": "ok", "kind": "success", "description": "done"}],
+  "targets": {
+    "shared_search": {
+      "strategies": [
+        {"role": "button", "name": "Search"},
+        {"role": "button", "name": "New subaccount"}
+      ],
+      "rationale": "shared search button",
+      "stability": "semantic"
+    }
+  },
+  "steps": [
+    {"id": "click_search", "kind": "press", "effect": "read", "target": "shared_search", "next": "done"},
+    {"id": "done", "kind": "conclude", "outcome": "ok"}
+  ],
+  "tiers": [
+    {
+      "name": "hybrid",
+      "kind": "hybrid",
+      "targets": {
+        "hybrid_btn": {
+          "strategies": [
+            {"role": "button", "name": "Review"},
+            {"role": "button", "name": "Continue"}
+          ],
+          "rationale": "hybrid-only action",
+          "stability": "semantic"
+        },
+        "conflict_btn": {
+          "strategies": [
+            {"role": "button", "name": "Back"},
+            {"role": "button", "name": "Dismiss"}
+          ],
+          "rationale": "conflicting target",
+          "stability": "semantic"
+        }
+      },
+      "steps": [
+        {"id": "h1", "kind": "press", "effect": "read", "target": "hybrid_btn", "next": "h2"},
+        {"id": "h2", "kind": "press", "effect": "read", "target": "conflict_btn", "next": "done"},
+        {"id": "done", "kind": "conclude", "outcome": "ok"}
+      ]
+    },
+    {
+      "name": "ui",
+      "kind": "ui",
+      "targets": {
+        "ui_btn": {
+          "strategies": [
+            {"role": "button", "name": "Dismiss"},
+            {"role": "button", "name": "Back"}
+          ],
+          "rationale": "ui-only action",
+          "stability": "semantic"
+        },
+        "conflict_btn": {
+          "strategies": [
+            {"role": "button", "name": "Back"},
+            {"role": "button", "name": "Dismiss"}
+          ],
+          "rationale": "conflicting target",
+          "stability": "semantic"
+        }
+      },
+      "steps": [
+        {"id": "u1", "kind": "press", "effect": "read", "target": "ui_btn", "next": "u2"},
+        {"id": "u2", "kind": "press", "effect": "read", "target": "conflict_btn", "next": "done"},
+        {"id": "done", "kind": "conclude", "outcome": "ok"}
+      ]
+    }
+  ],
+  "limits": {"active_seconds": 20, "max_actions": 10, "observation_attempts": 5, "intervention_seconds": 60}
+}`)
+}
+
+func TestRunHintsTierScopedIsolation(t *testing.T) {
+	root := t.TempDir()
+	store := NewHintStore(root)
+	base, err := workflow.Compile(testMultiTierBankCapabilityRaw())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hybridProg, err := base.SelectTier("hybrid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uiProg, err := base.SelectTier("ui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hybridProg.Digest() != uiProg.Digest() {
+		t.Fatalf("expected shared parent digest, got %q vs %q", hybridProg.Digest(), uiProg.Digest())
+	}
+
+	hybridKey := hintKeyFor(hybridProg, "north")
+	uiKey := hintKeyFor(uiProg, "north")
+	if hybridKey.Tier != "hybrid" || uiKey.Tier != "ui" {
+		t.Fatalf("unexpected key tiers: hybrid=%q ui=%q", hybridKey.Tier, uiKey.Tier)
+	}
+	if hybridKey.filename() == uiKey.filename() {
+		t.Fatalf("distinct tiers collided on filename %q", hybridKey.filename())
+	}
+
+	policy := hintBankPolicy()
+	if _, err := store.Record(hybridKey, hybridProg, policy, HintUpdate{
+		Verified:     true,
+		Rungs:        map[string]int{"conflict_btn": 0},
+		NativePaths:  map[string][]uint32{"conflict_btn": {0, 1}},
+		SettleMillis: 150,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Record(uiKey, uiProg, policy, HintUpdate{
+		Verified:     true,
+		Rungs:        map[string]int{"conflict_btn": 1},
+		NativePaths:  map[string][]uint32{"conflict_btn": {2, 3, 4}},
+		SettleMillis: 600,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	hEntry, _, hExists, err := store.Load(hybridKey)
+	if err != nil || !hExists {
+		t.Fatalf("load hybrid: exists=%v err=%v", hExists, err)
+	}
+	uEntry, _, uExists, err := store.Load(uiKey)
+	if err != nil || !uExists {
+		t.Fatalf("load ui: exists=%v err=%v", uExists, err)
+	}
+
+	if hEntry.Targets["conflict_btn"].RungSuccesses[0] != 1 || hEntry.Targets["conflict_btn"].RungSuccesses[1] != 0 {
+		t.Fatalf("hybrid rung successes overwritten: %+v", hEntry.Targets["conflict_btn"])
+	}
+	if !slices.Equal(hEntry.Targets["conflict_btn"].NativePaths[0], []uint32{0, 1}) {
+		t.Fatalf("hybrid native path overwritten: %+v", hEntry.Targets["conflict_btn"].NativePaths)
+	}
+	if hEntry.Settle.P50Millis != 150 {
+		t.Fatalf("hybrid settle overwritten: %+v", hEntry.Settle)
+	}
+
+	if uEntry.Targets["conflict_btn"].RungSuccesses[1] != 1 || uEntry.Targets["conflict_btn"].RungSuccesses[0] != 0 {
+		t.Fatalf("ui rung successes overwritten: %+v", uEntry.Targets["conflict_btn"])
+	}
+	if !slices.Equal(uEntry.Targets["conflict_btn"].NativePaths[1], []uint32{2, 3, 4}) {
+		t.Fatalf("ui native path overwritten: %+v", uEntry.Targets["conflict_btn"].NativePaths)
+	}
+	if uEntry.Settle.P50Millis != 600 {
+		t.Fatalf("ui settle overwritten: %+v", uEntry.Settle)
+	}
+}
+
+func TestRunHintsUntieredBackwardsCompatAndPerTierUnattendedCheck(t *testing.T) {
+	a, root := newBankHintApp(t)
+	p, _, err := a.CompileForTenant("examples/balance.json", "north")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := hintKeyFor(p, "north")
+	if key.Tier != "" {
+		t.Fatalf("untiered program key.Tier = %q, want empty", key.Tier)
+	}
+	// Verify legacy filename matches exact 5-field SHA-256 without tier.
+	legacySum := sha256.Sum256([]byte(strings.Join([]string{key.Application, key.Tenant, key.CapabilityID, key.Revision, key.CapabilitySHA256}, "\x00")))
+	wantName := hex.EncodeToString(legacySum[:]) + ".json"
+	if key.filename() != wantName {
+		t.Fatalf("untiered filename = %q, want legacy %q", key.filename(), wantName)
+	}
+
+	// Write a legacy envelope whose JSON has no "tier" field at all.
+	entryJSON := fmt.Sprintf(`{"schema_version":1,"key":{"application":%q,"tenant":%q,"capability_id":%q,"revision":%q,"capability_sha256":%q},"targets":{"search":{"rung_successes":{"0":2}}},"settle":{}}`,
+		key.Application, key.Tenant, key.CapabilityID, key.Revision, key.CapabilitySHA256)
+	wantDigest := digest([]byte(entryJSON))
+	envJSON := fmt.Sprintf(`{"schema_version":1,"entry":%s,"digest":%q}`, entryJSON, wantDigest)
+	if err := os.MkdirAll(a.hints.Root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.hints.Root, wantName), []byte(envJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, gotDigest, exists, err := a.hints.Load(key)
+	if err != nil || !exists {
+		t.Fatalf("legacy untiered Load failed: exists=%v err=%v", exists, err)
+	}
+	if gotDigest != wantDigest || loaded.Targets["search"].RungSuccesses[0] != 2 {
+		t.Fatalf("legacy untiered digest=%q want=%q targets=%+v", gotDigest, wantDigest, loaded.Targets)
+	}
+
+	// Multi-tier capability: RequireValidHintsForUnattended checks each tier's own file.
+	capRel := "examples/multitier.json"
+	if err := os.WriteFile(filepath.Join(root, capRel), testMultiTierBankCapabilityRaw(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mp, binding, err := a.CompileForTenant(capRel, "north")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hybridProg, err := mp.SelectTier("hybrid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uiProg, err := mp.SelectTier("ui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hybridKey := hintKeyFor(hybridProg, "north")
+	uiKey := hintKeyFor(uiProg, "north")
+	if _, err := a.hints.Record(hybridKey, hybridProg, binding.Policy, HintUpdate{Verified: true, Rungs: map[string]int{"hybrid_btn": 0}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.hints.Record(uiKey, uiProg, binding.Policy, HintUpdate{Verified: true, Rungs: map[string]int{"ui_btn": 0}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RequireValidHintsForUnattended(capRel, "north"); err != nil {
+		t.Fatalf("valid multi-tier hints refused: %v", err)
+	}
+	// Corrupt only the ui tier's hint file; hybrid stays valid, unattended check must fail.
+	uiPath := a.hints.pathFor(uiKey)
+	rawUI, err := os.ReadFile(uiPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(uiPath, bytes.Replace(rawUI, []byte(`"0": 1`), []byte(`"0": 9`), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := a.hints.Load(hybridKey); err != nil {
+		t.Fatalf("hybrid hint file should remain valid: %v", err)
+	}
+	if err := a.RequireValidHintsForUnattended(capRel, "north"); !errors.Is(err, ErrHintsCorrupted) {
+		t.Fatalf("expected ErrHintsCorrupted for damaged ui tier hints, got %v", err)
+	}
+}
+
+func TestExportHintsOverlayMultiTierTargetsAndShadowedGuardrail(t *testing.T) {
+	a, root := newBankHintApp(t)
+	capRel := "examples/multitier_export.json"
+	baseRaw := testMultiTierBankCapabilityRaw()
+	if err := os.WriteFile(filepath.Join(root, capRel), baseRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, binding, err := a.CompileForTenant(capRel, "north")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hybridProg, err := p.SelectTier("hybrid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uiProg, err := p.SelectTier("ui")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// hybrid learns rung 1 for hybrid_btn and rung 0 + path [0,1] for conflict_btn.
+	if _, err := a.hints.Record(hintKeyFor(hybridProg, "north"), hybridProg, binding.Policy, HintUpdate{
+		Verified:    true,
+		Rungs:       map[string]int{"hybrid_btn": 1, "conflict_btn": 0},
+		NativePaths: map[string][]uint32{"hybrid_btn": {0, 2}, "conflict_btn": {0, 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// ui learns rung 1 for ui_btn and conflicting rung 1 + path [1,2] for conflict_btn.
+	if _, err := a.hints.Record(hintKeyFor(uiProg, "north"), uiProg, binding.Policy, HintUpdate{
+		Verified:    true,
+		Rungs:       map[string]int{"ui_btn": 1, "conflict_btn": 1},
+		NativePaths: map[string][]uint32{"ui_btn": {1, 3}, "conflict_btn": {1, 2}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	overlay, raw, err := a.ExportHintsOverlay(capRel, "north")
+	if err != nil {
+		t.Fatalf("ExportHintsOverlay: %v", err)
+	}
+	if _, ok := overlay.Targets["hybrid_btn"]; !ok {
+		t.Fatalf("expected hybrid_btn in exported overlay targets, got %+v", overlay.Targets)
+	}
+	if _, ok := overlay.Targets["ui_btn"]; !ok {
+		t.Fatalf("expected ui_btn in exported overlay targets, got %+v", overlay.Targets)
+	}
+	if _, ok := overlay.Targets["conflict_btn"]; ok {
+		t.Fatalf("expected conflicting target conflict_btn to be skipped, got %+v", overlay.Targets["conflict_btn"])
+	}
+	if got := overlay.Targets["hybrid_btn"].Ladder(); len(got) != 3 || got[0].Name != "Continue" || !slices.Equal(got[2].NativePath, []uint32{0, 2}) {
+		t.Fatalf("unexpected hybrid_btn ladder: %+v", got)
+	}
+	if got := overlay.Targets["ui_btn"].Ladder(); len(got) != 3 || got[0].Name != "Back" || !slices.Equal(got[2].NativePath, []uint32{1, 3}) {
+		t.Fatalf("unexpected ui_btn ladder: %+v", got)
+	}
+
+	compiled, err := workflow.CompileWithOverlay(baseRaw, raw)
+	if err != nil {
+		t.Fatalf("CompileWithOverlay failed: %v", err)
+	}
+	if err := validateProgram(compiled, binding.Profile, binding.Policy, false); err != nil {
+		t.Fatalf("validateProgram failed: %v", err)
+	}
+}

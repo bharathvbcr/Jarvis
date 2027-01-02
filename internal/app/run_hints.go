@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
@@ -45,11 +46,19 @@ type HintKey struct {
 	CapabilityID     string `json:"capability_id"`
 	Revision         string `json:"revision"`
 	CapabilitySHA256 string `json:"capability_sha256"`
+	Tier             string `json:"tier,omitempty"`
 }
 
 func hintKeyFor(p *workflow.Program, tenant string) HintKey {
 	c := p.Capability()
-	return HintKey{Application: c.Application, Tenant: tenant, CapabilityID: c.ID, Revision: c.Revision, CapabilitySHA256: p.Digest()}
+	return HintKey{
+		Application:      c.Application,
+		Tenant:           tenant,
+		CapabilityID:     c.ID,
+		Revision:         c.Revision,
+		CapabilitySHA256: p.Digest(),
+		Tier:             p.Tier(),
+	}
 }
 
 func (k HintKey) validate() error {
@@ -58,12 +67,19 @@ func (k HintKey) validate() error {
 			return fmt.Errorf("invalid run hints key: %s", name)
 		}
 	}
+	if len(k.Tier) > 256 {
+		return fmt.Errorf("invalid run hints key: tier")
+	}
 	return nil
 }
 
 // filename is a digest, so no part of the key reaches the path.
 func (k HintKey) filename() string {
-	h := sha256.Sum256([]byte(strings.Join([]string{k.Application, k.Tenant, k.CapabilityID, k.Revision, k.CapabilitySHA256}, "\x00")))
+	parts := []string{k.Application, k.Tenant, k.CapabilityID, k.Revision, k.CapabilitySHA256}
+	if k.Tier != "" {
+		parts = append(parts, k.Tier)
+	}
+	h := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(h[:]) + ".json"
 }
 
@@ -617,12 +633,62 @@ func (a *App) ExportHintsOverlay(capabilityPath, tenant string) (workflow.Overla
 		return fail(err)
 	}
 	c := p.Capability()
-	entry, _, exists, err := a.hints.Load(hintKeyFor(p, tenant))
-	if err != nil {
-		return fail(err)
+	type hintSource struct {
+		program *workflow.Program
+		entry   HintEntry
 	}
-	if !exists {
+	var sources []hintSource
+	if len(c.Tiers) == 0 {
+		entry, _, exists, err := a.hints.Load(hintKeyFor(p, tenant))
+		if err != nil {
+			return fail(err)
+		}
+		if exists {
+			sources = append(sources, hintSource{program: p, entry: entry})
+		}
+	} else {
+		if entry, _, exists, err := a.hints.Load(hintKeyFor(p, tenant)); err != nil {
+			return fail(err)
+		} else if exists {
+			sources = append(sources, hintSource{program: p, entry: entry})
+		}
+		for _, t := range c.Tiers {
+			tp, err := p.SelectTier(t.Name)
+			if err != nil {
+				return fail(err)
+			}
+			entry, _, exists, err := a.hints.Load(hintKeyFor(tp, tenant))
+			if err != nil {
+				return fail(err)
+			}
+			if exists {
+				sources = append(sources, hintSource{program: tp, entry: entry})
+			}
+		}
+	}
+	if len(sources) == 0 {
 		return fail(fmt.Errorf("no run hints for tenant %q and capability %s@%s as it is now", tenant, c.ID, c.Revision))
+	}
+	// If two declarations of the same target name have different base selectors
+	// across top-level and tier targets, exporting that target into a flat
+	// workflow.Overlay.Targets map would overwrite one tier's selector with
+	// another's in workflow.ApplyOverlay. Mark such targets ambiguous and skip.
+	ambiguous := map[string]bool{}
+	declared := map[string]workflow.Selector{}
+	recordDeclared := func(targets map[string]workflow.Selector) {
+		for name, sel := range targets {
+			if prev, ok := declared[name]; ok {
+				if !selectorsEqual(prev, sel) {
+					ambiguous[name] = true
+				}
+			} else {
+				declared[name] = sel
+			}
+		}
+	}
+	recordDeclared(c.Targets)
+	for _, t := range c.Tiers {
+		recordDeclared(t.Targets)
 	}
 	// The entry was learned with the tenant's overlay applied, so that is kept.
 	overlay := workflow.Overlay{SchemaVersion: workflow.SchemaVersion, CapabilityID: c.ID, Revision: c.Revision, Tenant: tenant}
@@ -633,26 +699,45 @@ func (a *App) ExportHintsOverlay(capabilityPath, tenant string) (workflow.Overla
 	if overlay.Targets == nil {
 		overlay.Targets = map[string]workflow.Selector{}
 	}
+	candidates := map[string]workflow.Selector{}
+	for _, src := range sources {
+		for name, selector := range src.program.Capability().Targets {
+			if ambiguous[name] {
+				continue
+			}
+			t, ok := src.entry.Targets[name]
+			if !ok {
+				continue
+			}
+			compiled := selector.Ladder()
+			order := t.learnedOrder(len(compiled))
+			rungs := make([]workflow.Selector, 0, len(compiled)+1)
+			for _, i := range order {
+				rungs = append(rungs, compiled[i].Clone())
+			}
+			narrowed, ok := t.learnedPathRung(compiled)
+			if ok {
+				rungs = append(rungs, narrowed)
+			}
+			if !ok && slices.IsSorted(order) {
+				continue
+			}
+			learned := workflow.Selector{Strategies: rungs, Rationale: cmp.Or(selector.Rationale, "learned from verified runs of tenant "+tenant), Stability: cmp.Or(selector.Stability, "semantic")}
+			if assertOverlayWithinPolicy(workflow.Overlay{Targets: map[string]workflow.Selector{name: learned}}, binding.Policy) != nil {
+				continue
+			}
+			if prev, seen := candidates[name]; seen {
+				if !selectorsEqual(prev, learned) {
+					delete(candidates, name)
+					ambiguous[name] = true
+				}
+				continue
+			}
+			candidates[name] = learned
+		}
+	}
 	adapted := 0
-	for name, selector := range c.Targets {
-		t := entry.Targets[name]
-		compiled := selector.Ladder()
-		order := t.learnedOrder(len(compiled))
-		rungs := make([]workflow.Selector, 0, len(compiled)+1)
-		for _, i := range order {
-			rungs = append(rungs, compiled[i].Clone())
-		}
-		narrowed, ok := t.learnedPathRung(compiled)
-		if ok {
-			rungs = append(rungs, narrowed)
-		}
-		if !ok && slices.IsSorted(order) {
-			continue
-		}
-		learned := workflow.Selector{Strategies: rungs, Rationale: cmp.Or(selector.Rationale, "learned from verified runs of tenant "+tenant), Stability: cmp.Or(selector.Stability, "semantic")}
-		if assertOverlayWithinPolicy(workflow.Overlay{Targets: map[string]workflow.Selector{name: learned}}, binding.Policy) != nil {
-			continue
-		}
+	for name, learned := range candidates {
 		overlay.Targets[name] = learned
 		adapted++
 	}
@@ -679,4 +764,10 @@ func (a *App) ExportHintsOverlay(capabilityPath, tenant string) (workflow.Overla
 		return fail(fmt.Errorf("exported overlay: %w", err))
 	}
 	return overlay, raw, nil
+}
+
+func selectorsEqual(a, b workflow.Selector) bool {
+	ra, errA := json.Marshal(a)
+	rb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(ra, rb)
 }

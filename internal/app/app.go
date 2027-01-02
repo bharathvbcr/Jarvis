@@ -94,6 +94,8 @@ type App struct {
 	inputInjector         InputInjector
 	// uiReplayHook stands in for a tier that uses the application, in tests.
 	uiReplayHook func(*runEntry, *workflow.Program) error
+	// replayOutcomeHook observes the program passed to recordReplayOutcome, in tests.
+	replayOutcomeHook func(*workflow.Program, RunView)
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -899,11 +901,15 @@ func (a *App) execute(ctx context.Context, e *runEntry, plans []tierPlan, bindin
 		// neither does a run that sent no input.
 		e.mu.Lock()
 		view := e.view
+		program := e.program
 		e.mu.Unlock()
+		if program == nil {
+			program = plans[0].program
+		}
 		if failure != nil {
 			view.Error = failure.Error()
 		}
-		a.recordReplayOutcome(plans[0].program, view)
+		a.recordReplayOutcome(program, view)
 	}
 	if acts {
 		// Failed runs are remembered with the error they ended on.

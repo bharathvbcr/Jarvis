@@ -18,8 +18,9 @@ const (
 	tierUI         = "ui"
 	tierOffDesktop = "off_desktop"
 
-	maxTierHealth    = 256
-	maxTierLatencies = 32
+	maxTierHealth             = 256
+	maxTierLatencies          = 32
+	minTierReliabilitySamples = 3
 	// A tier that failed is tried last for this long per failure in a row, so an
 	// outage does not demote it for good.
 	tierCooldown    = 5 * time.Minute
@@ -77,8 +78,10 @@ func (a *App) planTiers(p *workflow.Program, tenant, pin string, uiOnly bool) ([
 	return plans, nil
 }
 
-// rankTiers puts tiers that did not just fail first, then off-desktop before
-// hybrid before UI, then one never tried or the faster, then the declared order.
+// rankTiers puts tiers that are not cooling down first, then more reliable
+// tiers (once enough attempts exist), then faster measured tiers across kinds,
+// falling back to off-desktop < hybrid < ui, proven over untried within a kind,
+// and finally declared order.
 func rankTiers(plans []tierPlan, health map[string]TierHealth, now time.Time) {
 	kindRank := func(kind string) int {
 		switch kind {
@@ -97,10 +100,25 @@ func rankTiers(plans []tierPlan, health map[string]TierHealth, now time.Time) {
 			}
 			return -1
 		}
+		if c := cmp.Compare(hy.reliability(), hx.reliability()); c != 0 {
+			return c
+		}
+		px, py := hx.P50Millis(), hy.P50Millis()
+		if px > 0 && py > 0 {
+			if c := cmp.Compare(px, py); c != 0 {
+				return c
+			}
+		}
 		if c := cmp.Compare(kindRank(x.kind), kindRank(y.kind)); c != 0 {
 			return c
 		}
-		return cmp.Compare(hx.P50Millis(), hy.P50Millis())
+		if (px > 0) != (py > 0) {
+			if px > 0 {
+				return -1
+			}
+			return 1
+		}
+		return 0
 	})
 }
 
@@ -117,6 +135,22 @@ type TierHealth struct {
 	ConsecutiveFailures int     `json:"consecutive_failures,omitempty"`
 	LatenciesMillis     []int64 `json:"latencies_ms,omitempty"` // of the latest successes
 	UpdatedAt           string  `json:"updated_at"`
+}
+
+// reliability is the historical success rate once enough samples exist; tiers
+// below minTierReliabilitySamples keep full credit so one transient failure can
+// retry after cooldown expires.
+func (h TierHealth) reliability() float64 {
+	if h.Attempts < minTierReliabilitySamples {
+		return 1
+	}
+	if h.Successes <= 0 {
+		return 0
+	}
+	if h.Successes >= h.Attempts {
+		return 1
+	}
+	return float64(h.Successes) / float64(h.Attempts)
 }
 
 // P50Millis is the median duration of the latest successes, or 0 without one.
