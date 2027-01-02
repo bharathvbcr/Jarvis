@@ -217,6 +217,42 @@ func TestMain(m *testing.M) {
 					os.Exit(4)
 				}
 			}
+			if checkLog := os.Getenv("JARVIS_DIAGNOSTIC_ACT_FILE_CHECK"); checkLog != "" && action.FilePath != nil {
+				info, statErr := os.Stat(*action.FilePath)
+				data, readErr := os.ReadFile(*action.FilePath)
+				if statErr != nil || readErr != nil {
+					os.Exit(4)
+				}
+				summary, _ := json.Marshal(struct {
+					Mode uint32 `json:"mode"`
+					Data []byte `json:"data"`
+				}{Mode: uint32(info.Mode().Perm()), Data: data})
+				if os.WriteFile(checkLog, summary, 0600) != nil {
+					os.Exit(4)
+				}
+			}
+			if os.Getenv("JARVIS_DIAGNOSTIC_ACT_FAIL_WITH_PATH") == "1" {
+				leaked := "dialog failed"
+				if action.FilePath != nil {
+					leaked = "dialog failed for " + *action.FilePath
+					if raw, err := os.ReadFile(*action.FilePath); err == nil {
+						leaked += " body=" + string(raw)
+					}
+				}
+				if encoder.Encode(struct {
+					ID    string               `json:"id"`
+					OK    bool                 `json:"ok"`
+					Error computer.BrokerError `json:"error"`
+				}{r.ID, false, computer.BrokerError{Code: "dialog_timeout", Delivery: "unknown", Message: leaked}}) != nil {
+					os.Exit(3)
+				}
+				continue
+			}
+			if raw := os.Getenv("JARVIS_DIAGNOSTIC_ACT_DELAY_MS"); raw != "" {
+				if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+					time.Sleep(time.Duration(ms) * time.Millisecond)
+				}
+			}
 			delivery := os.Getenv("JARVIS_DIAGNOSTIC_ACT_DELIVERY")
 			if delivery == "" {
 				delivery = "sent"

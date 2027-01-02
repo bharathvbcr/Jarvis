@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -459,5 +460,258 @@ func TestInputsBlobSurvivesWhileAnotherApplicationNamesIt(t *testing.T) {
 	}
 	if left, err := os.ReadDir(filepath.Join(root, ".local", "inputs", "blobs")); err != nil || len(left) != 0 {
 		t.Fatalf("blobs left behind: %v, %v", left, err)
+	}
+}
+
+func TestBrokerInjectorInjectsFileIntoReviewedSensitiveTarget(t *testing.T) {
+	t.Setenv("JARVIS_DIAGNOSTIC_BROKER", "1")
+	t.Setenv("JARVIS_DIAGNOSTIC_EDITABLE", "1")
+	actLog := filepath.Join(t.TempDir(), "act.json")
+	fileCheck := filepath.Join(t.TempDir(), "file-check.json")
+	t.Setenv("JARVIS_DIAGNOSTIC_ACT_LOG", actLog)
+	t.Setenv("JARVIS_DIAGNOSTIC_ACT_FILE_CHECK", fileCheck)
+	root := t.TempDir()
+	installVaniInputs(t, root)
+	write := func(name string, v any) {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePolicy := func(stepKinds []string, sensitive []PolicySelector) {
+		write("policies/"+VaniDesktopApplication+".json", PolicyDocument{
+			SchemaVersion:      1,
+			Application:        VaniDesktopApplication,
+			Windows:            []string{"Diagnostic bank"},
+			ReadOnlyTargets:    []PolicySelector{{Role: "text_field", Name: "Email"}, {Role: "text_field", Name: "Search"}},
+			EditableFields:     []PolicySelector{{Role: "text_field", Name: "Email"}, {Role: "text_field", Name: "Search"}},
+			SensitiveTargets:   sensitive,
+			PermittedStepKinds: stepKinds,
+			PermittedEffects:   []string{"read"},
+		})
+	}
+	write("profiles/"+VaniDesktopApplication+".json", Profile{
+		SchemaVersion:   1,
+		Tenant:          VaniDesktopApplication,
+		Application:     VaniDesktopApplication,
+		Platforms:       []string{runtime.GOOS},
+		WindowTitle:     "Diagnostic bank",
+		ReadOnlyTargets: []computer.Selector{{Role: "text_field", Name: "Email"}, {Role: "text_field", Name: "Search"}},
+	})
+	// Policy without set_file must refuse file injection.
+	writePolicy([]string{"set_value"}, []PolicySelector{{Role: "text_field", Name: "Email"}})
+	a, err := New(context.Background(), Config{Root: root, Broker: os.Args[0], Operator: OperatorAgent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	pdf := []byte("%PDF-1.7\n%secret-resume-marker-7741\n%%EOF\n")
+	sum := sha256.Sum256(pdf)
+	value := workflow.Value{Type: "file", File: workflow.FileAttachment{
+		Filename: "ada-resume.pdf",
+		MIMEType: "application/pdf",
+		Size:     int64(len(pdf)),
+		SHA256:   hex.EncodeToString(sum[:]),
+		Data:     base64.StdEncoding.EncodeToString(pdf),
+	}}
+	if err := a.inputsPut(context.Background(), InputsApplication, "resume_pdf", value); err != nil {
+		t.Fatal(err)
+	}
+	good := InsertTarget{Tenant: VaniDesktopApplication, PID: 4242, Role: "text_field", Name: "Email"}
+	if _, err := a.inputsInsertInput(context.Background(), inputsInsertRequest{
+		Application: InputsApplication, Key: "resume_pdf", Target: good,
+	}); err == nil {
+		t.Fatal("InjectFile succeeded when policy omitted set_file")
+	}
+
+	// Policy with set_file but without the target in sensitive_targets must refuse.
+	writePolicy([]string{"set_value", "set_file"}, []PolicySelector{{Role: "text_field", Name: "Search"}})
+	if _, err := a.inputsInsertInput(context.Background(), inputsInsertRequest{
+		Application: InputsApplication, Key: "resume_pdf", Target: good,
+	}); err == nil {
+		t.Fatal("InjectFile succeeded when target was omitted from sensitive_targets")
+	}
+	if _, err := os.Stat(actLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused file target was acted on: %v", err)
+	}
+
+	// Policy permitting set_file and marking the target sensitive succeeds.
+	writePolicy([]string{"set_value", "set_file"}, []PolicySelector{{Role: "text_field", Name: "Email"}})
+	res, err := a.inputsInsertInput(context.Background(), inputsInsertRequest{
+		Application: InputsApplication, Key: "resume_pdf", Target: good,
+	})
+	if err != nil {
+		t.Fatalf("InjectFile failed: %v", err)
+	}
+	if !res.Injected {
+		t.Fatal("expected Injected == true")
+	}
+	var action computer.Action
+	rawAct, err := os.ReadFile(actLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rawAct, &action); err != nil {
+		t.Fatal(err)
+	}
+	if action.Kind != "set_file" || action.Effect != "read" || !action.Sensitive || action.FilePath == nil || *action.FilePath == "" {
+		t.Fatalf("unexpected set_file action: %+v", action)
+	}
+	// Staged file must have been 0600 with exact PDF bytes during Act.
+	var check struct {
+		Mode uint32 `json:"mode"`
+		Data []byte `json:"data"`
+	}
+	rawCheck, err := os.ReadFile(fileCheck)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rawCheck, &check); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && check.Mode != 0o600 {
+		t.Fatalf("staged file mode = %#o, want 0600", check.Mode)
+	}
+	if !bytes.Equal(check.Data, pdf) {
+		t.Fatalf("staged file bytes mismatch: got %q", check.Data)
+	}
+	// Staged temp file and staging directory must be unlinked after InjectFile returns.
+	if _, err := os.Stat(*action.FilePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged file was not deleted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(*action.FilePath)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging directory was not deleted: %v", err)
+	}
+}
+
+func TestBrokerInjectorInjectFileScrubsErrorsAndDeletesTempFileOnFailureAndCancel(t *testing.T) {
+	t.Setenv("JARVIS_DIAGNOSTIC_BROKER", "1")
+	t.Setenv("JARVIS_DIAGNOSTIC_EDITABLE", "1")
+	actLog := filepath.Join(t.TempDir(), "act.json")
+	t.Setenv("JARVIS_DIAGNOSTIC_ACT_LOG", actLog)
+	root := t.TempDir()
+	installVaniInputs(t, root)
+	write := func(name string, v any) {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("policies/"+VaniDesktopApplication+".json", PolicyDocument{
+		SchemaVersion:      1,
+		Application:        VaniDesktopApplication,
+		Windows:            []string{"Diagnostic bank"},
+		ReadOnlyTargets:    []PolicySelector{{Role: "text_field", Name: "Email"}},
+		EditableFields:     []PolicySelector{{Role: "text_field", Name: "Email"}},
+		SensitiveTargets:   []PolicySelector{{Role: "text_field", Name: "Email"}},
+		PermittedStepKinds: []string{"set_file"},
+		PermittedEffects:   []string{"read"},
+	})
+	write("profiles/"+VaniDesktopApplication+".json", Profile{
+		SchemaVersion:   1,
+		Tenant:          VaniDesktopApplication,
+		Application:     VaniDesktopApplication,
+		Platforms:       []string{runtime.GOOS},
+		WindowTitle:     "Diagnostic bank",
+		ReadOnlyTargets: []computer.Selector{{Role: "text_field", Name: "Email"}},
+	})
+	a, err := New(context.Background(), Config{Root: root, Broker: os.Args[0], Operator: OperatorAgent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	pdf := []byte("%PDF-1.7\n%ultra-secret-resume-bytes-9918\n%%EOF\n")
+	sum := sha256.Sum256(pdf)
+	value := workflow.Value{Type: "file", File: workflow.FileAttachment{
+		Filename: "secret-resume-9918.pdf",
+		MIMEType: "application/pdf",
+		Size:     int64(len(pdf)),
+		SHA256:   hex.EncodeToString(sum[:]),
+		Data:     base64.StdEncoding.EncodeToString(pdf),
+	}}
+	if err := a.inputsPut(context.Background(), InputsApplication, "resume_pdf", value); err != nil {
+		t.Fatal(err)
+	}
+	good := InsertTarget{Tenant: VaniDesktopApplication, PID: 4242, Role: "text_field", Name: "Email"}
+
+	// 1. Broker error echoing the staged path and file bytes must be scrubbed and temp file deleted.
+	t.Setenv("JARVIS_DIAGNOSTIC_ACT_FAIL_WITH_PATH", "1")
+	_, err = a.inputsInsertInput(context.Background(), inputsInsertRequest{
+		Application: InputsApplication, Key: "resume_pdf", Target: good,
+	})
+	if err == nil {
+		t.Fatal("expected broker error")
+	}
+	var action computer.Action
+	rawAct, readErr := os.ReadFile(actLog)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if err := json.Unmarshal(rawAct, &action); err != nil {
+		t.Fatal(err)
+	}
+	if action.FilePath == nil {
+		t.Fatal("expected staged FilePath in act log")
+	}
+	for _, forbidden := range []string{*action.FilePath, filepath.Dir(*action.FilePath), "secret-resume-9918.pdf", "ultra-secret-resume-bytes-9918"} {
+		if strings.Contains(err.Error(), forbidden) {
+			t.Fatalf("error leaked %q: %v", forbidden, err)
+		}
+	}
+	if _, statErr := os.Stat(*action.FilePath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("staged file survived broker error: %v", statErr)
+	}
+
+	// 2. Unconfirmed delivery must return an error and unlink the temp file.
+	t.Setenv("JARVIS_DIAGNOSTIC_ACT_FAIL_WITH_PATH", "")
+	t.Setenv("JARVIS_DIAGNOSTIC_ACT_DELIVERY", "unknown")
+	if err := a.discardBroker(a.client); err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.inputsInsertInput(context.Background(), inputsInsertRequest{
+		Application: InputsApplication, Key: "resume_pdf", Target: good,
+	})
+	if err == nil || !strings.Contains(err.Error(), "not confirmed") {
+		t.Fatalf("expected unconfirmed delivery error, got %v", err)
+	}
+	rawAct, _ = os.ReadFile(actLog)
+	_ = json.Unmarshal(rawAct, &action)
+	if _, statErr := os.Stat(*action.FilePath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("staged file survived unconfirmed delivery: %v", statErr)
+	}
+
+	// 3. Context timeout during slow broker Act must delete the staged temp file.
+	t.Setenv("JARVIS_DIAGNOSTIC_ACT_DELIVERY", "sent")
+	t.Setenv("JARVIS_DIAGNOSTIC_ACT_DELAY_MS", "2000")
+	if err := a.discardBroker(a.client); err != nil {
+		t.Fatal(err)
+	}
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	_, err = a.inputsInsertInput(cancelCtx, inputsInsertRequest{
+		Application: InputsApplication, Key: "resume_pdf", Target: good,
+	})
+	if err == nil {
+		t.Fatal("expected context timeout error")
+	}
+	rawAct, _ = os.ReadFile(actLog)
+	_ = json.Unmarshal(rawAct, &action)
+	if action.FilePath != nil {
+		if _, statErr := os.Stat(*action.FilePath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("staged file survived timeout/cancellation: %v", statErr)
+		}
+		if strings.Contains(err.Error(), *action.FilePath) {
+			t.Fatalf("timeout error leaked staged path: %v", err)
+		}
 	}
 }
