@@ -35,6 +35,24 @@ func runVoice(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 	mode := strings.ToLower(strings.TrimSpace(opts.mode))
 	switch mode {
 	case "", "stt":
+		if opts.stream {
+			in, closeIn, err := openAudioInput(opts.audioIn, resolve, stdin)
+			if err != nil {
+				return err
+			}
+			defer closeIn()
+			enc := json.NewEncoder(stdout)
+			return a.TranscribeStream(ctx, app.VoiceTranscribeStreamRequest{
+				Audio:       in,
+				SampleRate:  opts.sampleRate,
+				LoopbackURL: opts.sttURL,
+				Model:       opts.sttModel,
+				WorkerCmd:   opts.sttWorker,
+				OnTranscript: func(res app.VoiceTranscribeResult) error {
+					return enc.Encode(res)
+				},
+			})
+		}
 		pcm, err := readAudioInput(opts.audioIn, resolve, stdin)
 		if err != nil {
 			return err
@@ -63,6 +81,7 @@ func runVoice(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 		}
 		var out sync.Mutex
 		_, err = a.StartVoice(ctx, app.VoiceStartRequest{
+			Provider:         opts.liveProvider,
 			Audio:            source,
 			Endpoint:         opts.liveEndpoint,
 			Model:            opts.liveModel,

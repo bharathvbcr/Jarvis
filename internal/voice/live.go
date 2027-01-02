@@ -9,9 +9,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/netip"
-	"net/url"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -28,38 +25,16 @@ const (
 	liveAPIHost = "generativelanguage.googleapis.com"
 )
 
-// ValidateLiveEndpoint decides where the API key and raw audio may be sent:
-// Google's Live host over TLS, or a literal loopback address (a local relay or
-// a test server). Everything else is refused.
+// ValidateLiveEndpoint decides where the API key and raw audio may be sent for
+// Gemini Live: Google's Live host over TLS, or a literal loopback address (a
+// local relay or a test server). Everything else is refused.
 func ValidateLiveEndpoint(rawURL string) error {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return errors.New("invalid live endpoint URL")
-	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("live endpoint must not carry credentials, a query, or a fragment")
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "ws" && scheme != "wss" {
-		return errors.New("live endpoint scheme must be ws or wss")
-	}
-	if addr, err := netip.ParseAddr(u.Hostname()); err == nil && isStrictLoopbackAddr(addr) {
-		return nil
-	}
-	if scheme == "wss" && strings.EqualFold(u.Hostname(), liveAPIHost) && (u.Port() == "" || u.Port() == "443") {
-		return nil
-	}
-	return fmt.Errorf("live endpoint must be wss://%s or a literal loopback address; the API key and audio are sent nowhere else", liveAPIHost)
+	return ValidateLiveEndpointForProvider(LiveProviderGemini, rawURL)
 }
-
-var liveModelName = regexp.MustCompile(`^(models/)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // ValidateLiveModel refuses a model name that is not a plain Gemini model id.
 func ValidateLiveModel(model string) error {
-	if !liveModelName.MatchString(model) {
-		return errors.New("live model must be a Gemini model id such as " + DefaultGeminiLiveModel)
-	}
-	return nil
+	return ValidateLiveModelForProvider(LiveProviderGemini, model)
 }
 
 // LiveEventKind identifies server events emitted by a LiveSession.

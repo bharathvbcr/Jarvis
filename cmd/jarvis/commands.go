@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/voice"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 )
 
@@ -369,12 +370,14 @@ type logsFlags struct {
 type voiceFlags struct {
 	rootFlags
 	mode         string
+	liveProvider string
 	liveEndpoint string
 	liveModel    string
 	resumeHandle string
 	sttURL       string
 	sttModel     string
 	sttWorker    string
+	stream       bool
 	audioIn      string
 	sampleRate   int
 	timeout      time.Duration
@@ -783,18 +786,20 @@ var commandRegistry = []*commandSpec{
 		name:    "voice",
 		tokens:  []string{"voice"},
 		group:   groupWorkflow,
-		summary: "Transcribe audio with a local STT server, or stream it to Gemini Live (opt-in)",
+		summary: "Transcribe audio with a local STT server, or stream it to a live voice provider (opt-in)",
 		usage:   "jarvis voice [--mode stt|live] [flags]",
 		flags: func(fs *flag.FlagSet) any {
 			o := &voiceFlags{}
 			addRootFlag(fs, &o.rootFlags)
-			fs.StringVar(&o.mode, "mode", "stt", "voice mode: stt (local transcription) or live (streams the audio to Gemini; prints transcripts, plays nothing)")
-			fs.StringVar(&o.liveEndpoint, "live-endpoint", "", "Gemini Live WebSocket URL: Google's Live host over wss, or a literal loopback address")
-			fs.StringVar(&o.liveModel, "live-model", "", "Gemini Live model name")
-			fs.StringVar(&o.resumeHandle, "resume-handle", "", "Gemini Live session resumption handle")
+			fs.StringVar(&o.mode, "mode", "stt", "voice mode: stt (local transcription) or live (streams audio to a live provider; prints transcripts, plays nothing)")
+			fs.StringVar(&o.liveProvider, "live-provider", voice.LiveProviderGemini, "live voice provider: gemini, openai, qwen, or fixture")
+			fs.StringVar(&o.liveEndpoint, "live-endpoint", "", "live WebSocket URL: provider's allowlisted wss host, or a literal loopback address")
+			fs.StringVar(&o.liveModel, "live-model", "", "live voice model name (defaults to the provider's default)")
+			fs.StringVar(&o.resumeHandle, "resume-handle", "", "live session resumption handle")
 			fs.StringVar(&o.sttURL, "stt-url", "", "keyless loopback OpenAI-compatible STT URL (127.0.0.1 or ::1 only)")
 			fs.StringVar(&o.sttModel, "stt-model", "whisper-1", "STT model name for loopback server")
 			fs.StringVar(&o.sttWorker, "stt-worker", "", "external local speech worker executable (length-prefixed framing)")
+			fs.BoolVar(&o.stream, "stream", false, "segment continuous PCM16LE input with local EnergyVAD and emit one JSON transcript per utterance (stt mode)")
 			fs.StringVar(&o.audioIn, "audio-in", "", "mono PCM16LE audio file path or - for stdin")
 			fs.IntVar(&o.sampleRate, "sample-rate", 16000, "input PCM16LE sample rate in Hz")
 			fs.DurationVar(&o.timeout, "timeout", 60*time.Second, "overall timeout; a live session ends after this long")
