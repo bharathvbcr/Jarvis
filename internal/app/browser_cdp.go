@@ -982,6 +982,318 @@ func (a *CDPBrowserAdapter) WriteDOM(ctx context.Context, req DOMWriteRequest) (
 	return out, nil
 }
 
+func fileInputLocatorExpr(req DOMFileWriteRequest) (string, error) {
+	locatorPayload, err := json.Marshal(struct {
+		ExpectedOrigin string      `json:"expected_origin"`
+		Selector       DOMSelector `json:"selector"`
+		Budget         DOMBudget   `json:"budget"`
+	}{
+		ExpectedOrigin: req.ExpectedOrigin,
+		Selector:       req.Selector,
+		Budget:         req.Budget.Clamped(),
+	})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(`((req) => {
+  if (location.origin !== req.expected_origin) return null;
+  const shadowOf = globalThis.__jarvisShadowRootOf || ((el) => el && el.shadowRoot || null);
+  const maxDepth = Math.min(4, Math.max(1, req.budget.max_depth || 4));
+  const maxNodes = Math.min(15000, Math.max(1, req.budget.max_nodes || 15000));
+  const maxMs = Math.min(200, Math.max(1, req.budget.max_ms || 200));
+  const t0 = performance.now();
+%s
+  const sel = req.selector || {};
+  const css = sel.css_selector || 'input[type="file"]';
+  const found = [];
+  let scanned = 0;
+  let truncated = false;
+  const spend = () => {
+    if (++scanned > maxNodes || performance.now() - t0 > maxMs) truncated = true;
+    return !truncated;
+  };
+  const collect = (root) => {
+    for (const el of root.querySelectorAll(css)) {
+      if (!spend()) return;
+      if (matchesFilters(el, sel)) found.push(el);
+    }
+  };
+  if (Array.isArray(sel.shadow_path) && sel.shadow_path.length > 0) {
+    let roots = [document];
+    for (const hostSel of sel.shadow_path) {
+      const next = [];
+      for (const r of roots) {
+        for (const host of r.querySelectorAll(hostSel)) {
+          if (!spend()) break;
+          const sr = shadowOf(host);
+          if (sr) next.push(sr);
+        }
+      }
+      roots = next;
+    }
+    for (const r of roots) collect(r);
+  } else {
+    const seen = new Set();
+    const visit = (root, depth) => {
+      if (seen.has(root) || depth > maxDepth || truncated) return;
+      seen.add(root);
+      collect(root);
+      if (depth >= maxDepth) return;
+      for (const el of root.querySelectorAll("*")) {
+        if (!spend()) return;
+        const sr = shadowOf(el);
+        if (sr) visit(sr, depth + 1);
+      }
+    };
+    visit(document, 0);
+  }
+  if (truncated || found.length !== 1) return null;
+  const el = found[0];
+  const tag = (el.localName || el.tagName || "").toLowerCase();
+  const inputType = (el.getAttribute("type") || el.type || "").toLowerCase();
+  if (tag !== "input" || inputType !== "file" || el.disabled) return null;
+  return el;
+})(%s)`, selectorFilterScript, string(locatorPayload)), nil
+}
+
+func (a *CDPBrowserAdapter) writeFileNotFound(ctx context.Context, expectedOrigin string) (DOMWriteResult, error) {
+	curURL, err := a.CurrentURL(ctx)
+	if err != nil {
+		return DOMWriteResult{}, err
+	}
+	curOrigin, _ := CanonicalOrigin(curURL)
+	halt := HaltFillError
+	if curOrigin != expectedOrigin {
+		halt = HaltOriginChanged
+	}
+	return DOMWriteResult{
+		Origin:       curOrigin,
+		URL:          curURL,
+		Written:      false,
+		ReadbackHeld: false,
+		HaltReason:   halt,
+	}, nil
+}
+
+func (a *CDPBrowserAdapter) WriteFile(ctx context.Context, req DOMFileWriteRequest) (DOMWriteResult, error) {
+	if err := checkFrame(req.Selector, req.ExpectedOrigin); err != nil {
+		return DOMWriteResult{}, err
+	}
+	if len(req.Files) == 0 {
+		return DOMWriteResult{}, errors.New("browser file write requires at least one file path")
+	}
+	req.Budget = req.Budget.Clamped()
+	locateExpr, err := fileInputLocatorExpr(req)
+	if err != nil {
+		return DOMWriteResult{}, err
+	}
+	if a.transport == TransportBiDi {
+		return a.writeFileBiDi(ctx, req, locateExpr)
+	}
+	return a.writeFileCDP(ctx, req, locateExpr)
+}
+
+func (a *CDPBrowserAdapter) writeFileCDP(ctx context.Context, req DOMFileWriteRequest, locateExpr string) (DOMWriteResult, error) {
+	res, err := a.cdpCall(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    locateExpr,
+		"returnByValue": false,
+		"awaitPromise":  false,
+	})
+	if err != nil {
+		return DOMWriteResult{}, err
+	}
+	var evalResp struct {
+		Result struct {
+			Type     string `json:"type"`
+			Subtype  string `json:"subtype"`
+			ObjectID string `json:"objectId"`
+		} `json:"result"`
+		ExceptionDetails *struct {
+			Text string `json:"text"`
+		} `json:"exceptionDetails"`
+	}
+	if err := json.Unmarshal(res, &evalResp); err != nil {
+		return DOMWriteResult{}, err
+	}
+	if evalResp.ExceptionDetails != nil {
+		return DOMWriteResult{}, fmt.Errorf("cdp file locator exception: %s", evalResp.ExceptionDetails.Text)
+	}
+	objectID := evalResp.Result.ObjectID
+	if objectID == "" || evalResp.Result.Subtype == "null" {
+		return a.writeFileNotFound(ctx, req.ExpectedOrigin)
+	}
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_, _ = a.cdpCall(releaseCtx, "Runtime.releaseObject", map[string]any{"objectId": objectID})
+	}()
+
+	if _, err := a.cdpCall(ctx, "DOM.enable", nil); err != nil {
+		return DOMWriteResult{}, err
+	}
+	if _, err := a.cdpCall(ctx, "DOM.setFileInputFiles", map[string]any{
+		"objectId": objectID,
+		"files":    req.Files,
+	}); err != nil {
+		return DOMWriteResult{}, err
+	}
+
+	verifyRes, err := a.cdpCall(ctx, "Runtime.callFunctionOn", map[string]any{
+		"objectId": objectID,
+		"functionDeclaration": `function(expectedCount, expectedOrigin, verifyReadback) {
+  const origin = location.origin;
+  const url = location.href;
+  const label = this.getAttribute("aria-label") || this.getAttribute("name") || this.id || "file_input";
+  const count = this.files ? this.files.length : 0;
+  const held = !verifyReadback || count === expectedCount;
+  const out = {
+    origin,
+    url,
+    written: count > 0,
+    readback_held: held,
+    checks: [{ label, held }],
+  };
+  if (origin !== expectedOrigin) {
+    out.written = false;
+    out.readback_held = false;
+    out.halt_reason = "origin_changed";
+  } else if (!out.written || !held) {
+    out.halt_reason = "fill_error";
+  }
+  return out;
+}`,
+		"arguments": []map[string]any{
+			{"value": len(req.Files)},
+			{"value": req.ExpectedOrigin},
+			{"value": req.VerifyReadback},
+		},
+		"returnByValue": true,
+	})
+	if err != nil {
+		return DOMWriteResult{}, err
+	}
+	var callResp struct {
+		Result struct {
+			Value json.RawMessage `json:"value"`
+		} `json:"result"`
+		ExceptionDetails *struct {
+			Text string `json:"text"`
+		} `json:"exceptionDetails"`
+	}
+	if err := json.Unmarshal(verifyRes, &callResp); err != nil {
+		return DOMWriteResult{}, err
+	}
+	if callResp.ExceptionDetails != nil {
+		return DOMWriteResult{}, fmt.Errorf("cdp file readback exception: %s", callResp.ExceptionDetails.Text)
+	}
+	var out DOMWriteResult
+	if err := json.Unmarshal(callResp.Result.Value, &out); err != nil {
+		return DOMWriteResult{}, err
+	}
+	return out, nil
+}
+
+func (a *CDPBrowserAdapter) writeFileBiDi(ctx context.Context, req DOMFileWriteRequest, locateExpr string) (DOMWriteResult, error) {
+	res, err := a.cdpCall(ctx, "script.evaluate", map[string]any{
+		"expression":      locateExpr,
+		"target":          map[string]any{"context": a.bidiCtx},
+		"awaitPromise":    false,
+		"resultOwnership": "root",
+	})
+	if err != nil {
+		return DOMWriteResult{}, err
+	}
+	var evalResp struct {
+		Type   string `json:"type"`
+		Result struct {
+			Type     string `json:"type"`
+			SharedID string `json:"sharedId"`
+			Handle   string `json:"handle"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(res, &evalResp); err != nil {
+		return DOMWriteResult{}, err
+	}
+	if evalResp.Type != "success" || evalResp.Result.SharedID == "" {
+		return a.writeFileNotFound(ctx, req.ExpectedOrigin)
+	}
+	sharedID := evalResp.Result.SharedID
+	if evalResp.Result.Handle != "" {
+		handle := evalResp.Result.Handle
+		defer func() {
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			_, _ = a.cdpCall(releaseCtx, "script.disown", map[string]any{
+				"handles": []string{handle},
+				"target":  map[string]any{"context": a.bidiCtx},
+			})
+		}()
+	}
+
+	if _, err := a.cdpCall(ctx, "input.setFiles", map[string]any{
+		"context": a.bidiCtx,
+		"element": map[string]any{"sharedId": sharedID},
+		"files":   req.Files,
+	}); err != nil {
+		return DOMWriteResult{}, err
+	}
+
+	verifyRes, err := a.cdpCall(ctx, "script.callFunction", map[string]any{
+		"functionDeclaration": `function(expectedCount, expectedOrigin, verifyReadback) {
+  const origin = location.origin;
+  const url = location.href;
+  const label = this.getAttribute("aria-label") || this.getAttribute("name") || this.id || "file_input";
+  const count = this.files ? this.files.length : 0;
+  const held = !verifyReadback || count === expectedCount;
+  const out = {
+    origin,
+    url,
+    written: count > 0,
+    readback_held: held,
+    checks: [{ label, held }],
+  };
+  if (origin !== expectedOrigin) {
+    out.written = false;
+    out.readback_held = false;
+    out.halt_reason = "origin_changed";
+  } else if (!out.written || !held) {
+    out.halt_reason = "fill_error";
+  }
+  return JSON.stringify(out);
+}`,
+		"target": map[string]any{"context": a.bidiCtx},
+		"this":   map[string]any{"sharedId": sharedID},
+		"arguments": []map[string]any{
+			{"type": "number", "value": len(req.Files)},
+			{"type": "string", "value": req.ExpectedOrigin},
+			{"type": "boolean", "value": req.VerifyReadback},
+		},
+		"awaitPromise":    false,
+		"resultOwnership": "none",
+	})
+	if err != nil {
+		return DOMWriteResult{}, err
+	}
+	var callResp struct {
+		Type   string `json:"type"`
+		Result struct {
+			Type  string `json:"type"`
+			Value string `json:"value"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(verifyRes, &callResp); err != nil {
+		return DOMWriteResult{}, err
+	}
+	if callResp.Type != "success" || callResp.Result.Type != "string" {
+		return DOMWriteResult{}, errors.New("bidi file readback did not return a value")
+	}
+	var out DOMWriteResult
+	if err := json.Unmarshal([]byte(callResp.Result.Value), &out); err != nil {
+		return DOMWriteResult{}, err
+	}
+	return out, nil
+}
+
 func (a *CDPBrowserAdapter) VerifyReadback(ctx context.Context, expectedOrigin string) (ReadbackResult, error) {
 	originJSON, err := json.Marshal(expectedOrigin)
 	if err != nil {

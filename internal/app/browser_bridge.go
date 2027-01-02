@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 )
 
 // Bounded DOM traversal limits aligned with vani/extension/src/composeddom.ts
@@ -156,6 +158,16 @@ type DOMWriteRequest struct {
 	Budget         DOMBudget   `json:"budget"`
 }
 
+// DOMFileWriteRequest attaches one or more staged local file paths to a browser
+// <input type="file"> element.
+type DOMFileWriteRequest struct {
+	ExpectedOrigin string      `json:"expected_origin"`
+	Selector       DOMSelector `json:"selector"`
+	Files          []string    `json:"files"`
+	VerifyReadback bool        `json:"verify_readback"`
+	Budget         DOMBudget   `json:"budget"`
+}
+
 // ReadbackCheck mirrors WriteCheck from vani/extension/src/readback.ts.
 type ReadbackCheck struct {
 	Label         string  `json:"label"`
@@ -219,6 +231,7 @@ type BrowserDOMAdapter interface {
 	CurrentURL(ctx context.Context) (string, error)
 	QueryDOM(ctx context.Context, req DOMQueryRequest) (DOMQueryResult, error)
 	WriteDOM(ctx context.Context, req DOMWriteRequest) (DOMWriteResult, error)
+	WriteFile(ctx context.Context, req DOMFileWriteRequest) (DOMWriteResult, error)
 	VerifyReadback(ctx context.Context, expectedOrigin string) (ReadbackResult, error)
 	EvaluateFlowState(ctx context.Context, expectedOrigin string) (FlowStateSnapshot, error)
 	Close() error
@@ -391,6 +404,51 @@ func (g *PolicyGatedBrowserBridge) WriteDOM(ctx context.Context, req DOMWriteReq
 	}
 	if req.VerifyReadback && !res.ReadbackHeld {
 		return res, fmt.Errorf("%w: controlled-input readback failed", ErrFlowHaltedByPolicy)
+	}
+	return res, nil
+}
+
+// WriteFile enforces origin, URL path, explicit set_file step permission,
+// editable-selector allowlist, DOM budget bounds, and readback checks before
+// and after attaching staged files to an <input type="file"> element.
+func (g *PolicyGatedBrowserBridge) WriteFile(ctx context.Context, req DOMFileWriteRequest) (DOMWriteResult, error) {
+	if _, err := g.checkCurrentTarget(ctx, req.ExpectedOrigin); err != nil {
+		return DOMWriteResult{HaltReason: HaltOriginChanged}, err
+	}
+	if !g.Policy.AllowsStepKind(computer.ActionKindSetFile) {
+		return DOMWriteResult{}, fmt.Errorf("%w: step kind %q is not permitted", ErrFlowHaltedByPolicy, computer.ActionKindSetFile)
+	}
+	if !g.Policy.AllowsDOMSelector(req.Selector, true) {
+		return DOMWriteResult{}, fmt.Errorf("%w: %q", ErrSelectorDisallowedByPolicy, req.Selector.CSSSelector)
+	}
+	if len(req.Files) == 0 {
+		return DOMWriteResult{}, errors.New("browser file write requires at least one file path")
+	}
+	if g.Policy.RequiresReadback() {
+		req.VerifyReadback = true
+	}
+	req.Budget = req.Budget.Clamped()
+	res, err := g.Adapter.WriteFile(ctx, req)
+	// Strip any expected/actual values from file readback checks so staged paths
+	// or filenames are never returned in observations or results.
+	for i := range res.Checks {
+		res.Checks[i].ExpectedValue = nil
+		res.Checks[i].ActualValue = nil
+	}
+	if err != nil {
+		return res, err
+	}
+	if res.HaltReason != "" && g.Policy.ShouldHaltReason(res.HaltReason) {
+		return res, fmt.Errorf("%w: %s", ErrFlowHaltedByPolicy, res.HaltReason)
+	}
+	if err := g.checkResultTarget(req.ExpectedOrigin, res.Origin, res.URL); err != nil {
+		return res, err
+	}
+	if !res.Written {
+		return res, fmt.Errorf("%w: file input was not updated (%s)", ErrFlowHaltedByPolicy, HaltFillError)
+	}
+	if req.VerifyReadback && !res.ReadbackHeld {
+		return res, fmt.Errorf("%w: file input readback failed", ErrFlowHaltedByPolicy)
 	}
 	return res, nil
 }
