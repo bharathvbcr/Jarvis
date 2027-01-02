@@ -231,7 +231,7 @@ func (a *App) executeTiers(ctx context.Context, e *runEntry, plans []tierPlan, b
 		if tier.program.Tier() != "" {
 			a.recordTier(tier, req, view, succeeded, time.Since(started))
 		}
-		if succeeded || i+1 == len(plans) || ctx.Err() != nil || !req.Mode.AllowsInput() || !mayFallBack(tier.program, view) {
+		if succeeded || i+1 == len(plans) || ctx.Err() != nil || !req.Mode.AllowsInput() || !mayFallBack(tier.program, view, binding.Policy.ScriptPolicy) {
 			return err
 		}
 		e.mu.Lock()
@@ -282,7 +282,7 @@ func seededRun(req StartRequest) bool {
 // as view. A person's refusal or cancellation is final, and so is an outcome
 // nobody knows. Once a change may have reached its target, a second way to make
 // it could make it twice.
-func mayFallBack(p *workflow.Program, view RunView) bool {
+func mayFallBack(p *workflow.Program, view RunView, sp *ScriptPolicy) bool {
 	switch view.State.Phase {
 	case workflow.Failed, workflow.Completed, workflow.Concluded:
 	case "admitted": // the tier never started
@@ -292,7 +292,7 @@ func mayFallBack(p *workflow.Program, view RunView) bool {
 	}
 	reads := map[string]bool{}
 	for _, step := range p.Capability().Steps {
-		reads[step.ID] = !stepMayChange(step, nil)
+		reads[step.ID] = !stepMayChange(step, sp)
 	}
 	for _, record := range view.Records {
 		event := record.Event
@@ -314,8 +314,8 @@ func mayFallBack(p *workflow.Program, view RunView) bool {
 	return true
 }
 
-func mayChange(steps []workflow.Step) bool {
-	return slices.ContainsFunc(steps, func(s workflow.Step) bool { return s.Kind != "conclude" && stepMayChange(s, nil) })
+func mayChange(steps []workflow.Step, sp *ScriptPolicy) bool {
+	return slices.ContainsFunc(steps, func(s workflow.Step) bool { return s.Kind != "conclude" && stepMayChange(s, sp) })
 }
 
 // acquireDesktop claims the interactive desktop for a run that was admitted

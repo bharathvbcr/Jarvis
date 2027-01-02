@@ -922,3 +922,163 @@ func TestRunTaskNamedCapability(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskRouterAlwaysConfirmBinariesBlocksSemanticMatchAndDriftFallback(t *testing.T) {
+	root, a := setupRouterWorkspace(t)
+	work := filepath.Join(root, "work")
+	if err := os.MkdirAll(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update tenant policy to permit run_command and restrict default read-only "cat".
+	policyPath := filepath.Join(root, "policies", "jarvis-bank.json")
+	rawPolicy, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var policy PolicyDocument
+	if err := json.Unmarshal(rawPolicy, &policy); err != nil {
+		t.Fatal(err)
+	}
+	policy.SchemaVersion = 2
+	policy.PermittedStepKinds = append(policy.PermittedStepKinds, "run_command")
+	policy.ScriptPolicy = &ScriptPolicy{
+		AllowedBinaries:       []string{"cat"},
+		AllowedRoots:          []string{work},
+		AlwaysConfirmBinaries: []string{"cat"},
+	}
+	updatedPolicy, err := json.MarshalIndent(policy, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyPath, updatedPolicy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register and approve a capability that uses default read-only "cat".
+	capDoc, err := json.MarshalIndent(map[string]any{
+		"schema_version": 2,
+		"id":             "bank.cat_balance",
+		"revision":       "1",
+		"application":    BankApplication,
+		"description":    "Read account balance report file",
+		"targets":        map[string]any{},
+		"outcomes": []map[string]any{
+			{"id": "success", "kind": "success", "description": "Succeeded"},
+		},
+		"steps": []map[string]any{
+			{"id": "read_file", "kind": "run_command", "effect": "read", "argv": []string{"cat", "balance.txt"}, "root": work},
+			{"id": "ok", "kind": "conclude", "outcome": "success"},
+		},
+		"limits": workflow.DefaultLimits(),
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	capPath := filepath.Join(root, "capabilities", "cat-balance.json")
+	if err := os.MkdirAll(filepath.Dir(capPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(capPath, capDoc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := a.Compile(capPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := a.Catalog().Put(prog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.PromoteCatalogInteractive(entry.ID, entry.Revision); err != nil {
+		t.Fatal(err)
+	}
+	entry, err = a.Catalog().Get(entry.ID, entry.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Even if task memory stored ReadOnly=true before the policy changed, MatchTask must
+	// recompute ReadOnly=false from the active tenant ScriptPolicy.
+	if err := a.taskMemory.UpsertEntry(TaskMemoryEntry{
+		Tenant:           "north",
+		Application:      BankApplication,
+		IntentHash:       IntentHash("north", BankApplication, "read account balance report file"),
+		TaskDescriptions: []string{"read account balance report file", prog.Capability().Description},
+		CapabilityID:     entry.ID,
+		Revision:         entry.Revision,
+		CapabilitySHA256: entry.SHA256,
+		CapabilityPath:   entry.Path,
+		ReadOnly:         true,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	match, err := a.MatchTask(TaskRunRequest{
+		Tenant: "north",
+		Task:   "show account balance report file",
+		Inputs: map[string]workflow.Value{},
+	}, nil)
+	if err != nil {
+		t.Fatalf("MatchTask failed: %v", err)
+	}
+	if match == nil {
+		t.Fatal("expected semantic match for bank.cat_balance")
+	}
+	if match.ReadOnly {
+		t.Fatal("MatchTask marked capability using AlwaysConfirmBinaries as ReadOnly=true")
+	}
+
+	replayCalls := 0
+	discoveryCalls := 0
+	a.routerReplayHook = func(_ context.Context, req StartRequest) (RunView, error) {
+		replayCalls++
+		return driftedView("replay-drift-cat", prog.Capability()), errors.New("context canceled")
+	}
+	a.routerDiscoveryHook = func(_ context.Context, req DiscoveryRequest) (RunView, error) {
+		discoveryCalls++
+		return RunView{RunID: "disc-unexpected", State: workflow.State{Phase: workflow.Completed}}, nil
+	}
+
+	contractPath := filepath.Join(root, "scenarios", "balance-m1001.contract.json")
+
+	// 1. Semantic match without exact capability_id must be rejected by admitTaskMatch.
+	res, err := a.RunTaskWatched(context.Background(), TaskRunRequest{
+		Tenant:       "north",
+		Task:         "show account balance report file",
+		ContractPath: contractPath,
+		Inputs:       map[string]workflow.Value{},
+	}, nil)
+	if err == nil || res.Route != RouteBlockedApproval || replayCalls != 0 {
+		t.Fatalf("expected semantic match to be blocked by admitTaskMatch, res=%+v err=%v replayCalls=%d", res, err, replayCalls)
+	}
+
+	// 2. Confirmed exact capability_id runs replay, and drift must NOT trigger discovery fallback.
+	res, err = a.RunTaskWatched(context.Background(), TaskRunRequest{
+		Tenant:       "north",
+		Task:         "read account balance report file",
+		CapabilityID: entry.ID,
+		ContractPath: contractPath,
+		Inputs:       map[string]workflow.Value{},
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "changes the account") {
+		t.Fatalf("expected mutating drift refusal, got res=%+v err=%v", res, err)
+	}
+	if replayCalls != 1 || discoveryCalls != 0 {
+		t.Fatalf("expected 1 replay and 0 discoveries, got replay=%d discovery=%d", replayCalls, discoveryCalls)
+	}
+
+	// 3. Named capability with AllowDiscovery=true must also block automatic discovery fallback.
+	res, err = a.RunTaskWatched(context.Background(), TaskRunRequest{
+		Tenant:         "north",
+		Task:           "read account balance report file",
+		CapabilityPath: capPath,
+		ContractPath:   contractPath,
+		AllowDiscovery: true,
+		Provider:       DiscoveryProviderFixture,
+		Inputs:         map[string]workflow.Value{},
+	}, nil)
+	if err == nil || res.Route != RouteReplayNamed || discoveryCalls != 0 {
+		t.Fatalf("expected named capability drift fallback to be blocked, res=%+v err=%v discoveryCalls=%d", res, err, discoveryCalls)
+	}
+}

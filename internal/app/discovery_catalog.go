@@ -157,7 +157,7 @@ func (a *App) routeDiscoveryCatalog(binding tenantBinding, task string, inputs m
 		cap := m.Program.Capability()
 		// A capability that changes anything needs a person to name it, not a
 		// sentence that seems to. One with tiers or host steps is for jarvis run.
-		if !catalogParametersMatchStrict(cap.Parameters, inputs) || !isReadOnlyCapability(cap) || !desktopOnly(cap) {
+		if !catalogParametersMatchStrict(cap.Parameters, inputs) || !isReadOnlyCapability(cap, m.Binding.Policy.ScriptPolicy) || !desktopOnly(cap) {
 			continue
 		}
 		if catalogTaskMatchesStrict(task, cap) {
@@ -396,11 +396,11 @@ func formatCatalogHintsForPrompt(matches []catalogRouteMatch) string {
 
 // isReadOnlyCapability reports that no step of cap, in any tier, has to be treated
 // as a change. A host command's own "read" label is not enough (stepMayChange).
-func isReadOnlyCapability(cap workflow.Capability) bool {
+func isReadOnlyCapability(cap workflow.Capability, sp *ScriptPolicy) bool {
 	if len(cap.Steps) == 0 {
 		return false
 	}
-	return !mayChange(cap.Steps) && !slices.ContainsFunc(cap.Tiers, func(t workflow.ExecutionTier) bool { return mayChange(t.Steps) })
+	return !mayChange(cap.Steps, sp) && !slices.ContainsFunc(cap.Tiers, func(t workflow.ExecutionTier) bool { return mayChange(t.Steps, sp) })
 }
 
 // concludesInSuccess reports whether a run of c can end in a declared success,

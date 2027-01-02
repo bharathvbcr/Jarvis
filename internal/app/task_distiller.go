@@ -280,7 +280,7 @@ func (a *App) DistillNow(in DistillInput) (catalog.Entry, bool, error) {
 		CapabilitySHA256:  entry.SHA256,
 		CapabilityPath:    entry.Path,
 		Parameters:        append([]workflow.Parameter(nil), publishedCap.Parameters...),
-		ReadOnly:          isReadOnlyCapability(publishedCap),
+		ReadOnly:          isReadOnlyCapability(publishedCap, binding.Policy.ScriptPolicy),
 		WindowFingerprint: fp,
 		Stability:         entry.Stability,
 	}

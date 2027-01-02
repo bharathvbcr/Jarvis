@@ -240,7 +240,7 @@ func (a *App) MatchTask(req TaskRunRequest, obs *computer.Observation) (*TaskMat
 			CapabilitySHA:  entry.SHA256,
 			Similarity:     1,
 			StabilityScore: stabilityRankScore(cand.Stability),
-			ReadOnly:       isReadOnlyCapability(prog.Capability()),
+			ReadOnly:       isReadOnlyCapability(prog.Capability(), admitted.Binding.Policy.ScriptPolicy),
 			Approved:       a.approvedByPerson(entry) == nil,
 			Stability:      cand.Stability,
 			Entry:          cand,
@@ -381,7 +381,7 @@ func (a *App) collectRoutingCandidates(tenant string, binding tenantBinding) ([]
 			CapabilitySHA256:  ce.SHA256,
 			CapabilityPath:    ce.Path,
 			Parameters:        c.Parameters,
-			ReadOnly:          isReadOnlyCapability(c),
+			ReadOnly:          isReadOnlyCapability(c, binding.Policy.ScriptPolicy),
 			WindowFingerprint: FingerprintFromCapability(binding.Profile.WindowTitle, c),
 			Stability:         ce.Stability,
 		})
@@ -561,7 +561,7 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 // namedCapability is the match for an artifact the caller named by path. The
 // same policy admits it, but nothing about it is indexed for later tasks.
 func (a *App) namedCapability(req TaskRunRequest, binding tenantBinding) (*TaskMatch, error) {
-	p, _, err := a.compileForBinding(req.CapabilityPath, binding, a.actsForAgent(req.operator))
+	p, bound, err := a.compileForBinding(req.CapabilityPath, binding, a.actsForAgent(req.operator))
 	if err != nil {
 		return nil, err
 	}
@@ -574,7 +574,7 @@ func (a *App) namedCapability(req TaskRunRequest, binding tenantBinding) (*TaskM
 		Revision:       c.Revision,
 		CapabilityPath: req.CapabilityPath,
 		CapabilitySHA:  p.Digest(),
-		ReadOnly:       isReadOnlyCapability(c),
+		ReadOnly:       isReadOnlyCapability(c, bound.Policy.ScriptPolicy),
 	}, nil
 }
 
