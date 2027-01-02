@@ -1072,13 +1072,19 @@ func (a *App) executeTier(ctx context.Context, e *runEntry, p *workflow.Program,
 	e.mu.Lock()
 	e.learning = learning
 	e.mu.Unlock()
+	var scriptRunner *computer.ScriptRunner
+	if client != nil {
+		scriptRunner = binding.Policy.newScriptRunner(a.cfg.Root, browserScriptTarget{broker: client, session: session})
+	} else {
+		scriptRunner = binding.Policy.newScriptRunner(a.cfg.Root)
+	}
 	run, err := computer.StartRun(ctx, computer.RunOptions{
 		Program:           p,
 		Inputs:            req.Inputs,
 		Desktop:           desktop,
 		Session:           session,
 		Privacy:           privacy,
-		ScriptRunner:      binding.Policy.newScriptRunner(a.cfg.Root),
+		ScriptRunner:      scriptRunner,
 		OffDesktop:        binding.Policy.offDesktopPolicy(),
 		OnRecord:          onRecord,
 		Assisted:          req.Assisted,
